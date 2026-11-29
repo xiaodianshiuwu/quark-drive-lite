@@ -1527,6 +1527,32 @@ pub(crate) fn fixture(dir: &Path) -> (TransferManager, String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(feature = "proprietary-engine"))]
+    #[tokio::test]
+    async fn clearing_legacy_public_tasks_preserves_files_named_in_checkpoints() {
+        let dir = tempfile::tempdir().unwrap();
+        let (manager, id) = fixture(dir.path());
+        let user_file = dir.path().join("user-file.txt");
+        let metadata = dir.path().join("user-metadata.txt");
+        std::fs::write(&user_file, b"original").unwrap();
+        std::fs::write(&metadata, b"metadata").unwrap();
+        manager
+            .update(
+                &id,
+                |task| {
+                    task.status = "canceled".into();
+                    task.checkpoint = json!({"tempPath": user_file, "metaPath": metadata});
+                },
+                true,
+            )
+            .unwrap();
+        manager.call("transfer.clear", json!({"ids": [id]})).await.unwrap();
+        assert!(manager.task(&id).is_err());
+        assert_eq!(std::fs::read(user_file).unwrap(), b"original");
+        assert_eq!(std::fs::read(metadata).unwrap(), b"metadata");
+    }
+
     #[tokio::test]
     async fn interrupted_tasks_recover_paused_and_cannot_cross_accounts() {
         let dir = tempfile::tempdir().unwrap();

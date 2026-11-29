@@ -45,6 +45,7 @@
       quit: function () { return call('app.quit'); },
       info: function () { return call('app.info'); },
       openView: method('app.openView'),
+      unarchiveSession: method('float.unarchiveSession'),
       unarchiveProgress: method('float.unarchiveProgress'),
       onOpenView: function (cb) { return listen('qk:open-view', cb); },
       onSettingsSync: function (cb) { return listen('qk:settings-sync', cb); }

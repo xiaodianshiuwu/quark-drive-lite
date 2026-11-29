@@ -232,6 +232,7 @@
       quit: expose('app', 'quit'),
       info: expose('app', 'info', { silent: true, fallback: null }),
       openView: expose('app', 'openView', { silent: true, fallback: null }),
+      unarchiveSession: expose('app', 'unarchiveSession', { silent: true, fallback: null }),
       unarchiveProgress: expose('app', 'unarchiveProgress', { silent: true, fallback: null }),
       onOpenView: function (cb) {
         return subscribe([['app', 'onOpenView'], ['on', 'qk:open-view']], cb);

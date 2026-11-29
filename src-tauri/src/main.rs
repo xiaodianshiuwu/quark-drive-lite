@@ -36,7 +36,7 @@ struct State {
     logging_out: Arc<AtomicBool>,
     login_generation: Arc<AtomicU64>,
     account_control: Arc<tokio::sync::Mutex<()>>,
-    last_unarchive: Arc<std::sync::Mutex<Option<Value>>>,
+    last_unarchive: Arc<std::sync::Mutex<Option<(u64, Value)>>>,
     _profile_lock: Arc<std::fs::File>,
 }
 
@@ -264,14 +264,41 @@ async fn qk_call_inner(
             "unarchive" => ("float-unarchive", "floatingUnarchiveWindow"),
             _ => return Err(Error::new("INVALID_ARG", "未知悬浮窗标识")),
         };
+        let _account_guard = state.account_control.lock().await;
         let _ = state.core.set_settings(json!({ setting_key: false }));
+        if target == "unarchive" {
+            reset_unarchive_progress(app, state);
+        }
         sync_floating_window(app, label, false);
         let _ = app.emit_to("main", "qk:settings-sync", state.core.settings());
         return Ok(json!({ "ok": true }));
     }
-    if method == "float.unarchiveProgress" {
-        if let Ok(mut guard) = state.last_unarchive.lock() {
-            *guard = Some(params.clone());
+    if matches!(method, "float.unarchiveSession" | "float.unarchiveProgress" | "float.unarchiveState") {
+        let _account_guard = state.account_control.lock().await;
+        if state.login.load(Ordering::SeqCst)
+            || state.logging_out.load(Ordering::SeqCst)
+            || state.core.account_key().is_none()
+        {
+            return Ok(Value::Null);
+        }
+        let generation = state.core.session_generation();
+        if method == "float.unarchiveSession" {
+            return Ok(json!(generation));
+        }
+        if method == "float.unarchiveState" {
+            let cached = state.last_unarchive.lock().ok();
+            return Ok(cached
+                .as_deref()
+                .and_then(Option::as_ref)
+                .filter(|(owner, _)| *owner == generation)
+                .map_or(Value::Null, |(_, progress)| progress.clone()));
+        }
+        let progress = &params["progress"];
+        let state_name = progress["state"].as_str();
+        if params["generation"].as_u64() != Some(generation)
+            || !matches!(state_name, Some("running" | "done" | "error"))
+        {
+            return Ok(Value::Null);
         }
         let enabled = state
             .core
@@ -280,19 +307,13 @@ async fn qk_call_inner(
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
         if enabled {
+            if let Ok(mut guard) = state.last_unarchive.lock() {
+                *guard = (state_name == Some("running")).then(|| (generation, progress.clone()));
+            }
             sync_floating_window(app, "float-unarchive", true);
-            let _ = app.emit_to("float-unarchive", "qk:unarchive-progress", &params);
+            let _ = app.emit_to("float-unarchive", "qk:unarchive-progress", progress);
         }
         return Ok(json!({ "ok": true }));
-    }
-    if method == "float.unarchiveState" {
-        let cached = state
-            .last_unarchive
-            .lock()
-            .ok()
-            .and_then(|g| g.clone())
-            .unwrap_or(Value::Null);
-        return Ok(cached);
     }
     if method == "app.info" {
         return Ok(json!({
@@ -481,10 +502,13 @@ async fn qk_call_inner(
         let guard = LogoutGuard(state.logging_out.clone());
         state.login_generation.fetch_add(1, Ordering::SeqCst);
         (Some(state.account_control.lock().await), Some(guard))
+    } else if method == "settings.set" && params.get("floatingUnarchiveWindow").is_some() {
+        (Some(state.account_control.lock().await), None)
     } else {
         (None, None)
     };
     if method == "auth.logout" {
+        reset_unarchive_progress(app, state);
         if let Some(login) = app.get_webview_window("login") {
             let _ = login.clear_all_browsing_data();
             let _ = login.close();
@@ -544,6 +568,9 @@ async fn qk_call_inner(
                 sync_floating_window(app, "float-ball", ball);
             }
             if let Some(unarch) = saved.get("floatingUnarchiveWindow").and_then(|v| v.as_bool()) {
+                if !unarch {
+                    reset_unarchive_progress(app, state);
+                }
                 sync_floating_window(app, "float-unarchive", unarch);
             }
             if let Some(theme) = saved.get("theme").and_then(|v| v.as_str()) {
@@ -563,6 +590,13 @@ async fn qk_call_inner(
         }
     }
     result
+}
+
+fn reset_unarchive_progress(app: &tauri::AppHandle, state: &State) {
+    if let Ok(mut cached) = state.last_unarchive.lock() {
+        *cached = None;
+    }
+    let _ = app.emit_to("float-unarchive", "qk:unarchive-progress", Value::Null);
 }
 
 async fn login(app: tauri::AppHandle, state: State) -> Result<Value> {
@@ -640,6 +674,7 @@ async fn login(app: tauri::AppHandle, state: State) -> Result<Value> {
                     if app.get_webview_window("login").is_none() || state.login_generation.load(Ordering::SeqCst)!=generation {return Err(Error::new("ABORTED","登录已取消"));}
                     state.transfers.pause_all().await?;
                     state.core.replace_cookies(Value::Array(items))?;
+                    reset_unarchive_progress(&app, &state);
                     state.agent.reset_for_account_change();
                     let verify_res = state.core.call("auth.verify",Value::Null).await;
                     if verify_res.is_err() {

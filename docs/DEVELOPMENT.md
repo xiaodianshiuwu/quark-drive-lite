@@ -38,3 +38,10 @@ macOS 默认构建 `.app`，Linux 默认构建 `.deb` 与 `.AppImage`，Windows 
 - `npm test` 使用受控 Chrome fixture；`verify:native` 使用系统 WebView 并走 Rust IPC。在没有桌面会话的 Linux 环境，可运行 `dbus-run-session -- xvfb-run -a npm run verify:native`。
 - 公开仓库 CI（`p0-compatibility.yml`）验证纯公开 AGPL 构建；官方发版流水线（`release.yml`）强制集成私有引擎仓库与官方私有 Hub 覆盖层并执行 `QDL_REQUIRE_PROPRIETARY_ENGINE=1` 编译与全量单测，缺失任一私有组件时硬失败中断。
 - 用户资料采用本机随机密钥加密，不调用系统钥匙串或要求系统密码；同目录密钥不能防御拥有相同文件权限的进程。备份需同时保管密文与密钥。
+
+## 官方构建与提交核对
+
+- 维护者在提交前运行 `npm run check:git-identity`。命令使用当前 GitHub CLI 的认证账号核对实际 Git Author 和 Committer。提交后可运行 `npm run check:git-identity -- --ref HEAD` 核对已写入对象。已发布的旧对象按原哈希保留。
+- 发布工作流要求标签指向使用仓库所有者 GitHub noreply 地址创建的提交。第三方 Actions 固定到完整 SHA。更新固定版本时应单独审查与运行跨平台兼容检查。
+- 受保护的 `official-build` 环境提供现有私有引擎和 Hub 覆盖层凭据。 `QDL_PRIVATE_ENGINE_REF` 使用完整提交 SHA， `QDL_PRIVATE_OVERLAY_SHA256` 使用解压后覆盖文件的 SHA-256。构建检查实际 checkout 和覆盖文件后才复制。
+- `official-release` 环境承载 Hub 部署凭据。仓库管理者应配置这两个环境的版本标签规则，并将对应 Secrets 从仓库范围迁入环境范围，再恢复在线发布。GitHub 环境的审批与规则由仓库所有者设置。

@@ -16,16 +16,16 @@
   var targetFid = '';
 
   function render(info) {
-    if (!info || typeof info !== 'object') return;
+    if (!info || typeof info !== 'object') info = {};
     var state = info.state || 'idle';
     dot.className = 'dot' + (state === 'done' ? ' done' : (state === 'error' ? ' error' : ''));
     barEl.className = 'bar' + (state === 'done' ? ' done' : (state === 'error' ? ' error' : ''));
     nameEl.textContent = info.name || '云解压任务';
-    stageEl.textContent = info.stage || (state === 'done' ? '解压完成' : (state === 'error' ? '解压未完成' : '正在云端解压…'));
+    stageEl.textContent = info.stage || (state === 'idle' ? '等待解压任务' : '正在云端解压…');
     var pct = Math.max(0, Math.min(100, Number(info.pct) || 0));
     pctEl.textContent = state === 'idle' ? '—' : (pct + '%');
     fillEl.style.width = (state === 'idle' ? 0 : pct) + '%';
-    hintEl.textContent = info.hint || (state === 'done' ? '文件已解压至网盘目录' : '云端执行中，不占用本地带宽');
+    hintEl.textContent = info.hint || (state === 'idle' ? '' : '云端执行中，不占用本地带宽');
     targetFid = info.targetFid ? String(info.targetFid) : '';
     openBtn.hidden = !(state === 'done' && targetFid);
   }
@@ -49,12 +49,16 @@
   invoke('settings.get').then(function (s) {
     if (s && s.theme) applyTheme(s.theme);
   }).catch(function () {});
-  invoke('float.unarchiveState').then(function (st) {
-    if (st && typeof st === 'object') render(st);
-  }).catch(function () {});
-
   if (tauri.event && typeof tauri.event.listen === 'function') {
-    tauri.event.listen('qk:unarchive-progress', function (ev) { render(ev.payload); });
+    var receivedUpdate = false;
+    tauri.event.listen('qk:unarchive-progress', function (ev) {
+      receivedUpdate = true;
+      render(ev.payload);
+    }).then(function () {
+      return invoke('float.unarchiveState');
+    }).then(function (st) {
+      if (!receivedUpdate) render(st);
+    }).catch(function () {});
     tauri.event.listen('qk:theme-changed', function (ev) { applyTheme(ev.payload); });
   }
 })();

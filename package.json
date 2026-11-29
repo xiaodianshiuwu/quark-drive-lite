@@ -11,6 +11,7 @@
     "start": "node scripts/tauri.js dev",
     "build": "node scripts/tauri.js build",
     "check:js": "node scripts/check.js",
+    "check:git-identity": "node scripts/check-git-identity.mjs",
     "check": "node scripts/check.js && node scripts/rust.js check",
     "test": "node --test test/tauri*.test.js",
     "test:rust": "node scripts/rust.js test",

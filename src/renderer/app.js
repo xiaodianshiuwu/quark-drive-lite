@@ -3193,6 +3193,10 @@
     }
     var fid = String(item.fid);
     var alive = true;
+    var archiveAccount = state.account;
+    var floatSession = API.has('app', 'unarchiveSession')
+      ? API.app.unarchiveSession().catch(function () { return null; })
+      : Promise.resolve(null);
     var previewSeq = 0;
     var currentPathNo = '';
     var crumbs = [{ pathNo: '', name: item.name }];
@@ -3527,10 +3531,14 @@
         }
       }
 
-      function pushFloatUnarchive(payload) {
-        if (state.settings.floatingUnarchiveWindow && API.has('app', 'unarchiveProgress')) {
-          API.app.unarchiveProgress(Object.assign({ name: item.name }, payload || {})).catch(function () {});
-        }
+      async function pushFloatUnarchive(payload) {
+        if (!state.settings.floatingUnarchiveWindow || !API.has('app', 'unarchiveProgress')) return;
+        var generation = await floatSession;
+        if (generation === null || !alive || !sameAccountSession(archiveAccount)) return;
+        API.app.unarchiveProgress({
+          generation: generation,
+          progress: Object.assign({ name: item.name }, payload)
+        }).catch(function () {});
       }
 
       async function startExtract(onlySelected, conflictMode) {

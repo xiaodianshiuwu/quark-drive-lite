@@ -48,13 +48,9 @@ pub(crate) async fn run_upload(
     ))
 }
 
-pub(crate) async fn cleanup_download(task: &Task) -> Result<()> {
-    if let Some(temp) = task.checkpoint["tempPath"].as_str() {
-        let _ = tokio::fs::remove_file(temp).await;
-    }
-    if let Some(meta) = task.checkpoint["metaPath"].as_str() {
-        let _ = tokio::fs::remove_file(meta).await;
-    }
+pub(crate) async fn cleanup_download(_task: &Task) -> Result<()> {
+    // The public stub never owns temporary download files. Imported task records
+    // can be cleared, but their checkpoint paths cannot authorize file removal.
     Ok(())
 }
 
