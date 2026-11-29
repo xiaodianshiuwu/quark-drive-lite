@@ -23,11 +23,11 @@
 | `alist_quark_*` | [alist-org/alist](https://github.com/alist-org/alist) | AGPL-3.0 |
 | `openlist_quark_*` | [OpenListTeam/OpenList](https://github.com/OpenListTeam/OpenList) | AGPL-3.0 |
 
-它们仅作为对照材料收录，不参与构建，也不与本项目的 MIT 许可证混同。再分发时请遵守原始许可证条款并保留版权声明。
+它们仅作为对照材料收录，不参与构建，其原始版权与许可归各自原作者所有。再分发时请遵守原始 AGPL-3.0 许可证条款并保留版权声明。
 
 ### 本项目的自有材料
 
-其余文件由本项目自行整理，采用与仓库一致的 MIT 许可证。
+其余文件由本项目自行整理，采用与本公开仓库一致的 `AGPL-3.0-only` 许可证（详见根目录 [`LICENSE`](../LICENSE)）。
 
 ## 证据优先级
 

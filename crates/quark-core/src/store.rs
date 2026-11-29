@@ -160,12 +160,34 @@ impl LocalStore {
             .dir
             .join(format!(".session.{}.tmp", uuid::Uuid::new_v4()));
         write_new(&temp, &raw)?;
-        let result = fs::rename(&temp, self.dir.join("session.bin"))
+        let result = atomic_rename_with_retry(&temp, &self.dir.join("session.bin"))
             .map_err(io_error)
             .and_then(|_| sync_dir(&self.dir));
         let _ = fs::remove_file(&temp);
         result
     }
+}
+
+/// Atomically replace `to` with `from`, retrying transient Windows AV/indexer locks
+/// (`ERROR_ACCESS_DENIED` / `ERROR_SHARING_VIOLATION`) without non-atomic pre-delete.
+pub fn atomic_rename_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
+    for attempt in 0..5u64 {
+        match fs::rename(from, to) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                #[cfg(windows)]
+                {
+                    if matches!(e.raw_os_error(), Some(5 | 32)) && attempt < 4 {
+                        std::thread::sleep(std::time::Duration::from_millis(20 * (attempt + 1)));
+                        continue;
+                    }
+                }
+                let _ = attempt;
+                return Err(e);
+            }
+        }
+    }
+    fs::rename(from, to)
 }
 fn private_dir(dir: &Path) -> Result<()> {
     if fs::symlink_metadata(dir).is_ok_and(|meta| !meta.file_type().is_dir()) {

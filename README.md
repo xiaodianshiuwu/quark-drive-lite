@@ -4,7 +4,7 @@
 
 # 夸克网盘极简版 · Quark Drive Lite
 
-**轻巧、纯粹、高速的开源夸克网盘桌面客户端**  
+**轻巧、纯粹、高速的夸克网盘桌面客户端（Open Core · 公开主体 AGPL-3.0-only）**
 基于 **Tauri 2 + Rust** 原生内核打造 · **极致轻量体积** · 零广告 · 零后台常驻 · 隐私优先
 
 [![Release](https://img.shields.io/github/v/release/xiaodianshiuwu/quark-drive-lite?style=flat-square&color=2F66F6&label=最新版本)](https://github.com/xiaodianshiuwu/quark-drive-lite/releases/latest)
@@ -12,34 +12,32 @@
 [![Stack](https://img.shields.io/badge/架构-Tauri%202%20%2B%20Rust-f97316?style=flat-square)](#核心架构与隐私承诺)
 [![Privacy](https://img.shields.io/badge/默认隐私-严格零外传-10b981?style=flat-square)](#核心架构与隐私承诺)
 [![QQ Group](https://img.shields.io/badge/QQ交流群-1054152586-12B7F5?style=flat-square)](#-交流群与反馈)
-[![License](https://img.shields.io/badge/License-MIT-64748b?style=flat-square)](LICENSE)
+[![License](https://img.shields.io/badge/License-AGPL--3.0--only-2563eb?style=flat-square)](LICENSE)
 
-[**立即下载最新版 v1.3.6**](https://github.com/xiaodianshiuwu/quark-drive-lite/releases/latest) · [**30 秒上手**](#-30-秒快速上手) · [**界面预览**](#-界面预览) · [**交流群**](#-交流群与反馈) · [**完整更新日志**](CHANGELOG.md)
+[**立即下载官方完整版**](https://github.com/xiaodianshiuwu/quark-drive-lite/releases/latest) · [**30 秒上手**](#-30-秒快速上手) · [**界面预览**](#-界面预览) · [**开闭源与许可说明**](#-开源范围核心引擎申请与许可说明) · [**交流群**](#-交流群与反馈) · [**完整更新日志**](CHANGELOG.md)
 
 </div>
 
 ---
 
-> ### 🎉 v1.3.6 正式发布 · 传输引擎全面提速 · 可选桌面悬浮球与云解压悬浮窗 · 全平台安装包再度瘦身
-> **强烈建议所有旧版本用户直接更新至最新正式版 `v1.3.6`**！（历史旧版本仅作为静态存档保留，已去除一切云服务器关联。）  
+> ### 📄 授权与源码说明 / Licensing & Source Access
 >
-> 本次 **v1.3.6** 聚焦真实传输性能、高频交互痛点与桌面轻量化体验：
-> - **自研传输引擎深度重构提速**：启用 HTTP/1.1 独立下载通道、智能自适应并发爬坡、多任务连接预算、15 秒卡死自愈重启、慢节点自动切链，以及上传读盘与鉴权重叠并行；实测多任务与复杂网络下显著提速且内存更低。
-> - **两款可选桌面置顶悬浮窗（默认关闭，不占额外资源）**：全新「极简下载/上传速率悬浮球」与「云解压进度悬浮窗」，最小化主窗口也能实时掌握进度并一键切回。
-> - **大目录全量全选**：文件夹包含大量小文件跨越多页时，点击全选会自动加载剩余分页并选中整个目录的全部项目，不再漏选。
-> - **视觉与细节全面打磨**：修复文件/文件夹勾选框对勾偏移、修复深色模式下文件夹图标反色问题、优化列表渲染性能、进一步精简优化中文报错提示，并新增项目 QQ 交流群（自愿加入）。
-> - **全平台安装包再度瘦身**：结合 Fat LTO、`panic = "abort"`、Windows NSIS LZMA 压缩与便携版最高压缩等级，进一步压低安装与下载体积。
+> **项目核心自研引擎采用独立专有授权，不在公开仓库中直接提供源码。如有实际学习、研究或开发需求，欢迎联系项目作者申请源码访问。除核心自研引擎及原有私有组件外，其余项目自有代码均采用 AGPL-3.0-only 公开。**
+>
+> **The project's in-house core engines are proprietary and are not directly included in the public source repository. Developers with genuine learning, research, or development needs are welcome to contact the author to request source access. All other project-owned code, except existing proprietary components, is publicly licensed under AGPL-3.0-only.**
+>
+> 完整组件边界、官方预编译完整发行版授权及第三方依赖清单请参阅：[**`LICENSING.md`**](LICENSING.md) · [**`LICENSE`**](LICENSE) · [**`THIRD_PARTY_LICENSES.md`**](THIRD_PARTY_LICENSES.md)
 
 ---
 
 ## ✨ 核心特性一览
 
-官方客户端体积庞大、常驻多进程与广告推广；**夸克网盘极简版**用原生 Rust 内核专注做好文件浏览、高速并发传输与高频云工具：
+官方客户端体积庞大、常驻多进程与广告推广；**夸克网盘极简版**用原生 Rust 内核专注做好文件浏览、传输管理与高频云工具：
 
-| 维度 | 夸克网盘极简版 v1.3.6 |
+| 维度 | 夸克网盘极简版 |
 |---|---|
 | **极致轻量与低占用** | **Tauri 2 + Rust** 原生编译（Fat LTO + `panic = "abort"` + 原生 TLS + NSIS LZMA），全平台安装包仅 **~3–5 MB**，复用系统 WebView，启动快、低内存、退出即彻底释放无后台驻留 |
-| **自研高速传输引擎** | HTTP/1.1 独立下载通道 + **智能自适应并发爬坡与全局连接预算**（避免多任务争抢降速）+ **15 秒卡死自愈重启与慢节点自动切换** + **≤8 MiB 小文件直下快车道** + **大文件 4 MiB 缓冲与按需并行哈希**；流式并发分片上传（**读盘与鉴权重叠并行** + 复用哈希 + 秒传）；支持整个文件夹及子目录递归批量下载与断点续传 |
+| **自研高速传输引擎**<sub>（官方完整版内置）</sub> | 官方完整版集成自研高速并发下载/上传引擎：HTTP/1.1 独立下载通道、智能自适应并发爬坡与全局连接预算、卡死自愈重启与慢节点自动切换、小文件快车道、大缓冲流式分片上传与断点续传；公开源码仓库内置标准传输任务调度框架、持久化队列与公开引擎适配层（见下方构建说明） |
 | **可选桌面置顶悬浮窗** | 设置中可按需开启（**默认关闭、零额外内存**）：① **极简传输悬浮球**（实时显示上传/下载速率与任务数，点击一键回到传输页）；② **云解压悬浮窗**（独立置顶追踪在线解压进度） |
 | **丝滑文件工作台** | **大目录跨分页一键全量全选**、底部零跳动悬浮批量操作胶囊（选行 0px 位移，单选压缩包一键直达「云解压」）、深层目录面包屑（`···` 跳级 + 滚轮/侧键前进后退）、文件夹真实大小自动回填、深浅双主题高对比度图标、列表/网格双视图虚拟滚动 |
 | **五大极简云工具** | **压缩包云解压与在线浏览**（支持目录钻取 / 密码解锁 / 勾选部分解压 / 同名覆盖确认 / 可选独立悬浮窗）、**增强文件详情 & 历史版本恢复**、**云盘空间占用分类明细**、**轻量回收站**、**顶栏与侧栏剩余空间实时直显** |
@@ -49,7 +47,7 @@
 
 ## 💬 交流群与反馈
 
-- **夸克网盘项目交流群（QQ 群）**：**`1054152586`**（完全自愿加入，欢迎反馈使用问题、交流传输体验或提出新功能想法，一起把项目打磨得更好）
+- **夸克网盘项目交流群（QQ 群）**：**`1054152586`**（完全自愿加入，欢迎反馈使用问题、交流传输体验、提出新功能想法，或咨询核心引擎源码访问申请）
 - **GitHub Issues**：[提交 Bug 或功能建议](https://github.com/xiaodianshiuwu/quark-drive-lite/issues)
 - **客户端快捷复制**：应用内 `设置 → 社区与交流` 可一键复制群号。
 
@@ -101,24 +99,25 @@
 
 ## 🚀 30 秒快速上手
 
-### 1. 下载安装（推荐直接下载最新正式版）
+### 1. 下载官方预编译完整版（推荐普通用户）
 
 前往 [**GitHub Releases（最新版）**](https://github.com/xiaodianshiuwu/quark-drive-lite/releases/latest) 选择对应系统安装包：
 
 | 平台 | 安装包文件 | 说明 |
 |---|---|---|
-| **Windows 10 / 11 (x64)** | `QuarkDriveLite-1.3.6-Windows-x64-Setup.exe` | **安装版**（NSIS LZMA 轻量压缩，支持简中/英文、当前用户免管理员安装、干净卸载） |
-| **Windows 10 / 11 (x64)** | `QuarkDriveLite-1.3.6-Windows-x64-Portable.zip` | **便携版**（UTF-8 编码兼容，解压即运行） |
-| **macOS Apple Silicon (arm64)** | `QuarkDriveLite-1.3.6-macOS-arm64.dmg` / `.zip` | M 系列 Mac，安装或解压拖入「应用程序」即可使用 |
-| **macOS Intel (x64)** | `QuarkDriveLite-1.3.6-macOS-x64.zip` | Intel 芯片 Mac，解压后拖入「应用程序」即可使用 |
-| **Linux x64（Debian / Ubuntu）** | `QuarkDriveLite-1.3.6-Linux-x64.deb` | 运行 `sudo apt install ./QuarkDriveLite-1.3.6-Linux-x64.deb` 安装 |
-| **Linux x64（通用便携版）** | `QuarkDriveLite-1.3.6-Linux-x64.AppImage` | 运行 `chmod +x QuarkDriveLite-1.3.6-Linux-x64.AppImage` 后直接运行 |
+| **Windows 10 / 11 (x64)** | `QuarkDriveLite-<ver>-Windows-x64-Setup.exe` | **安装版**（NSIS LZMA 轻量压缩，支持简中/英文、当前用户免管理员安装、干净卸载） |
+| **Windows 10 / 11 (x64)** | `QuarkDriveLite-<ver>-Windows-x64-Portable.zip` | **便携版**（UTF-8 编码兼容，解压即运行） |
+| **macOS Apple Silicon (arm64)** | `QuarkDriveLite-<ver>-macOS-arm64.dmg` / `.zip` | M 系列 Mac，安装或解压拖入「应用程序」即可使用 |
+| **macOS Intel (x64)** | `QuarkDriveLite-<ver>-macOS-x64.zip` | Intel 芯片 Mac，解压后拖入「应用程序」即可使用 |
+| **Linux x64（Debian / Ubuntu）** | `QuarkDriveLite-<ver>-Linux-x64.deb` | 运行 `sudo apt install ./QuarkDriveLite-<ver>-Linux-x64.deb` 安装 |
+| **Linux x64（通用便携版）** | `QuarkDriveLite-<ver>-Linux-x64.AppImage` | 运行 `chmod +x QuarkDriveLite-<ver>-Linux-x64.AppImage` 后直接运行 |
 
 > 💡 **安装与版本说明**：
-> - **版本建议**：历史旧版本 Releases 仅用于存档，已去除与作者云服务器的一切关联；**强烈推荐所有用户直接下载并使用最新正式版 `v1.3.6`**。
+> - **官方完整版 vs 公开源码构建**：GitHub Releases 发布的官方预编译安装包为**完整功能版**（内置专有自研高速传输引擎及可选官方在线更新/反馈通道），遵循 [`docs/OFFICIAL_RELEASE_EULA.md`](docs/OFFICIAL_RELEASE_EULA.md)，并非纯开源软件。
+> - **版本建议**：历史版本在 GitHub Releases 按版本展示当时的变更说明，仅供查阅，不附安装包；**强烈推荐所有用户直接下载并使用最新正式版**。
 > - **完整性校验**：所有发行包均附带 `SHA256SUMS.txt` 供核验；官方正式版内建的可选在线更新支持 Ed25519 数字签名 + SHA-256 双重校验。
 > - **Linux 依赖**：详见 [平台支持文档](docs/PLATFORM_SUPPORT.md)。
-> - **macOS 首次启动提示**：开源未签名构建若提示「无法验证开发者」，在终端执行一次即可：
+> - **macOS 首次启动提示**：未签名预编译构建若提示「无法验证开发者」，请先将应用拖入「应用程序」目录，然后在终端执行一次：
 >   ```sh
 >   xattr -dr com.apple.quarantine "/Applications/QuarkDriveLite.app"
 >   ```
@@ -152,11 +151,11 @@
 
 ---
 
-## 🛡️ 核心架构、开源范围与隐私承诺
+## 🛡️ 核心架构与隐私承诺
 
 - **本地加密、直连夸克官方接口**：登录 Cookie 使用 **QCK2 AES-256-GCM** 加密保存于本机独立资料目录（不注入前端页面），所有网盘文件操作均由 Rust 内核直连夸克官方 HTTPS 接口，无中转代理、不绕过官方权益规则。
-- **MIT 开源边界清晰**：本公开仓库完整开源客户端主体、Rust 网盘核心、自研并发传输引擎、桌面界面、云工具与 AI 实验室模块（MIT 协议）；与作者自有服务器直连的在线更新/反馈接入模块及服务端代码不纳入公开仓库，自行从源码编译的版本为纯粹本地离线模式，零第三方远端连接。
-- **官方正式版可选服务默认关闭**：官方发布的预编译安装包提供可选的在线更新、通知公告、意见反馈与零 PII 性能诊断通道，**默认关闭、拒绝即严格零外传**；开启后仅上报纯数值与枚举型性能指标，**绝不采集任何文件名、本地路径、FID、直链、Cookie、Token、账号或 IP**。
+- **官方完整版可选服务默认关闭**：官方发布的预编译安装包提供可选的在线更新、通知公告、意见反馈与零 PII 性能诊断通道，**默认关闭、拒绝即严格零外传**；开启后仅上报纯数值与枚举型性能指标，**绝不采集任何文件名、本地路径、FID、直链、Cookie、Token、账号或 IP**。
+- **纯公开源码构建零远端耦合**：从本公开仓库直接编译的版本不含任何作者私有服务器地址或连服逻辑，为纯粹本地离线模式。
 - **AI 实验室（Beta · 默认关闭）**：内置对话与 MCP / Agent 本地网关默认隐藏且不启动，需在 `设置 → AI 实验室` 手动开启，默认只读且严格受目录白名单约束。
 - **独立资料目录**：
   - macOS：`~/Library/Application Support/cn.quarkdrive.lite.tauri`
@@ -165,7 +164,7 @@
 
 ---
 
-## 🛠️ 从源码构建与自动化验证
+## 🛠️ 从公开源码构建与自动化验证
 
 环境要求：**Rust stable**、**Node.js ≥ 24** 及对应平台的 [Tauri 2 构建依赖](https://v2.tauri.app/start/prerequisites/)：
 
@@ -176,21 +175,29 @@ npm ci --ignore-scripts
 npm start
 ```
 
+> ⚠️ **公开源码构建功能边界说明**：
+> - 直接从本公开仓库构建**无需作者服务器及任何闭源源码**，可完整运行登录、文件浏览、搜索、管理、云工具、AI 实验室 / MCP、悬浮窗、任务队列持久化及全套公开自动化测试。
+> - 由于核心自研高速传输引擎不在本公开仓库中，公开源码默认使用 `crates/quark-transfer/src/engine_public.rs` 公开引擎适配器（`engineKind: "public-stub"`），实际触发下载/上传执行时会明确提示需要专有引擎（或由开发者按适配接口自行接入第三方/自定义传输实现）。如需开箱即用的完整高速传输体验，请下载 [GitHub Releases 官方完整版](https://github.com/xiaodianshiuwu/quark-drive-lite/releases/latest)。
+
 常用开发与验证命令：
 
 ```sh
 npm run check          # JS 语法 / JSON 配置 + Rust workspace 静态检查
-npm run test:rust      # Rust 全工作区单测（160+ 项）
+npm run test:rust      # Rust 公开工作区单测（146+ 项）
 npm test               # 前端契约、AI 门控与无头 Chrome 全量 DOM 回归（67 项）
 npm run verify:native  # 原生 WebView 端到端冒烟验证（29 项）
-npm run verify:all     # 一键执行全链路验证
-npm run build          # 构建当前平台正式安装包
+npm run verify:all     # 一键执行公开仓库全链路验证
+npm run build          # 构建当前平台公开源码版应用包
 ```
 
 ---
 
 ## 📚 进阶文档
 
+- [开闭源授权架构与边界说明（LICENSING.md）](LICENSING.md)
+- [官方预编译完整发行版使用许可（docs/OFFICIAL_RELEASE_EULA.md）](docs/OFFICIAL_RELEASE_EULA.md)
+- [第三方开源组件与许可清单（THIRD_PARTY_LICENSES.md）](THIRD_PARTY_LICENSES.md)
+- [参与贡献指南（CONTRIBUTING.md）](CONTRIBUTING.md) · [贡献者许可协议（CLA.md）](CLA.md)
 - [完整更新日志（CHANGELOG.md）](CHANGELOG.md)
 - [平台支持与 Linux 运行指南（docs/PLATFORM_SUPPORT.md）](docs/PLATFORM_SUPPORT.md)
 - [夸克接口取证与实测笔记（docs/API_NOTES.md）](docs/API_NOTES.md)
@@ -200,6 +207,11 @@ npm run build          # 构建当前平台正式安装包
 
 ---
 
-## 📄 开源许可
+## 📄 开源范围、核心引擎申请与许可说明
 
-本公开仓库代码基于 [MIT License](LICENSE) 开源。如果觉得轻量顺手，欢迎点一个 **Star ⭐** 支持，也欢迎加入 QQ 群 **`1054152586`** 一起交流反馈！
+- **公开仓库代码**：除专有核心自研引擎、原有私有组件及第三方独立授权依赖外，本公开仓库全部项目自有代码统一遵循 **[GNU AGPL-3.0-only](LICENSE)** 许可证（不附带额外非商业限制，亦不将接口/SDK 拆分为其他协议）。
+- **专有核心自研引擎**：高速下载/上传核心实现、动态并发调度与自愈调优采用独立专有许可闭源保留；有实际学习、研究、审计或二次开发需求的开发者欢迎通过 [GitHub Issues](https://github.com/xiaodianshiuwu/quark-drive-lite/issues) 或 QQ 群 **`1054152586`** 联系作者申请源码访问（人工审核并单独授权，不自动涵盖原有私有服务器与安全防护组件）。
+- **官方预编译完整发行版**：由作者基于单一/双重授权合法组合公开主体、专有核心引擎与官方私有组件编译发布，遵循 [`docs/OFFICIAL_RELEASE_EULA.md`](docs/OFFICIAL_RELEASE_EULA.md)，**不作为纯开源软件分发**。
+- **历史版本说明**：`v1.3.6` 及之前历史版本已授予的 MIT 许可不可追溯撤销，旧版 Release 分版本保留当时的公开变更说明。
+
+如果觉得轻量顺手，欢迎点一个 **Star ⭐** 支持，也欢迎加入 QQ 群 **`1054152586`** 一起交流反馈！

@@ -75,3 +75,6 @@ app.lock
 *.db
 *.db-shm
 *.db-wal
+
+# Proprietary core engine overlay (never commit to public AGPL repo)
+crates/quark-transfer/src/engine_private/

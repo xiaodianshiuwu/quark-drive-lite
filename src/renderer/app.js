@@ -7165,11 +7165,7 @@
             bActs.push({
               label: String(liveBanner.ctaLabel).slice(0, 24),
               primary: true,
-              onClick: function () {
-                if (API.has('hub', 'openExternalUrl')) {
-                  API.hub.openExternalUrl({ url: liveBanner.ctaUrl }).catch(function (e) { reportError(e, '打开链接失败'); });
-                }
-              }
+              onClick: function () { openAnnouncementLink(liveBanner.ctaUrl); }
             });
           }
           if (liveBanner.dismissible !== false) {
@@ -7533,6 +7529,19 @@
     });
   }
 
+  function openAnnouncementLink(url) {
+    function openUpdateSettings() {
+      setView('settings');
+      if (el.hubCard) el.hubCard.scrollIntoView({ block: 'start' });
+      toast('warn', '打开链接失败，请在设置的更新区域下载新版。');
+    }
+    if (!API.has('hub', 'openExternalUrl')) {
+      openUpdateSettings();
+      return;
+    }
+    API.hub.openExternalUrl({ url: url }).catch(openUpdateSettings);
+  }
+
   function showServerAnnouncementPopup(popup) {
     if (!popup || !popup.enabled) return;
     var pid = String(popup.id || popup.updatedAt || popup.title || 'popup').slice(0, 80);
@@ -7563,10 +7572,8 @@
           if (popup.dismissible !== false) {
             try { localStorage.setItem('qk-dismissed-popup-id', pid); } catch (_) {}
           }
-          if (API.has('hub', 'openExternalUrl')) {
-            API.hub.openExternalUrl({ url: popup.ctaUrl }).catch(function (e) { reportError(e, '打开链接失败'); });
-          }
           ui.close(true);
+          openAnnouncementLink(popup.ctaUrl);
         });
         foot.appendChild(ctaBtn);
       }
@@ -9026,6 +9033,12 @@
     }
 
     await settingsTask;
+    // L2 看门狗确认：在 DOM 与桥接就绪后立刻确认，避免慢网 loadPage 或新手教程触发 8s 误回滚
+    if (API.has('hub', 'uiReady')) {
+      API.hub.uiReady().then(function (st) {
+        if (st && st.tuning) applyRuntimeTuning(st.tuning);
+      }).catch(function () {});
+    }
     startAutoRefreshLoop();
 
     if (acct && acct.loggedIn && !acct.expired) {
@@ -9051,12 +9064,6 @@
       durationMs: bootMs,
       meta: { loggedIn: !!(acct && acct.loggedIn), view: state.view, items: state.items.length }
     });
-    // L2 看门狗确认：通知 Rust 端当前界面（含热更新界面）已正常首屏渲染完成，并同步当前热配置
-    if (API.has('hub', 'uiReady')) {
-      API.hub.uiReady().then(function (st) {
-        if (st && st.tuning) applyRuntimeTuning(st.tuning);
-      }).catch(function () {});
-    }
     initHubOnBoot();
   }
 
@@ -9089,6 +9096,6 @@
     openStorageDetailModal: openStorageDetailModal,
     loadRecycle: loadRecycle,
     getRowCount: function () { return rowMap.size; },
-    version: '1.3.1'
+    version: '1.3.6'
   };
 })();

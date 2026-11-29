@@ -134,11 +134,7 @@ pub fn save_state(profile_dir: &Path, state: &HotUiState) -> Result<()> {
             .and_then(|_| f.sync_all())
             .map_err(|_| Error::new("LOCAL_IO", "写入热更新状态失败"))?;
     }
-    #[cfg(windows)]
-    {
-        let _ = std::fs::remove_file(&path);
-    }
-    if std::fs::rename(&tmp, &path).is_err() {
+    if crate::store::atomic_rename_with_retry(&tmp, &path).is_err() {
         let _ = std::fs::remove_file(&tmp);
         return Err(Error::new("LOCAL_IO", "保存热更新状态失败"));
     }

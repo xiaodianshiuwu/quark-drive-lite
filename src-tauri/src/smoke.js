@@ -42,7 +42,7 @@
       }
     } else {
       const fbHidden = await waitFor(() => document.getElementById('nav-feedback')?.hidden === true, 3000);
-      check('MIT offline build hides server opt-in modal and feedback nav', !document.getElementById('optin-btn-decline') && fbHidden === true);
+      check('Public AGPL offline build hides server opt-in modal and feedback nav', !document.getElementById('optin-btn-decline') && fbHidden === true);
     }
     const afterSettings = await window.qk.settings.get();
     check('tutorialSeen persisted after skip', afterSettings && afterSettings.tutorialSeen === true);
@@ -58,9 +58,9 @@
       check('feedback view', !document.getElementById('view-feedback').hidden);
       document.querySelector('[data-view="files"]').click();
     } else {
-      check('MIT stub reports unavailable and opt-in off', hubCfg && hubCfg.available === false && hubCfg.optIn === false);
+      check('Public hub stub reports unavailable and opt-in off', hubCfg && hubCfg.available === false && hubCfg.optIn === false);
       let hubBlocked; try { await window.qk.hub.checkUpdate(); } catch (e) { hubBlocked = e.code; }
-      check('MIT stub hard-blocks remote update calls', hubBlocked === 'UNAVAILABLE' || hubBlocked === 'OPT_IN_REQUIRED');
+      check('Public hub stub hard-blocks remote update calls', hubBlocked === 'UNAVAILABLE' || hubBlocked === 'OPT_IN_REQUIRED');
     }
     const appInfo = await window.qk.app.info();
     check('Rust app info command', typeof appInfo?.version === 'string' && appInfo.version.length > 0);

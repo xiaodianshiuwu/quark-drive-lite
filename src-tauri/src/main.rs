@@ -36,6 +36,7 @@ struct State {
     logging_out: Arc<AtomicBool>,
     login_generation: Arc<AtomicU64>,
     account_control: Arc<tokio::sync::Mutex<()>>,
+    last_unarchive: Arc<std::sync::Mutex<Option<Value>>>,
     _profile_lock: Arc<std::fs::File>,
 }
 
@@ -104,7 +105,11 @@ fn trusted_floating(window: &tauri::WebviewWindow, method: &str) -> bool {
         && is_local_origin(window)
         && matches!(
             method,
-            "app.openView" | "float.close" | "settings.get" | "transfer.list"
+            "app.openView"
+                | "float.close"
+                | "float.unarchiveState"
+                | "settings.get"
+                | "transfer.list"
         )
 }
 
@@ -119,12 +124,18 @@ fn sync_floating_window(app: &tauri::AppHandle, label: &str, enabled: bool) {
         let _ = w.show();
         return;
     }
-    let (page, title, width, height) = match label {
-        "float-ball" => ("float-ball.html", "传输悬浮球", 242.0, 62.0),
-        "float-unarchive" => ("float-unarchive.html", "云解压悬浮窗", 328.0, 172.0),
+    let (page, title, width, height, setting_key) = match label {
+        "float-ball" => ("float-ball.html", "传输悬浮球", 242.0, 62.0, "floatingTransferBall"),
+        "float-unarchive" => (
+            "float-unarchive.html",
+            "云解压悬浮窗",
+            328.0,
+            172.0,
+            "floatingUnarchiveWindow",
+        ),
         _ => return,
     };
-    let _ = tauri::WebviewWindowBuilder::new(
+    if let Ok(win) = tauri::WebviewWindowBuilder::new(
         app,
         label,
         tauri::WebviewUrl::App(page.into()),
@@ -135,7 +146,26 @@ fn sync_floating_window(app: &tauri::AppHandle, label: &str, enabled: bool) {
     .decorations(false)
     .always_on_top(true)
     .skip_taskbar(true)
-    .build();
+    .build()
+    {
+        let close_app = app.clone();
+        win.on_window_event(move |event| {
+            if let tauri::WindowEvent::CloseRequested { .. } = event {
+                if let Some(st) = close_app.try_state::<State>() {
+                    if st
+                        .core
+                        .settings()
+                        .get(setting_key)
+                        .and_then(|v| v.as_bool())
+                        == Some(true)
+                    {
+                        let _ = st.core.set_settings(json!({ setting_key: false }));
+                        let _ = close_app.emit_to("main", "qk:settings-sync", st.core.settings());
+                    }
+                }
+            }
+        });
+    }
 }
 
 #[tauri::command]
@@ -240,6 +270,9 @@ async fn qk_call_inner(
         return Ok(json!({ "ok": true }));
     }
     if method == "float.unarchiveProgress" {
+        if let Ok(mut guard) = state.last_unarchive.lock() {
+            *guard = Some(params.clone());
+        }
         let enabled = state
             .core
             .settings()
@@ -252,12 +285,22 @@ async fn qk_call_inner(
         }
         return Ok(json!({ "ok": true }));
     }
+    if method == "float.unarchiveState" {
+        let cached = state
+            .last_unarchive
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .unwrap_or(Value::Null);
+        return Ok(cached);
+    }
     if method == "app.info" {
         return Ok(json!({
             "version": env!("CARGO_PKG_VERSION"),
             "runtime": "Tauri 2 + Rust",
             "platform": std::env::consts::OS,
             "arch": std::env::consts::ARCH,
+            "engineKind": state.transfers.engine_kind(),
         }));
     }
     if method == "auth.login" {
@@ -732,6 +775,7 @@ async fn install_verified_update(
         let profile = state.core.profile_dir();
         prune_windows_update_stages(&profile);
         let (staging, staged_path) = stage_verified_update(&update, &profile).await?;
+        let _ = tokio::time::timeout(Duration::from_secs(4), state.transfers.pause_all()).await;
         let mut cmd = std::process::Command::new(staged_path);
         cmd.current_dir(staging.path());
         if params["silent"].as_bool() == Some(true) {
@@ -742,7 +786,7 @@ async fn install_verified_update(
         let _ = staging.keep();
         let exit_handle = app.clone();
         tauri::async_runtime::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(450)).await;
+            tokio::time::sleep(Duration::from_millis(350)).await;
             exit_handle.exit(0);
         });
         return Ok(json!({
@@ -761,6 +805,16 @@ async fn install_verified_update(
                 .map(PathBuf::from)
         });
         if let Some(app_bundle) = app_bundle {
+            let bundle_str = app_bundle.to_string_lossy();
+            if bundle_str.contains("/AppTranslocation/") || bundle_str.starts_with("/Volumes/") {
+                let _ = open::that(update.path().parent().unwrap_or(update.path()));
+                return Ok(json!({
+                    "ok": true,
+                    "mode": "reveal_translocated",
+                    "restarting": false,
+                    "message": "当前应用位于只读磁盘映像或临时隔离路径，无法原地覆盖升级。已打开下载目录，请先将新版拖入「应用程序」文件夹后再运行。"
+                }));
+            }
             if let Some(parent) = app_bundle.parent() {
                 match stage_verified_update(&update, parent).await {
                     Ok((staging, staged_path)) => {
@@ -771,7 +825,7 @@ stage="$3"
 app_dest="$4"
 keep_stage=0
 trap 'if [ "$keep_stage" = 0 ]; then /bin/rm -rf "$stage"; fi' 0
-for i in $(/usr/bin/seq 1 40); do
+for i in $(/usr/bin/seq 1 80); do
   kill -0 "$pid" 2>/dev/null || break
   /bin/sleep 0.25
 done
@@ -841,9 +895,25 @@ fi
                             )
                             .and_then(|_| std::fs::rename(&staged_path, &target));
                             if installed.is_ok() {
-                                std::process::Command::new(&target).spawn().map_err(|e| {
-                                    Error::new("SYSTEM", format!("无法启动已安装更新：{e}"))
-                                })?;
+                                let relaunch = r#"
+pid="$1"
+target="$2"
+for i in $(seq 1 80); do
+  kill -0 "$pid" 2>/dev/null || break
+  sleep 0.25
+done
+exec "$target"
+"#;
+                                std::process::Command::new("/bin/sh")
+                                    .arg("-c")
+                                    .arg(relaunch)
+                                    .arg("qdl-appimage-relaunch")
+                                    .arg(std::process::id().to_string())
+                                    .arg(&target)
+                                    .spawn()
+                                    .map_err(|e| {
+                                        Error::new("SYSTEM", format!("无法启动已安装更新：{e}"))
+                                    })?;
                                 let exit_handle = app.clone();
                                 tauri::async_runtime::spawn(async move {
                                     tokio::time::sleep(Duration::from_millis(350)).await;
@@ -1037,7 +1107,38 @@ async fn smoke_report(
     Ok(())
 }
 
+fn show_startup_notice(title: &str, message: &str, is_error: bool) {
+    eprintln!("[quark-drive-lite] {title}: {message}");
+    if std::env::var_os("QK_SMOKE_REPORT").is_some() {
+        return;
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        rfd::MessageDialog::new()
+            .set_title(title)
+            .set_description(message)
+            .set_level(if is_error {
+                rfd::MessageLevel::Error
+            } else {
+                rfd::MessageLevel::Info
+            })
+            .set_buttons(rfd::MessageButtons::Ok)
+            .show();
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let _ = is_error;
+        let _ = std::process::Command::new("notify-send")
+            .arg(title)
+            .arg(message)
+            .status();
+    }
+}
+
 fn main() {
+    let startup_failure: Arc<std::sync::Mutex<Option<(bool, String)>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let startup_failure_setup = startup_failure.clone();
     let context=tauri::generate_context!();
     #[cfg(debug_assertions)]
     let context = {
@@ -1052,7 +1153,7 @@ fn main() {
         }
         context
     };
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .register_uri_scheme_protocol("qdl-ui", |ctx, request| {
             let profile = ctx
                 .app_handle()
@@ -1081,7 +1182,7 @@ fn main() {
                 .unwrap()
         })
         .invoke_handler(tauri::generate_handler![qk_call, smoke_report])
-        .setup(|app| {
+        .setup(move |app| {
             let file_menu = tauri::menu::SubmenuBuilder::new(app, "文件")
                 .quit_with_text("退出客户端")
                 .build()?;
@@ -1128,9 +1229,6 @@ fn main() {
                 use std::os::unix::fs::OpenOptionsExt;
                 opts.mode(0o600);
             }
-            let profile_lock = opts.open(profile.join("app.lock"))?;
-            fs2::FileExt::try_lock_exclusive(&profile_lock)
-                .map_err(|_| Error::new("CONFLICT", "此资料目录已有客户端正在运行"))?;
             {
                 let crash_profile = profile.clone();
                 let prev_hook = std::panic::take_hook();
@@ -1150,8 +1248,29 @@ fn main() {
                     prev_hook(info);
                 }));
             }
-            let core = Core::open(profile.clone())?;
-            let transfers = TransferManager::open(core.clone())?;
+            let profile_lock = opts.open(profile.join("app.lock"))?;
+            if fs2::FileExt::try_lock_exclusive(&profile_lock).is_err() {
+                if let Ok(mut slot) = startup_failure_setup.lock() {
+                    *slot = Some((
+                        true,
+                        "夸克网盘极简版已在运行中（可能是后台旧版本尚未退出）。请先退出已运行的客户端窗口，或直接切换回现有窗口使用。".into(),
+                    ));
+                }
+                return Err(Box::new(Error::new(
+                    "CONFLICT",
+                    "此资料目录已有客户端正在运行",
+                )));
+            }
+            let core = Core::open(profile.clone()).inspect_err(|e| {
+                if let Ok(mut slot) = startup_failure_setup.lock() {
+                    *slot = Some((false, e.message.clone()));
+                }
+            })?;
+            let transfers = TransferManager::open(core.clone()).inspect_err(|e| {
+                if let Ok(mut slot) = startup_failure_setup.lock() {
+                    *slot = Some((false, e.message.clone()));
+                }
+            })?;
             let hub = HubClient::new(core.clone(), HubConfig::from_env_or_default())?;
             {
                 let hub_obs = hub.clone();
@@ -1185,6 +1304,7 @@ fn main() {
                 logging_out: Arc::new(AtomicBool::new(false)),
                 login_generation: Arc::new(AtomicU64::new(0)),
                 account_control: Arc::new(tokio::sync::Mutex::new(())),
+                last_unarchive: Arc::new(std::sync::Mutex::new(None)),
                 _profile_lock: Arc::new(profile_lock),
             };
             let main_window = app
@@ -1290,9 +1410,35 @@ fn main() {
             }
             Ok(())
         })
-        .build(context)
-        .expect("Tauri 应用启动失败")
-        .run({
+        .build(context);
+    let app = match app {
+        Ok(app) => app,
+        Err(err) => {
+            if let Some((already_running, msg)) = startup_failure
+                .lock()
+                .ok()
+                .and_then(|mut g| g.take())
+            {
+                show_startup_notice(
+                    if already_running {
+                        "夸克网盘极简版已在运行"
+                    } else {
+                        "夸克网盘极简版启动失败"
+                    },
+                    &msg,
+                    !already_running,
+                );
+                std::process::exit(if already_running { 0 } else { 1 });
+            }
+            show_startup_notice(
+                "夸克网盘极简版启动失败",
+                &format!("初始化桌面环境失败：{err}"),
+                true,
+            );
+            std::process::exit(1);
+        }
+    };
+    app.run({
             let shutting_down = Arc::new(AtomicBool::new(false));
             let shutdown_done = Arc::new(AtomicBool::new(false));
             move |app, event| {
@@ -1301,6 +1447,9 @@ fn main() {
                     if !shutdown_done.load(Ordering::SeqCst) {
                         api.prevent_exit();
                         if !shutting_down.swap(true, Ordering::SeqCst) {
+                            if let Some(main_win) = app.get_webview_window("main") {
+                                let _ = main_win.hide();
+                            }
                             sync_floating_window(app, "float-ball", false);
                             sync_floating_window(app, "float-unarchive", false);
                             let handle = app.clone();

@@ -49,6 +49,9 @@
   invoke('settings.get').then(function (s) {
     if (s && s.theme) applyTheme(s.theme);
   }).catch(function () {});
+  invoke('float.unarchiveState').then(function (st) {
+    if (st && typeof st === 'object') render(st);
+  }).catch(function () {});
 
   if (tauri.event && typeof tauri.event.listen === 'function') {
     tauri.event.listen('qk:unarchive-progress', function (ev) { render(ev.payload); });

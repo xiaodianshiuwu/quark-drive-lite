@@ -29,11 +29,11 @@
     border-radius: 50%; display: grid; place-items: center;
     background: var(--bg2); color: var(--primary); cursor: grab;
   }
-  .orb svg.ring { position: absolute; inset: 0; width: 42px; height: 42px; transform: rotate(-90deg); }
+  .orb svg.ring { position: absolute; inset: 0; width: 42px; height: 42px; transform: rotate(-90deg); pointer-events: none; }
   .orb circle.track { fill: none; stroke: var(--border); stroke-width: 3; }
   .orb circle.prog { fill: none; stroke: var(--primary); stroke-width: 3; stroke-linecap: round; transition: stroke-dashoffset .22s ease; }
   .orb.done circle.prog { stroke: var(--ok); }
-  .orb-ic { font-size: 13px; font-weight: 700; line-height: 1; font-variant-numeric: tabular-nums; }
+  .orb-ic { font-size: 13px; font-weight: 700; line-height: 1; font-variant-numeric: tabular-nums; pointer-events: none; }
   .info { flex: 1; min-width: 0; cursor: grab; }
   .speed { font-size: 13.5px; font-weight: 700; font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .meta { font-size: 11px; color: var(--text2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin-top: 2px; }

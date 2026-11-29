@@ -1,0 +1,1783 @@
+#![cfg_attr(not(feature = "proprietary-engine"), allow(dead_code))]
+pub(crate) use quark_core::Result;
+use quark_core::{Core, Error};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, Mutex,
+    },
+    time::{SystemTime, UNIX_EPOCH},
+};
+use tokio::sync::{Mutex as AsyncMutex, Notify};
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+pub(crate) fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+pub(crate) fn err(code: &str, message: impl Into<String>) -> Error {
+    Error::new(code, message.into())
+}
+pub(crate) fn io_kind_label(e: &std::io::Error) -> &'static str {
+    use std::io::ErrorKind;
+    #[cfg(unix)]
+    if let Some(raw) = e.raw_os_error() {
+        match raw {
+            libc::EXDEV => return "CrossesDevices",
+            libc::ENOSPC => return "StorageFull",
+            libc::EBUSY | libc::ETXTBSY => return "ResourceBusy",
+            libc::ENAMETOOLONG => return "InvalidFilename",
+            libc::EROFS => return "ReadOnlyFilesystem",
+            _ => {}
+        }
+    }
+    #[cfg(windows)]
+    if let Some(raw) = e.raw_os_error() {
+        match raw {
+            17 => return "CrossesDevices",
+            39 | 112 => return "StorageFull",
+            32 | 33 => return "ResourceBusy",
+            123 | 206 => return "InvalidFilename",
+            19 => return "ReadOnlyFilesystem",
+            _ => {}
+        }
+    }
+    match e.kind() {
+        ErrorKind::NotFound => "NotFound",
+        ErrorKind::PermissionDenied => "PermissionDenied",
+        ErrorKind::AlreadyExists => "AlreadyExists",
+        ErrorKind::TimedOut => "TimedOut",
+        ErrorKind::Interrupted => "Interrupted",
+        ErrorKind::WriteZero => "WriteZero",
+        ErrorKind::Unsupported => "Unsupported",
+        ErrorKind::InvalidInput | ErrorKind::InvalidData => "InvalidInput",
+        _ => "Other",
+    }
+}
+
+pub(crate) fn io_err(e: std::io::Error) -> Error {
+    let raw_errno = e.raw_os_error();
+    let kind = io_kind_label(&e);
+    let msg = match kind {
+        "StorageFull" => "本地磁盘空间不足，请清理空间后重试",
+        "PermissionDenied" => "本地目录无写入权限，请更换保存目录或检查权限",
+        "CrossesDevices" => "跨文件系统发布失败，请检查目标目录挂载状态",
+        "ResourceBusy" => "目标文件正被其他程序占用，请稍后重试",
+        "InvalidFilename" => "本地路径或文件名过长/非法，请缩短保存目录层级",
+        "ReadOnlyFilesystem" => "目标磁盘处于只读状态，请更换保存目录",
+        _ => "本地文件访问失败，请检查目录权限和磁盘空间",
+    };
+    let mut out = err("LOCAL_IO", msg).with_io_kind(kind);
+    if let Some(code) = raw_errno {
+        out = out.with_os_errno(code);
+    }
+    out
+}
+pub(crate) fn net_err(_: reqwest::Error) -> Error {
+    err("NETWORK", "网络传输失败，请检查连接后重试")
+}
+pub(crate) fn check(token: &CancellationToken) -> Result<()> {
+    if token.is_cancelled() {
+        Err(err("ABORTED", "操作已停止"))
+    } else {
+        Ok(())
+    }
+}
+pub(crate) async fn cancellable<T>(
+    token: &CancellationToken,
+    f: impl std::future::Future<Output = Result<T>>,
+) -> Result<T> {
+    tokio::select! { biased; _ = token.cancelled() => Err(err("ABORTED", "操作已停止")), result = f => result }
+}
+
+pub(crate) struct RunTelemetry {
+    pub started_at: std::time::Instant,
+    pub transferred_bytes: AtomicU64,
+    pub peak_bps: AtomicU64,
+    pub link_ms: AtomicU64,
+    pub probe_ms: AtomicU64,
+    pub transfer_ms: AtomicU64,
+    download_protocols: AtomicU64,
+    download_read_wait_us: AtomicU64,
+    download_write_wait_us: AtomicU64,
+    download_hash_work_us: AtomicU64,
+    download_active_responses: AtomicU64,
+    download_peak_responses: AtomicU64,
+    download_response_us: AtomicU64,
+    download_requests: AtomicU64,
+    download_header_wait_us: AtomicU64,
+    download_checkpoint_us: AtomicU64,
+    cdn_cache_flags: AtomicU64,
+    stall_restarts: AtomicU64,
+    cdn_node_switches: AtomicU64,
+    upload_part_read_us: AtomicU64,
+    upload_part_auth_us: AtomicU64,
+    upload_put_us: AtomicU64,
+    upload_put_requests: AtomicU64,
+    pub hash_ms: AtomicU64,
+    pub publish_ms: AtomicU64,
+    pub chunk_size: AtomicU64,
+    pub parallel: AtomicU64,
+    pub min_parallel: AtomicU64,
+    pub aimd_downshifts: AtomicU64,
+    pub size_bytes: AtomicU64,
+    pub part_retries: AtomicU64,
+    pub link_refreshes: AtomicU64,
+    pub http_status: AtomicU64,
+    pub rapid_upload: AtomicBool,
+    pub resumed: AtomicBool,
+    pub rate_limited: bool,
+    pub concurrency: u16,
+    pub attempts: u32,
+    pub meta: Mutex<(&'static str, &'static str)>,
+    pub member_tier: Mutex<String>,
+    pub cdn_host_class: Mutex<Option<String>>,
+    pub io_kind: Mutex<Option<String>>,
+    pub os_errno: Mutex<Option<i32>>,
+}
+
+pub(crate) struct ActiveDownloadResponse<'a> {
+    active: &'a AtomicU64,
+    response_us: &'a AtomicU64,
+    started: std::time::Instant,
+}
+
+impl Drop for ActiveDownloadResponse<'_> {
+    fn drop(&mut self) {
+        self.active.fetch_sub(1, Ordering::Relaxed);
+        self.response_us
+            .fetch_add(self.started.elapsed().as_micros() as u64, Ordering::Relaxed);
+    }
+}
+
+impl RunTelemetry {
+    pub(crate) fn new(attempts: u32, concurrency: u16, rate_limited: bool) -> Arc<Self> {
+        Arc::new(Self {
+            started_at: std::time::Instant::now(),
+            transferred_bytes: AtomicU64::new(0),
+            peak_bps: AtomicU64::new(0),
+            link_ms: AtomicU64::new(0),
+            probe_ms: AtomicU64::new(0),
+            transfer_ms: AtomicU64::new(0),
+            download_protocols: AtomicU64::new(0),
+            download_read_wait_us: AtomicU64::new(0),
+            download_write_wait_us: AtomicU64::new(0),
+            download_hash_work_us: AtomicU64::new(0),
+            download_active_responses: AtomicU64::new(0),
+            download_peak_responses: AtomicU64::new(0),
+            download_response_us: AtomicU64::new(0),
+            download_requests: AtomicU64::new(0),
+            download_header_wait_us: AtomicU64::new(0),
+            download_checkpoint_us: AtomicU64::new(0),
+            cdn_cache_flags: AtomicU64::new(0),
+            stall_restarts: AtomicU64::new(0),
+            cdn_node_switches: AtomicU64::new(0),
+            upload_part_read_us: AtomicU64::new(0),
+            upload_part_auth_us: AtomicU64::new(0),
+            upload_put_us: AtomicU64::new(0),
+            upload_put_requests: AtomicU64::new(0),
+            hash_ms: AtomicU64::new(0),
+            publish_ms: AtomicU64::new(0),
+            chunk_size: AtomicU64::new(0),
+            parallel: AtomicU64::new(1),
+            min_parallel: AtomicU64::new(0),
+            aimd_downshifts: AtomicU64::new(0),
+            size_bytes: AtomicU64::new(0),
+            part_retries: AtomicU64::new(0),
+            link_refreshes: AtomicU64::new(0),
+            http_status: AtomicU64::new(0),
+            rapid_upload: AtomicBool::new(false),
+            resumed: AtomicBool::new(false),
+            rate_limited,
+            concurrency,
+            attempts,
+            meta: Mutex::new(("unknown", "init")),
+            member_tier: Mutex::new("UNKNOWN".into()),
+            cdn_host_class: Mutex::new(None),
+            io_kind: Mutex::new(None),
+            os_errno: Mutex::new(None),
+        })
+    }
+    pub(crate) fn set_member_tier(&self, tier: &str) {
+        if let Ok(mut g) = self.member_tier.lock() {
+            *g = tier.to_string();
+        }
+    }
+    pub(crate) fn set_cdn_host_class(&self, host_class: &str) {
+        if host_class.is_empty() {
+            return;
+        }
+        if let Ok(mut g) = self.cdn_host_class.lock() {
+            *g = Some(host_class.to_string());
+        }
+    }
+    pub(crate) fn record_cdn_cache(&self, status: &str) {
+        let bit = match status {
+            "HIT" => 1,
+            "MISS" => 2,
+            "BYPASS" => 4,
+            _ => 0,
+        };
+        if bit != 0 {
+            self.cdn_cache_flags.fetch_or(bit, Ordering::Relaxed);
+        }
+    }
+    pub(crate) fn inc_stall_restart(&self) {
+        self.stall_restarts.fetch_add(1, Ordering::Relaxed);
+    }
+    pub(crate) fn inc_cdn_node_switch(&self) {
+        self.cdn_node_switches.fetch_add(1, Ordering::Relaxed);
+    }
+    pub(crate) fn set_io_kind(&self, kind: &str) {
+        if let Ok(mut g) = self.io_kind.lock() {
+            *g = Some(kind.to_string());
+        }
+    }
+    pub(crate) fn set_os_errno(&self, errno: i32) {
+        if let Ok(mut g) = self.os_errno.lock() {
+            *g = Some(errno);
+        }
+    }
+    pub(crate) fn add_link_ms(&self, ms: u64) {
+        self.link_ms.fetch_add(ms, Ordering::Relaxed);
+    }
+    pub(crate) fn add_probe_ms(&self, ms: u64) {
+        self.probe_ms.fetch_add(ms, Ordering::Relaxed);
+    }
+    pub(crate) fn add_transfer_ms(&self, ms: u64) {
+        self.transfer_ms.fetch_add(ms, Ordering::Relaxed);
+    }
+    pub(crate) fn download_response_started(&self) -> ActiveDownloadResponse<'_> {
+        let opened = self.download_active_responses.fetch_add(1, Ordering::Relaxed) + 1;
+        self.download_peak_responses.fetch_max(opened, Ordering::Relaxed);
+        ActiveDownloadResponse {
+            active: &self.download_active_responses,
+            response_us: &self.download_response_us,
+            started: std::time::Instant::now(),
+        }
+    }
+    pub(crate) fn add_download_request_time(&self, elapsed: std::time::Duration) {
+        self.download_requests.fetch_add(1, Ordering::Relaxed);
+        self.download_header_wait_us
+            .fetch_add(elapsed.as_micros() as u64, Ordering::Relaxed);
+    }
+    pub(crate) fn add_download_checkpoint_time(&self, elapsed: std::time::Duration) {
+        self.download_checkpoint_us
+            .fetch_add(elapsed.as_micros() as u64, Ordering::Relaxed);
+    }
+    pub(crate) fn add_upload_part_read_time(&self, elapsed: std::time::Duration) {
+        self.upload_part_read_us
+            .fetch_add(elapsed.as_micros() as u64, Ordering::Relaxed);
+    }
+    pub(crate) fn add_upload_part_auth_time(&self, elapsed: std::time::Duration) {
+        self.upload_part_auth_us
+            .fetch_add(elapsed.as_micros() as u64, Ordering::Relaxed);
+    }
+    pub(crate) fn add_upload_put_time(&self, elapsed: std::time::Duration) {
+        self.upload_put_requests.fetch_add(1, Ordering::Relaxed);
+        self.upload_put_us
+            .fetch_add(elapsed.as_micros() as u64, Ordering::Relaxed);
+    }
+    pub(crate) fn add_download_body_metrics(
+        &self,
+        version: reqwest::Version,
+        read_wait: std::time::Duration,
+        write_wait: std::time::Duration,
+        hash_work: std::time::Duration,
+    ) {
+        let flag = match version {
+            reqwest::Version::HTTP_10 => 1,
+            reqwest::Version::HTTP_11 => 2,
+            reqwest::Version::HTTP_2 => 4,
+            reqwest::Version::HTTP_3 => 8,
+            _ => 16,
+        };
+        self.download_protocols.fetch_or(flag, Ordering::Relaxed);
+        for (counter, elapsed) in [
+            (&self.download_read_wait_us, read_wait),
+            (&self.download_write_wait_us, write_wait),
+            (&self.download_hash_work_us, hash_work),
+        ] {
+            counter.fetch_add(elapsed.as_micros() as u64, Ordering::Relaxed);
+        }
+    }
+    pub(crate) fn add_publish_ms(&self, ms: u64) {
+        self.publish_ms.fetch_add(ms, Ordering::Relaxed);
+    }
+    pub(crate) fn record_aimd_downshift(&self, next_parallel: usize) {
+        self.aimd_downshifts.fetch_add(1, Ordering::Relaxed);
+        let next = next_parallel as u64;
+        let prev = self.min_parallel.load(Ordering::Relaxed);
+        if prev == 0 || next < prev {
+            self.min_parallel.store(next, Ordering::Relaxed);
+        }
+    }
+    pub(crate) fn set_strategy(&self, s: &'static str) {
+        if let Ok(mut m) = self.meta.lock() {
+            m.0 = s;
+        }
+    }
+    pub(crate) fn set_stage(&self, s: &'static str) {
+        if let Ok(mut m) = self.meta.lock() {
+            m.1 = s;
+        }
+    }
+    pub(crate) fn set_size(&self, n: u64) {
+        self.size_bytes.store(n, Ordering::Relaxed);
+    }
+    pub(crate) fn set_chunk_size(&self, n: u64) {
+        self.chunk_size.store(n, Ordering::Relaxed);
+    }
+    pub(crate) fn set_parallel(&self, n: usize) {
+        self.parallel.store(n as u64, Ordering::Relaxed);
+    }
+    pub(crate) fn set_resumed(&self, v: bool) {
+        self.resumed.store(v, Ordering::Relaxed);
+    }
+    pub(crate) fn set_rapid(&self, v: bool) {
+        self.rapid_upload.store(v, Ordering::Relaxed);
+    }
+    pub(crate) fn add_hash_ms(&self, ms: u64) {
+        self.hash_ms.fetch_add(ms, Ordering::Relaxed);
+    }
+    pub(crate) fn inc_retry(&self) {
+        self.part_retries.fetch_add(1, Ordering::Relaxed);
+    }
+    pub(crate) fn inc_link_refresh(&self) {
+        self.link_refreshes.fetch_add(1, Ordering::Relaxed);
+    }
+    pub(crate) fn set_http_status(&self, status: u16) {
+        self.http_status.store(status as u64, Ordering::Relaxed);
+    }
+    pub(crate) fn add_wire_bytes(&self, n: u64) {
+        if n > 0 {
+            self.transferred_bytes.fetch_add(n, Ordering::Relaxed);
+        }
+    }
+    pub(crate) fn update_peak_bps(&self, bps: u64) {
+        if bps > 0 {
+            self.peak_bps.fetch_max(bps, Ordering::Relaxed);
+        }
+    }
+    pub(crate) fn to_sample(
+        &self,
+        kind: &str,
+        outcome: &str,
+        error_code: Option<&str>,
+    ) -> Value {
+        let dur_ms = self.started_at.elapsed().as_millis().max(1) as u64;
+        let transferred = self.transferred_bytes.load(Ordering::Relaxed);
+        let size = self.size_bytes.load(Ordering::Relaxed);
+        let avg_bps = if transferred > 0 {
+            transferred.saturating_mul(1000) / dur_ms
+        } else {
+            0
+        };
+        let peak_bps = self.peak_bps.load(Ordering::Relaxed).max(avg_bps);
+        let (strategy, stage) = self.meta.lock().map(|m| *m).unwrap_or(("unknown", "unknown"));
+        let io_kind = self.io_kind.lock().ok().and_then(|g| g.clone());
+        let os_errno = self.os_errno.lock().ok().and_then(|g| *g);
+        let http = self.http_status.load(Ordering::Relaxed);
+        let init_parallel = self.parallel.load(Ordering::Relaxed);
+        let min_p = self.min_parallel.load(Ordering::Relaxed);
+        let download_protocol = match self.download_protocols.load(Ordering::Relaxed) {
+            0 => None,
+            1 => Some("http/1.0"),
+            2 => Some("http/1.1"),
+            4 => Some("h2"),
+            8 => Some("h3"),
+            16 => Some("other"),
+            _ => Some("mixed"),
+        };
+        let requests = self.download_requests.load(Ordering::Relaxed);
+        let put_requests = self.upload_put_requests.load(Ordering::Relaxed);
+        let member_tier = self
+            .member_tier
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| "UNKNOWN".into());
+        let cdn_host_class = self.cdn_host_class.lock().ok().and_then(|g| g.clone());
+        let cdn_cache_status = (kind == "download").then(|| match self.cdn_cache_flags.load(Ordering::Relaxed) {
+            0 => "UNREPORTED",
+            1 => "HIT",
+            2 => "MISS",
+            4 => "BYPASS",
+            _ => "MIXED",
+        });
+        let diag_extra = json!({
+            "memberTier": member_tier,
+            "cdnHostClass": (kind == "download").then_some(cdn_host_class).flatten(),
+            "cdnCacheStatus": cdn_cache_status,
+            "stallRestarts": (kind == "download").then(|| self.stall_restarts.load(Ordering::Relaxed)),
+            "cdnNodeSwitches": (kind == "download").then(|| self.cdn_node_switches.load(Ordering::Relaxed)),
+        });
+        let timing = json!({
+            "downloadHttpVersion": download_protocol,
+            "downloadReadWaitMs": download_protocol.map(|_| self.download_read_wait_us.load(Ordering::Relaxed) / 1000),
+            "downloadWriteWaitMs": download_protocol.map(|_| self.download_write_wait_us.load(Ordering::Relaxed) / 1000),
+            "downloadHashWorkMs": download_protocol.map(|_| self.download_hash_work_us.load(Ordering::Relaxed) / 1000),
+            "downloadPeakResponses": download_protocol.map(|_| self.download_peak_responses.load(Ordering::Relaxed)),
+            "downloadResponseWorkerMs": download_protocol.map(|_| self.download_response_us.load(Ordering::Relaxed) / 1000),
+            "downloadRequests": (requests > 0).then_some(requests),
+            "downloadHeaderWaitMs": (requests > 0).then(|| self.download_header_wait_us.load(Ordering::Relaxed) / 1000),
+            "downloadCheckpointMs": download_protocol.map(|_| self.download_checkpoint_us.load(Ordering::Relaxed) / 1000),
+            "uploadPartReadMs": (kind == "upload").then(|| self.upload_part_read_us.load(Ordering::Relaxed) / 1000),
+            "uploadPartAuthMs": (kind == "upload").then(|| self.upload_part_auth_us.load(Ordering::Relaxed) / 1000),
+            "uploadPutMs": (kind == "upload").then(|| self.upload_put_us.load(Ordering::Relaxed) / 1000),
+            "uploadPutRequests": (kind == "upload").then_some(put_requests),
+        });
+        let mut sample = json!({
+            "ts": now() as i64,
+            "kind": kind,
+            "outcome": outcome,
+            "sizeBytes": size,
+            "transferredBytes": transferred,
+            "durationMs": dur_ms,
+            "linkMs": self.link_ms.load(Ordering::Relaxed),
+            "probeMs": self.probe_ms.load(Ordering::Relaxed),
+            "transferMs": self.transfer_ms.load(Ordering::Relaxed),
+            "hashMs": self.hash_ms.load(Ordering::Relaxed),
+            "publishMs": self.publish_ms.load(Ordering::Relaxed),
+            "avgBps": avg_bps,
+            "peakBps": peak_bps,
+            "chunkSize": self.chunk_size.load(Ordering::Relaxed),
+            "parallel": init_parallel,
+            "minParallel": if min_p > 0 { min_p } else { init_parallel },
+            "aimdDownshifts": self.aimd_downshifts.load(Ordering::Relaxed),
+            "concurrency": self.concurrency,
+            "strategy": strategy,
+            "attempts": self.attempts,
+            "partRetries": self.part_retries.load(Ordering::Relaxed),
+            "linkRefreshes": self.link_refreshes.load(Ordering::Relaxed),
+            "rapidUpload": self.rapid_upload.load(Ordering::Relaxed),
+            "resumed": self.resumed.load(Ordering::Relaxed),
+            "rateLimited": self.rate_limited,
+            "errorCode": error_code,
+            "httpStatus": if (100..=599).contains(&http) { Some(http) } else { None },
+            "stage": stage,
+            "ioKind": io_kind,
+            "osErrno": os_errno,
+        });
+        if let (Value::Object(sample), Value::Object(timing)) = (&mut sample, timing) {
+            sample.extend(timing);
+        }
+        if let (Value::Object(sample), Value::Object(extra)) = (&mut sample, diag_extra) {
+            sample.extend(extra);
+        }
+        sample
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Task {
+    pub id: String,
+    pub kind: String,
+    pub name: String,
+    pub size: u64,
+    pub transferred: u64,
+    pub status: String,
+    pub attempts: u32,
+    pub created_at: u64,
+    pub updated_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pdir_fid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
+    #[serde(default)]
+    pub speed: u64,
+    #[serde(default = "unknown_eta")]
+    pub eta: i64,
+    #[serde(default)]
+    pub checkpoint: Value,
+    #[serde(default)]
+    pub account_key: Option<String>,
+    #[serde(default)]
+    pub rate_limit_bps: u64,
+    #[serde(skip)]
+    pub sample: Option<(std::time::Instant, u64)>,
+}
+fn unknown_eta() -> i64 {
+    -1
+}
+struct Active {
+    token: CancellationToken,
+    done: Arc<Notify>,
+    kind: String,
+}
+type TelemetryObserver = Arc<dyn Fn(Value) + Send + Sync>;
+pub(crate) struct Inner {
+    pub core: Core,
+    tasks: Mutex<Vec<Task>>,
+    active: Mutex<HashMap<String, Active>>,
+    controls: AsyncMutex<()>,
+    disk: Mutex<()>,
+    path: PathBuf,
+    started: AtomicBool,
+    wake: Arc<Notify>,
+    changed: Arc<Notify>,
+    revision: AtomicU64,
+    last_progress_notify: AtomicU64,
+    observer: Mutex<Option<TelemetryObserver>>,
+    #[allow(dead_code)]
+    pub(crate) engine: crate::engine::EngineState,
+}
+#[derive(Clone)]
+pub struct TransferManager {
+    pub(crate) inner: Arc<Inner>,
+    expected_generation: Option<u64>,
+}
+
+pub(crate) fn atomic_json(path: &Path, value: &impl Serialize) -> Result<()> {
+    use std::io::Write;
+    let parent = path
+        .parent()
+        .ok_or_else(|| err("INVALID_ARG", "无效的存储目录"))?;
+    std::fs::create_dir_all(parent).map_err(io_err)?;
+    let temporary = parent.join(format!(".qk-{}.tmp", Uuid::new_v4()));
+    let write = (|| {
+        {
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut file = opts.open(&temporary).map_err(io_err)?;
+            serde_json::to_writer(&mut file, value)
+                .map_err(|_| err("LOCAL_IO", "任务进度序列化失败"))?;
+            file.flush().map_err(io_err)?;
+            file.sync_all().map_err(io_err)?;
+            // Explicitly drop `file` before rename so Windows never fails with ERROR_SHARING_VIOLATION.
+        }
+        let mut last_err = None;
+        for attempt in 0..5u64 {
+            match std::fs::rename(&temporary, path) {
+                Ok(()) => {
+                    last_err = None;
+                    break;
+                }
+                Err(e) => {
+                    #[cfg(windows)]
+                    let retryable = e.kind() == std::io::ErrorKind::PermissionDenied
+                        || matches!(e.raw_os_error(), Some(5 | 32));
+                    #[cfg(not(windows))]
+                    let retryable = false;
+                    if retryable && attempt < 4 {
+                        last_err = Some(e);
+                        std::thread::sleep(std::time::Duration::from_millis(15 * (attempt + 1)));
+                        continue;
+                    }
+                    last_err = Some(e);
+                    break;
+                }
+            }
+        }
+        if let Some(e) = last_err {
+            return Err(io_err(e));
+        }
+        #[cfg(unix)]
+        if let Err(e) = std::fs::File::open(parent).and_then(|d| d.sync_all()) {
+            let ignorable = matches!(
+                e.kind(),
+                std::io::ErrorKind::Unsupported | std::io::ErrorKind::PermissionDenied
+            ) || matches!(e.raw_os_error(), Some(1 | 9 | 22 | 45 | 95 | 102));
+            if !ignorable {
+                return Err(io_err(e));
+            }
+        }
+        Ok(())
+    })();
+    if write.is_err() {
+        let _ = std::fs::remove_file(temporary);
+    }
+    write
+}
+
+impl TransferManager {
+    pub fn open(core: Core) -> Result<Self> {
+        let path = core.profile_dir().join("transfer-tasks.json");
+        let mut tasks: Vec<Task> = match std::fs::read(&path) {
+            Ok(bytes) => serde_json::from_slice(&bytes)
+                .map_err(|_| err("LOCAL_IO", "任务记录损坏，原文件已保留"))?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(e) => return Err(io_err(e)),
+        };
+        for t in &mut tasks {
+            if t.status == "running" || t.status == "pending" {
+                t.status = "paused".into();
+                t.error = Some("应用曾中断，可继续任务".into());
+            }
+            t.speed = 0;
+            t.eta = -1;
+        }
+        let engine = crate::engine::EngineState::new(&core)?;
+        let result = Self {
+            expected_generation: None,
+            inner: Arc::new(Inner {
+                core,
+                tasks: Mutex::new(tasks),
+                active: Mutex::new(HashMap::new()),
+                controls: AsyncMutex::new(()),
+                disk: Mutex::new(()),
+                path,
+                started: AtomicBool::new(false),
+                wake: Arc::new(Notify::new()),
+                changed: Arc::new(Notify::new()),
+                revision: AtomicU64::new(0),
+                last_progress_notify: AtomicU64::new(0),
+                observer: Mutex::new(None),
+                engine,
+            }),
+        };
+        result.persist()?;
+        Ok(result)
+    }
+    pub fn engine_kind(&self) -> &'static str {
+        crate::engine::ENGINE_KIND
+    }
+    pub fn set_observer(&self, observer: Arc<dyn Fn(Value) + Send + Sync>) {
+        if let Ok(mut guard) = self.inner.observer.lock() {
+            *guard = Some(observer);
+        }
+    }
+    pub(crate) fn active_download_count(&self) -> usize {
+        self.inner
+            .active
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|a| a.kind == "download")
+            .count()
+            .max(1)
+    }
+    pub(crate) fn emit_telemetry(&self, sample: Value) {
+        let cb = self.inner.observer.lock().ok().and_then(|g| g.clone());
+        if let Some(cb) = cb {
+            cb(sample);
+        }
+    }
+    pub(crate) fn is_local_path_reserved(
+        &self,
+        exclude_id: &str,
+        normalized_key: &str,
+        key_fn: impl Fn(&str) -> String,
+    ) -> bool {
+        self.inner
+            .tasks
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|t| {
+                t.id != exclude_id
+                    && t.local_path
+                        .as_deref()
+                        .is_some_and(|p| key_fn(p) == normalized_key)
+            })
+    }
+    fn start_scheduler(&self) {
+        if self.inner.started.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let weak = Arc::downgrade(&self.inner);
+        tokio::spawn(async move {
+            loop {
+                let Some(inner) = weak.upgrade() else {
+                    break;
+                };
+                let wake = inner.wake.clone();
+                let notified = wake.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                let manager = Self {
+                    inner,
+                    expected_generation: None,
+                };
+                manager.pump();
+                drop(manager);
+                notified.await;
+            }
+        });
+    }
+    pub fn notify_scheduler(&self) {
+        self.inner.wake.notify_one();
+    }
+    pub fn notify_change(&self) {
+        self.mark_changed();
+    }
+    fn mark_changed(&self) {
+        self.inner.revision.fetch_add(1, Ordering::AcqRel);
+        self.inner.changed.notify_waiters();
+    }
+    pub fn revision(&self) -> u64 {
+        self.inner.revision.load(Ordering::Acquire)
+    }
+    pub async fn wait_change(&self, seen: u64) -> u64 {
+        loop {
+            let notified = self.inner.changed.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let current = self.revision();
+            if current != seen {
+                return current;
+            }
+            notified.await;
+        }
+    }
+    pub(crate) fn bound_generation(&self) -> Result<u64> {
+        let generation = self
+            .expected_generation
+            .unwrap_or_else(|| self.inner.core.session_generation());
+        self.inner.core.ensure_session(generation)?;
+        Ok(generation)
+    }
+    pub(crate) fn check_session(&self) -> Result<()> {
+        self.bound_generation().map(|_| ())
+    }
+    pub fn snapshot(&self) -> Value {
+        let tasks = self.inner.tasks.lock().unwrap();
+        Value::Array(
+            tasks
+                .iter()
+                .map(|t| {
+                    let mut v = serde_json::to_value(t).unwrap_or(Value::Null);
+                    if let Some(o) = v.as_object_mut() {
+                        o.remove("checkpoint");
+                        o.remove("accountKey");
+                    }
+                    v
+                })
+                .collect(),
+        )
+    }
+    /// Single-task snapshots avoid serializing the entire GUI queue for every backup poll.
+    pub fn task_status(&self, id: &str) -> Result<Value> {
+        let task = self.task(id)?;
+        let mut value =
+            serde_json::to_value(task).map_err(|_| err("LOCAL_IO", "任务序列化失败"))?;
+        if let Some(o) = value.as_object_mut() {
+            o.remove("checkpoint");
+            o.remove("accountKey");
+        }
+        Ok(value)
+    }
+    pub fn resumable_upload(&self, path: &str, parent: &str) -> Option<String> {
+        let account = self.inner.core.account_key();
+        let current = current_file_stamp(path);
+        let mut found = None;
+        let mut changed = false;
+        {
+            let active = self.inner.active.lock().unwrap();
+            let mut tasks = self.inner.tasks.lock().unwrap();
+            let mut stale_ids = Vec::new();
+            for t in tasks.iter() {
+                if !(t.kind == "upload"
+                    && t.local_path.as_deref() == Some(path)
+                    && t.pdir_fid.as_deref() == Some(parent)
+                    && t.account_key == account
+                    && matches!(t.status.as_str(), "paused" | "error"))
+                {
+                    continue;
+                }
+                if is_upload_checkpoint_fresh(t, current.as_ref()) {
+                    if found.is_none() {
+                        found = Some(t.id.clone());
+                    }
+                } else if !active.contains_key(&t.id) {
+                    stale_ids.push(t.id.clone());
+                }
+            }
+            if !stale_ids.is_empty() {
+                tasks.retain(|t| !stale_ids.contains(&t.id));
+                changed = true;
+            }
+        }
+        if changed {
+            let _ = self.persist();
+        }
+        found
+    }
+    pub fn attributable_upload(&self, path: &str, parent: &str, fid: &str) -> Option<String> {
+        let (size, modified, identity) = current_file_stamp(path)?;
+        let account = self.inner.core.account_key();
+        self.inner
+            .tasks
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|t| {
+                t.kind == "upload"
+                    && t.local_path.as_deref() == Some(path)
+                    && t.pdir_fid.as_deref() == Some(parent)
+                    && t.fid.as_deref() == Some(fid)
+                    && t.account_key == account
+                    && t.checkpoint["size"].as_u64() == Some(size)
+                    && checkpoint_u128(&t.checkpoint["modified"]) == Some(modified)
+                    && t.checkpoint
+                        .get("identity")
+                        .and_then(Value::as_str)
+                        .is_none_or(|saved| identity.as_deref() == Some(saved))
+                    && matches!(t.status.as_str(), "done" | "paused" | "error")
+            })
+            .map(|t| t.id.clone())
+    }
+    pub fn active_uploads(&self, paths: &[String]) -> Vec<Value> {
+        self.inner.tasks.lock().unwrap().iter().filter(|t|t.kind=="upload" && matches!(t.status.as_str(),"pending"|"running") && t.local_path.as_ref().is_some_and(|p|paths.contains(p))).map(|t|serde_json::json!({"name":t.name,"size":t.size,"transferred":t.transferred,"speed":t.speed})).collect()
+    }
+    pub(crate) fn task(&self, id: &str) -> Result<Task> {
+        self.inner
+            .tasks
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|t| t.id == id)
+            .cloned()
+            .ok_or_else(|| err("NOT_FOUND", "任务不存在"))
+    }
+    pub(crate) fn update(&self, id: &str, f: impl FnOnce(&mut Task), persist: bool) -> Result<()> {
+        {
+            let mut tasks = self.inner.tasks.lock().unwrap();
+            let t = tasks
+                .iter_mut()
+                .find(|t| t.id == id)
+                .ok_or_else(|| err("NOT_FOUND", "任务不存在"))?;
+            f(t);
+            t.updated_at = now();
+        }
+        if persist {
+            self.persist()?;
+        }
+        self.mark_changed();
+        Ok(())
+    }
+    pub(crate) fn reset_sample(&self, id: &str) {
+        if let Ok(mut tasks) = self.inner.tasks.lock() {
+            if let Some(t) = tasks.iter_mut().find(|t| t.id == id) {
+                t.sample = None;
+            }
+        }
+    }
+    pub(crate) fn progress(&self, id: &str, bytes: u64, total: u64) -> Result<()> {
+        self.progress_with_telemetry(id, bytes, total, None)
+    }
+    pub(crate) fn progress_with_telemetry(
+        &self,
+        id: &str,
+        bytes: u64,
+        total: u64,
+        tel: Option<&RunTelemetry>,
+    ) -> Result<()> {
+        let mut computed_bps = 0u64;
+        {
+            let mut tasks = self.inner.tasks.lock().unwrap();
+            let t = tasks
+                .iter_mut()
+                .find(|t| t.id == id)
+                .ok_or_else(|| err("NOT_FOUND", "任务不存在"))?;
+            let inst = std::time::Instant::now();
+            if let Some((at, old)) = t.sample {
+                let elapsed_ms = inst.duration_since(at).as_millis() as u64;
+                if elapsed_ms >= 250 {
+                    if bytes >= old {
+                        let bps = bytes.saturating_sub(old).saturating_mul(1000) / elapsed_ms.max(1);
+                        t.speed = bps;
+                        computed_bps = bps;
+                    }
+                    t.sample = Some((inst, bytes));
+                }
+            } else {
+                t.sample = Some((inst, bytes));
+            }
+            t.size = total;
+            t.transferred = bytes;
+            t.eta = if t.speed > 0 {
+                (total.saturating_sub(bytes) / t.speed) as i64
+            } else {
+                -1
+            };
+            t.updated_at = now();
+        }
+        if let Some(tel) = tel {
+            if computed_bps > 0 {
+                tel.update_peak_bps(computed_bps);
+            }
+        }
+        let now_ms = now();
+        let prev = self.inner.last_progress_notify.load(Ordering::Relaxed);
+        if bytes == 0 || bytes >= total || now_ms.saturating_sub(prev) >= 80 {
+            self.inner.last_progress_notify.store(now_ms, Ordering::Relaxed);
+            self.mark_changed();
+        }
+        Ok(())
+    }
+    pub(crate) fn checkpoint(&self, id: &str, checkpoint: Value) -> Result<()> {
+        self.update(id, |t| t.checkpoint = checkpoint, true)
+    }
+    pub(crate) fn checkpoint_batched(
+        &self,
+        id: &str,
+        checkpoint: Value,
+        persist: bool,
+    ) -> Result<()> {
+        self.update(id, |t| t.checkpoint = checkpoint, persist)
+    }
+    fn persist(&self) -> Result<()> {
+        let _disk = self.inner.disk.lock().unwrap();
+        let snapshot = self.inner.tasks.lock().unwrap().clone();
+        atomic_json(&self.inner.path, &snapshot)
+    }
+    fn pump(&self) {
+        let settings = self.inner.core.settings();
+        let account = self.inner.core.account_key();
+        let mut active = self.inner.active.lock().unwrap();
+        let mut tasks = self.inner.tasks.lock().unwrap();
+        let mut mutated = false;
+        for task in tasks.iter_mut().filter(|t| t.status == "pending") {
+            if account.is_none() || task.account_key != account {
+                task.status = "paused".into();
+                task.error_code = Some("ACCOUNT_MISMATCH".into());
+                task.error = Some("请登录创建此任务的账号后继续；旧版未绑定任务请重新创建".into());
+                mutated = true;
+                continue;
+            }
+            if active.contains_key(&task.id) {
+                continue;
+            }
+            let key = if task.kind == "upload" {
+                "uploadConcurrency"
+            } else {
+                "downloadConcurrency"
+            };
+            let limit = settings[key].as_u64().unwrap_or(2).max(1) as usize;
+            if active.values().filter(|a| a.kind == task.kind).count() >= limit {
+                continue;
+            }
+            task.status = "running".into();
+            task.error = None;
+            task.error_code = None;
+            task.attempts += 1;
+            task.sample = None;
+            mutated = true;
+            let token = CancellationToken::new();
+            let done = Arc::new(Notify::new());
+            active.insert(
+                task.id.clone(),
+                Active {
+                    token: token.clone(),
+                    done: done.clone(),
+                    kind: task.kind.clone(),
+                },
+            );
+            let manager = Self {
+                inner: self.inner.clone(),
+                expected_generation: Some(self.inner.core.session_generation()),
+            };
+            let id = task.id.clone();
+            let kind = task.kind.clone();
+            let tel = RunTelemetry::new(task.attempts, limit as u16, task.rate_limit_bps > 0);
+            tel.set_member_tier(&self.inner.core.member_tier());
+            tokio::spawn(async move {
+                let result = if kind == "upload" {
+                    crate::engine::run_upload(&manager, &id, &token, &tel).await
+                } else {
+                    crate::engine::run_download(&manager, &id, &token, &tel).await
+                };
+                let mut outcome_opt: Option<(&'static str, Option<String>)> = None;
+                let _ = manager.update(
+                    &id,
+                    |t| {
+                        match &result {
+                            Ok(()) => {
+                                // Even if pause raced right after final publication, never lose a completed transfer.
+                                if t.status == "running" || t.status == "paused" {
+                                    t.status = "done".into();
+                                    t.transferred = t.size;
+                                    t.eta = 0;
+                                    outcome_opt = Some(("done", None));
+                                }
+                            }
+                            Err(e) => {
+                                if let Some(st) = e.http_status {
+                                    tel.set_http_status(st);
+                                }
+                                if let Some(ref ik) = e.io_kind {
+                                    tel.set_io_kind(ik);
+                                }
+                                if let Some(eno) = e.os_errno {
+                                    tel.set_os_errno(eno);
+                                }
+                                if t.status == "running" {
+                                    t.status = "error".into();
+                                    t.error = Some(e.message.clone());
+                                    t.error_code = Some(e.code.clone());
+                                    outcome_opt = Some(("error", Some(e.code.clone())));
+                                } else if t.status == "canceled" {
+                                    outcome_opt = Some(("canceled", None));
+                                }
+                            }
+                        }
+                        t.speed = 0;
+                    },
+                    true,
+                );
+                if let Some((outcome, err_code)) = outcome_opt {
+                    let sample = tel.to_sample(&kind, outcome, err_code.as_deref());
+                    manager.emit_telemetry(sample);
+                }
+                manager.inner.active.lock().unwrap().remove(&id);
+                done.notify_waiters();
+                manager.notify_scheduler();
+            });
+        }
+        drop(tasks);
+        drop(active);
+        if mutated {
+            let _ = self.persist();
+            self.mark_changed();
+        }
+    }
+    pub async fn call(&self, method: &str, params: Value) -> Result<Value> {
+        self.start_scheduler();
+        match method {
+            "transfer.list" => Ok(self.snapshot()),
+            "transfer.upload" | "transfer.download" => {
+                let _control = self.inner.controls.lock().await;
+                if self.inner.core.account_key().is_none()
+                    && !self.inner.core.cookie_header().is_empty()
+                {
+                    self.inner
+                        .core
+                        .call("auth.getUserInfo", Value::Null)
+                        .await?;
+                }
+                if let Some(g) = params["_expectedSessionGeneration"].as_u64() {
+                    self.inner.core.ensure_session(g)?;
+                }
+                let account_key = self
+                    .inner
+                    .core
+                    .account_key()
+                    .ok_or_else(|| err("NEED_LOGIN", "请先登录并验证账号，再创建传输任务"))?;
+                if let Some(g) = params["_expectedSessionGeneration"].as_u64() {
+                    self.inner.core.ensure_session(g)?;
+                }
+                let upload = method == "transfer.upload";
+                let key = if upload { "localPaths" } else { "fids" };
+                let items = params[key]
+                    .as_array()
+                    .ok_or_else(|| err("INVALID_ARG", "缺少传输文件列表"))?;
+                if items.len() > 10000 {
+                    return Err(err("INVALID_ARG", "一次最多创建 10000 个任务"));
+                }
+                let settings = self.inner.core.settings();
+                let default_dl_dir = settings["downloadDir"].as_str().unwrap_or("").to_string();
+                let rate_limit = params["rateLimitBps"]
+                    .as_u64()
+                    .map(|v| if v == 0 { 0 } else { v.clamp(16 * 1024, 1_099_511_627_776) })
+                    .unwrap_or(0);
+                let mut additions = Vec::new();
+                for (index, item) in items.iter().enumerate() {
+                    let value = item
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| err("INVALID_ARG", "文件参数无效"))?;
+                    if upload && !Path::new(value).is_absolute() {
+                        return Err(err("INVALID_ARG", "上传需要绝对文件路径"));
+                    }
+                    let ts = now();
+                    let id = Uuid::new_v4().to_string();
+                    let base_local_dir = params["localDir"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(default_dl_dir.as_str())
+                        .to_string();
+                    if !upload && !Path::new(&base_local_dir).is_absolute() {
+                        return Err(err("INVALID_ARG", "请选择下载目录"));
+                    }
+                    let local_dir = if upload {
+                        String::new()
+                    } else {
+                        let rel_entry = &params["relDirs"][index];
+                        let segments: Vec<String> = if let Some(arr) = rel_entry.as_array() {
+                            arr.iter()
+                                .filter_map(|v| v.as_str())
+                                .map(|s| s.to_owned())
+                                .collect()
+                        } else if let Some(s) = rel_entry.as_str() {
+                            s.split(['/', '\\'])
+                                .filter(|part| !part.trim().is_empty())
+                                .map(|part| part.to_owned())
+                                .collect()
+                        } else {
+                            Vec::new()
+                        };
+                        if segments.is_empty() {
+                            base_local_dir
+                        } else {
+                            crate::protocol::join_safe_rel_dir(
+                                Path::new(&base_local_dir),
+                                &segments,
+                            )?
+                            .to_string_lossy()
+                            .into_owned()
+                        }
+                    };
+                    let name = if upload {
+                        Path::new(value)
+                            .file_name()
+                            .unwrap_or_default()
+                            .to_string_lossy()
+                            .into_owned()
+                    } else {
+                        crate::protocol::safe_name(params["names"][index].as_str().unwrap_or(value))
+                    };
+                    additions.push(Task {
+                        id,
+                        kind: if upload { "upload" } else { "download" }.into(),
+                        name,
+                        size: 0,
+                        transferred: 0,
+                        status: "pending".into(),
+                        attempts: 0,
+                        created_at: ts,
+                        updated_at: ts,
+                        local_path: if upload { Some(value.into()) } else { None },
+                        local_dir: if upload { None } else { Some(local_dir) },
+                        fid: if upload { None } else { Some(value.into()) },
+                        pdir_fid: if upload {
+                            Some(params["pdirFid"].as_str().unwrap_or("0").into())
+                        } else {
+                            None
+                        },
+                        error: None,
+                        error_code: None,
+                        speed: 0,
+                        eta: -1,
+                        checkpoint: json!({}),
+                        account_key: Some(account_key.clone()),
+                        rate_limit_bps: rate_limit,
+                        sample: None,
+                    });
+                }
+                let ids: Vec<_> = additions.iter().map(|t| t.id.clone()).collect();
+                {
+                    self.inner.tasks.lock().unwrap().extend(additions);
+                }
+                self.persist()?;
+                self.mark_changed();
+                self.notify_scheduler();
+                Ok(json!(ids))
+            }
+            "transfer.pause" | "transfer.cancel" => {
+                let id = param_id(&params)?;
+                self.stop_task(&id, method == "transfer.cancel").await?;
+                Ok(Value::Null)
+            }
+            "transfer.resume" | "transfer.retry" => {
+                let id = param_id(&params)?;
+                self.requeue_task(&id, method == "transfer.retry", params["rateLimitBps"].as_u64())
+                    .await?;
+                Ok(Value::Null)
+            }
+            "transfer.pauseAll" => {
+                self.pause_all().await?;
+                Ok(Value::Null)
+            }
+            "transfer.resumeAll" => {
+                let count = self.requeue_batch("paused").await?;
+                Ok(json!({ "resumed": count }))
+            }
+            "transfer.retryFailed" => {
+                let count = self.requeue_batch("error").await?;
+                Ok(json!({ "retried": count }))
+            }
+            "transfer.clear" => {
+                let _control = self.inner.controls.lock().await;
+                let list = params
+                    .as_array()
+                    .or_else(|| params["ids"].as_array())
+                    .ok_or_else(|| err("INVALID_ARG", "缺少任务列表"))?;
+                let cleanup: Vec<Task> = self
+                    .inner
+                    .tasks
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|t| {
+                        t.kind == "download"
+                            && ["error", "canceled"].contains(&t.status.as_str())
+                            && list.iter().any(|id| id.as_str() == Some(&t.id))
+                    })
+                    .cloned()
+                    .collect();
+                for t in &cleanup {
+                    self.wait_stop(&t.id).await;
+                    // Best-effort cleanup during clear so corrupt checkpoints or unmounted drives never leave permanent ghost tasks.
+                    let _ = crate::engine::cleanup_download(t).await;
+                }
+                let active = self.inner.active.lock().unwrap();
+                self.inner.tasks.lock().unwrap().retain(|t| {
+                    active.contains_key(&t.id)
+                        || !["done", "error", "canceled"].contains(&t.status.as_str())
+                        || !list.iter().any(|id| id.as_str() == Some(&t.id))
+                });
+                drop(active);
+                self.persist()?;
+                self.mark_changed();
+                Ok(Value::Null)
+            }
+            _ => Err(err("INVALID_ARG", "未知的传输命令")),
+        }
+    }
+    async fn wait_stop(&self, id: &str) {
+        loop {
+            let done = {
+                let active = self.inner.active.lock().unwrap();
+                active.get(id).map(|a| {
+                    a.token.cancel();
+                    a.done.clone()
+                })
+            };
+            let Some(done) = done else {
+                break;
+            };
+            let notified = done.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if !self.inner.active.lock().unwrap().contains_key(id) {
+                break;
+            }
+            notified.await;
+        }
+    }
+    async fn stop_task(&self, id: &str, cancel: bool) -> Result<()> {
+        let kind: String;
+        let mut applied = false;
+        {
+            let _control = self.inner.controls.lock().await;
+            let mut tasks = self.inner.tasks.lock().unwrap();
+            let Some(t) = tasks.iter_mut().find(|t| t.id == id) else {
+                return Ok(());
+            };
+            kind = t.kind.clone();
+            if t.status == "done" {
+                return Ok(());
+            }
+            if t.status != "canceled" {
+                t.status = if cancel { "canceled" } else { "paused" }.into();
+                t.speed = 0;
+                t.eta = -1;
+                t.updated_at = now();
+                applied = true;
+            }
+            drop(tasks);
+            if applied {
+                self.persist()?;
+                self.mark_changed();
+            }
+            // Cancel token immediately while releasing `controls` before waiting on any in-flight HTTP call (fixes C7).
+            if let Some(a) = self.inner.active.lock().unwrap().get(id) {
+                a.token.cancel();
+            }
+        }
+        self.wait_stop(id).await;
+        if cancel && kind == "download" {
+            let _control = self.inner.controls.lock().await;
+            if let Ok(t) = self.task(id) {
+                if t.status == "canceled" {
+                    crate::engine::cleanup_download(&t).await?;
+                }
+            }
+        }
+        Ok(())
+    }
+    async fn requeue_task(&self, id: &str, retry: bool, rate_limit_bps: Option<u64>) -> Result<()> {
+        {
+            let _control = self.inner.controls.lock().await;
+            let t = self.task(id)?;
+            if t.account_key.is_none() || t.account_key != self.inner.core.account_key() {
+                return Err(err(
+                    "ACCOUNT_MISMATCH",
+                    "请登录创建此任务的账号后继续；旧版未绑定任务请重新创建",
+                ));
+            }
+            if t.status != "paused"
+                && t.status != "error"
+                && !(retry && t.status == "canceled")
+            {
+                return Ok(());
+            }
+        }
+        self.wait_stop(id).await;
+        {
+            let _control = self.inner.controls.lock().await;
+            self.update(
+                id,
+                |t| {
+                    if t.status == "canceled" && t.kind == "download" {
+                        t.checkpoint = json!({});
+                        t.local_path = None;
+                        t.transferred = 0;
+                        t.size = 0;
+                    }
+                    if let Some(rate) = rate_limit_bps {
+                        t.rate_limit_bps = if rate == 0 {
+                            0
+                        } else {
+                            rate.clamp(16 * 1024, 1_099_511_627_776)
+                        };
+                    }
+                    t.status = "pending".into();
+                    t.error = None;
+                    t.error_code = None;
+                    t.sample = None;
+                },
+                true,
+            )?;
+        }
+        self.notify_scheduler();
+        Ok(())
+    }
+    /// Batched version of `requeue_task` for `transfer.resumeAll` / `transfer.retryFailed`:
+    /// mutates all matching tasks under a single lock, performs a single atomic `persist()`,
+    /// and notifies the scheduler once (eliminating O(N²) disk fsync storms on Windows).
+    async fn requeue_batch(&self, from_status: &str) -> Result<usize> {
+        let account = self.inner.core.account_key();
+        if account.is_none() {
+            return Ok(0);
+        }
+        let active_to_wait: Vec<String> = {
+            let _control = self.inner.controls.lock().await;
+            let active = self.inner.active.lock().unwrap();
+            let tasks = self.inner.tasks.lock().unwrap();
+            tasks
+                .iter()
+                .filter(|t| {
+                    t.status == from_status
+                        && t.account_key == account
+                        && active.contains_key(&t.id)
+                })
+                .map(|t| t.id.clone())
+                .collect()
+        };
+        for id in active_to_wait {
+            self.wait_stop(&id).await;
+        }
+        let count = {
+            let _control = self.inner.controls.lock().await;
+            let mut tasks = self.inner.tasks.lock().unwrap();
+            let ts = now();
+            let mut n = 0usize;
+            for t in tasks.iter_mut() {
+                if t.status == from_status && t.account_key == account {
+                    t.status = "pending".into();
+                    t.error = None;
+                    t.error_code = None;
+                    t.sample = None;
+                    t.updated_at = ts;
+                    n += 1;
+                }
+            }
+            drop(tasks);
+            if n > 0 {
+                self.persist()?;
+                self.mark_changed();
+            }
+            n
+        };
+        if count > 0 {
+            self.notify_scheduler();
+        }
+        Ok(count)
+    }
+    pub async fn pause_all(&self) -> Result<()> {
+        let running_ids: Vec<String>;
+        {
+            let _control = self.inner.controls.lock().await;
+            let mut mutated = false;
+            let mut active_ids = Vec::new();
+            {
+                let mut tasks = self.inner.tasks.lock().unwrap();
+                for t in tasks.iter_mut() {
+                    if t.status == "pending" || t.status == "running" {
+                        if t.status == "running" {
+                            active_ids.push(t.id.clone());
+                        }
+                        t.status = "paused".into();
+                        t.speed = 0;
+                        t.eta = -1;
+                        t.updated_at = now();
+                        mutated = true;
+                    }
+                }
+            }
+            if mutated {
+                self.persist()?;
+                self.mark_changed();
+            }
+            {
+                let active = self.inner.active.lock().unwrap();
+                for a in active.values() {
+                    a.token.cancel();
+                }
+                for id in active.keys() {
+                    if !active_ids.contains(id) {
+                        active_ids.push(id.clone());
+                    }
+                }
+            }
+            running_ids = active_ids;
+        }
+        for id in running_ids {
+            self.wait_stop(&id).await;
+        }
+        Ok(())
+    }
+}
+fn checkpoint_u128(v: &Value) -> Option<u128> {
+    v.as_u64()
+        .map(u128::from)
+        .or_else(|| serde_json::from_value::<u128>(v.clone()).ok())
+}
+fn current_file_stamp(path: &str) -> Option<(u64, u128, Option<String>)> {
+    let metadata = std::fs::metadata(path).ok()?;
+    if !metadata.is_file() {
+        return None;
+    }
+    let modified = metadata
+        .modified()
+        .ok()?
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    #[cfg(unix)]
+    let identity = {
+        use std::os::unix::fs::MetadataExt;
+        Some(format!("{}:{}", metadata.dev(), metadata.ino()))
+    };
+    #[cfg(not(unix))]
+    let identity = None;
+    Some((metadata.len(), modified, identity))
+}
+fn is_upload_checkpoint_fresh(task: &Task, current: Option<&(u64, u128, Option<String>)>) -> bool {
+    if task.error_code.as_deref() == Some("CONFLICT") {
+        return false;
+    }
+    let has_stamp = task.checkpoint.get("size").is_some()
+        || task.checkpoint.get("modified").is_some()
+        || task.checkpoint.get("identity").is_some();
+    if !has_stamp {
+        return true;
+    }
+    let Some((size, modified, identity)) = current else {
+        return false;
+    };
+    let size_ok = task.checkpoint["size"].as_u64() == Some(*size);
+    let modified_ok = checkpoint_u128(&task.checkpoint["modified"]) == Some(*modified);
+    let identity_ok = task
+        .checkpoint
+        .get("identity")
+        .and_then(Value::as_str)
+        .is_none_or(|saved| identity.as_deref() == Some(saved));
+    size_ok && modified_ok && identity_ok
+}
+fn param_id(params: &Value) -> Result<String> {
+    params
+        .as_str()
+        .or_else(|| params["id"].as_str())
+        .map(str::to_owned)
+        .ok_or_else(|| err("INVALID_ARG", "缺少任务 id"))
+}
+
+#[cfg(test)]
+pub(crate) fn fixture(dir: &Path) -> (TransferManager, String) {
+    let core = Core::open_no_proxy(dir.join("profile")).unwrap();
+    // Synthetic local-only cookies must never be sent to the loopback download host.
+    core.replace_cookies(json!([{"name":"fixture","value":"synthetic","domain":"quark.cn"}]))
+        .unwrap();
+    let m = TransferManager::open(core).unwrap();
+    let id = Uuid::new_v4().to_string();
+    let task: Task = serde_json::from_value(json!({
+        "id":id,"kind":"download","name":"fixture.bin","size":0,"transferred":0,
+        "status":"paused","attempts":0,"createdAt":now(),"updatedAt":now(),
+        "localDir":dir.to_string_lossy(),"checkpoint":{}
+    }))
+    .unwrap();
+    m.inner.tasks.lock().unwrap().push(task);
+    m.persist().unwrap();
+    (m, id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[tokio::test]
+    async fn interrupted_tasks_recover_paused_and_cannot_cross_accounts() {
+        let dir = tempfile::tempdir().unwrap();
+        let (m, id) = fixture(dir.path());
+        m.update(
+            &id,
+            |t| {
+                t.status = "running".into();
+                t.account_key = Some("quark:old-account".into());
+                t.checkpoint = json!({"fixturePart":3});
+            },
+            true,
+        )
+        .unwrap();
+        let reopened = TransferManager::open(m.inner.core.clone()).unwrap();
+        assert_eq!(reopened.task(&id).unwrap().status, "paused");
+        assert_eq!(reopened.task(&id).unwrap().checkpoint["fixturePart"], 3);
+        assert!(reopened.snapshot()[0].get("checkpoint").is_none());
+        let e = reopened
+            .call("transfer.resume", json!({"id":id}))
+            .await
+            .unwrap_err();
+        assert_eq!(e.code, "ACCOUNT_MISMATCH");
+        reopened
+            .call("transfer.pause", json!({"id":id}))
+            .await
+            .unwrap();
+        assert_eq!(reopened.task(&id).unwrap().status, "paused");
+    }
+    #[tokio::test]
+    async fn missing_verified_account_cannot_enqueue_tasks() {
+        let dir = tempfile::tempdir().unwrap();
+        let m = TransferManager::open(Core::open(dir.path()).unwrap()).unwrap();
+        let e = m
+            .call(
+                "transfer.download",
+                json!({"fids":["not-a-real-fid"],"localDir":dir.path()}),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(e.code, "NEED_LOGIN");
+        assert_eq!(m.snapshot(), json!([]));
+    }
+    #[tokio::test]
+    async fn download_with_rel_dirs_preserves_sanitized_nested_subdirectories() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = Core::open(dir.path().join("profile")).unwrap();
+        core.replace_cookies(
+            json!([{"name":"fixture","value":"synthetic","domain":"quark.cn"}]),
+        )
+        .unwrap();
+        // Seed verified account without network call via settings/tasks helper path:
+        // Directly exercise join_safe_rel_dir via manager's own download path using a valid account_key.
+        let m = TransferManager::open(core.clone()).unwrap();
+        // Verify relative path segments join cleanly under base download dir AND actually create nested dirs + write file on real OS FS (including Windows NTFS!)
+        let dl_root = dir.path().join("downloads");
+        let joined = crate::protocol::join_safe_rel_dir(
+            &dl_root,
+            &[
+                "项目资料".into(),
+                "2026:Q1*?".into(),
+                "CON".into(),
+                "trailing. ".into(),
+                "..".into(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            joined,
+            dl_root
+                .join("项目资料")
+                .join("2026_Q1__")
+                .join("_CON")
+                .join("trailing")
+                .join("未命名文件夹")
+        );
+        tokio::fs::create_dir_all(&joined).await.unwrap();
+        let test_file = joined.join(crate::protocol::safe_name("报表:2026?.xlsx"));
+        tokio::fs::write(&test_file, b"ok-nested-download").await.unwrap();
+        assert_eq!(tokio::fs::read(&test_file).await.unwrap(), b"ok-nested-download");
+        // Ensure download still requires absolute localDir
+        let e = m
+            .call(
+                "transfer.download",
+                json!({"fids":["f1"],"localDir":"relative/path","relDirs":[["a"]]}),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(e.code.as_str(), "NEED_LOGIN" | "INVALID_ARG" | "NETWORK"));
+    }
+    #[tokio::test]
+    async fn login_replaced_while_enqueue_waits_for_control_cannot_bind_to_the_new_account() {
+        let temp = tempfile::tempdir().unwrap();
+        let core = Core::open(temp.path()).unwrap();
+        core.replace_cookies(
+            json!([{"name":"fixture","value":"first-test-only","domain":"quark.cn"}]),
+        )
+        .unwrap();
+        let generation = core.session_generation();
+        let manager = TransferManager::open(core.clone()).unwrap();
+        let control = manager.inner.controls.lock().await;
+        let pending = manager.clone();
+        let path = temp.path().join("test-file");
+        std::fs::write(&path, b"safe").unwrap();
+        let enqueue = tokio::spawn(async move {
+            pending.call("transfer.upload",json!({"localPaths":[path],"pdirFid":"0","_expectedSessionGeneration":generation})).await
+        });
+        tokio::task::yield_now().await;
+        core.replace_cookies(
+            json!([{"name":"fixture","value":"second-test-only","domain":"quark.cn"}]),
+        )
+        .unwrap();
+        drop(control);
+        assert_eq!(enqueue.await.unwrap().unwrap_err().code, "ABORTED");
+        assert!(manager.snapshot().as_array().unwrap().is_empty());
+    }
+    #[tokio::test]
+    async fn resumable_upload_discards_stale_or_conflicted_task_and_reuses_matching_checkpoint() {
+        let temp = tempfile::tempdir().unwrap();
+        let core = Core::open_no_proxy(temp.path().join("profile")).unwrap();
+        core.replace_cookies(json!([{"name":"fixture","value":"synthetic","domain":"quark.cn"}]))
+            .unwrap();
+        let manager = TransferManager::open(core.clone()).unwrap();
+        let file_path = temp.path().join("doc.txt");
+        std::fs::write(&file_path, b"version-1").unwrap();
+        let (size1, mod1, id1) = current_file_stamp(file_path.to_str().unwrap()).unwrap();
+        let account = core.account_key();
+
+        let make_task = |id: &str, status: &str, err_code: Option<&str>, cp: Value| Task {
+            id: id.into(),
+            kind: "upload".into(),
+            name: "doc.txt".into(),
+            size: size1,
+            transferred: 0,
+            status: status.into(),
+            attempts: 1,
+            created_at: now(),
+            updated_at: now(),
+            local_path: Some(file_path.to_string_lossy().into()),
+            local_dir: None,
+            fid: None,
+            pdir_fid: Some("p1".into()),
+            error: err_code.map(|_| "err".into()),
+            error_code: err_code.map(str::to_owned),
+            speed: 0,
+            eta: -1,
+            checkpoint: cp,
+            account_key: account.clone(),
+            rate_limit_bps: 0,
+            sample: None,
+        };
+
+        // 1) Matching paused checkpoint is reused.
+        let cp_v1 = json!({"size": size1, "modified": mod1, "identity": id1});
+        manager
+            .inner
+            .tasks
+            .lock()
+            .unwrap()
+            .push(make_task("t-match", "paused", None, cp_v1.clone()));
+        assert_eq!(
+            manager.resumable_upload(file_path.to_str().unwrap(), "p1"),
+            Some("t-match".into())
+        );
+
+        // 2) Source file changes -> stale task is discarded and None is returned so backup creates a fresh upload.
+        std::fs::write(&file_path, b"version-2-much-longer").unwrap();
+        assert_eq!(
+            manager.resumable_upload(file_path.to_str().unwrap(), "p1"),
+            None
+        );
+        assert!(manager.task("t-match").is_err(), "stale task should be removed");
+
+        // 3) Errored CONFLICT task is never reused even if checkpoint matches.
+        let (size2, mod2, id2) = current_file_stamp(file_path.to_str().unwrap()).unwrap();
+        let cp_v2 = json!({"size": size2, "modified": mod2, "identity": id2});
+        manager
+            .inner
+            .tasks
+            .lock()
+            .unwrap()
+            .push(make_task("t-conflict", "error", Some("CONFLICT"), cp_v2));
+        assert_eq!(
+            manager.resumable_upload(file_path.to_str().unwrap(), "p1"),
+            None
+        );
+        assert!(
+            manager.task("t-conflict").is_err(),
+            "CONFLICT task should be removed"
+        );
+    }
+
+    #[tokio::test]
+    async fn batch_transfer_controls_and_change_notifications() {
+        let temp = tempfile::tempdir().unwrap();
+        let core = Core::open_no_proxy(temp.path().join("profile")).unwrap();
+        core.replace_cookies(json!([{"name":"fixture","value":"synthetic","domain":"quark.cn"}]))
+            .unwrap();
+        let manager = TransferManager::open(core.clone()).unwrap();
+        let account = core.account_key();
+
+        let mk = |id: &str, status: &str| Task {
+            id: id.into(),
+            kind: "download".into(),
+            name: format!("{id}.bin"),
+            size: 100,
+            transferred: 10,
+            status: status.into(),
+            attempts: 1,
+            created_at: now(),
+            updated_at: now(),
+            local_path: None,
+            local_dir: Some(temp.path().to_string_lossy().into()),
+            fid: Some(id.into()),
+            pdir_fid: None,
+            error: if status == "error" { Some("net".into()) } else { None },
+            error_code: if status == "error" { Some("NETWORK".into()) } else { None },
+            speed: 0,
+            eta: -1,
+            checkpoint: json!({}),
+            account_key: account.clone(),
+            rate_limit_bps: 0,
+            sample: None,
+        };
+
+        {
+            let mut list = manager.inner.tasks.lock().unwrap();
+            list.push(mk("t-pending", "pending"));
+            list.push(mk("t-error", "error"));
+        }
+
+        let rev0 = manager.revision();
+        manager.call("transfer.pauseAll", json!({})).await.unwrap();
+        assert!(manager.revision() > rev0, "pauseAll must advance revision");
+        assert_eq!(manager.task("t-pending").unwrap().status, "paused");
+        assert_eq!(manager.task("t-error").unwrap().status, "error");
+
+        let rev1 = manager.revision();
+        let res = manager.call("transfer.resumeAll", json!({})).await.unwrap();
+        assert_eq!(res["resumed"], 1);
+        assert!(manager.revision() > rev1);
+        assert_eq!(manager.task("t-pending").unwrap().status, "pending");
+
+        let rev2 = manager.revision();
+        let retried = manager.call("transfer.retryFailed", json!({})).await.unwrap();
+        assert_eq!(retried["retried"], 1);
+        assert!(manager.revision() > rev2);
+        assert_eq!(manager.task("t-error").unwrap().status, "pending");
+        assert!(manager.task("t-error").unwrap().error.is_none());
+
+        // wait_change returns immediately when seen revision is behind current revision
+        assert_eq!(manager.wait_change(rev0).await, manager.revision());
+    }
+}

@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag (e.g. v1.3.1)'
+        description: 'Release tag (e.g. v1.3.7)'
         required: true
       channel:
         description: 'Release channel (stable / beta)'
@@ -16,9 +16,9 @@ on:
         type: choice
         options: [stable, beta]
       min_version:
-        description: 'Optional minimum recommended client version (e.g. 1.3.6)'
+        description: 'Optional minimum client version (omit to keep updates optional)'
         required: false
-        default: '1.3.6'
+        default: ''
 
 permissions:
   contents: read
@@ -40,7 +40,7 @@ jobs:
           TAG_NAME: ${{ inputs.tag || github.ref_name }}
         run: |
           if [[ ! "$TAG_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9]+([.-][A-Za-z0-9]+)*)?$ ]]; then
-            echo 'Expected a version tag such as v1.3.2.'
+            echo 'Expected a version tag such as v1.3.7.'
             exit 1
           fi
           echo "name=$TAG_NAME" >> "$GITHUB_OUTPUT"
@@ -84,19 +84,58 @@ jobs:
           cache: npm
       - uses: dtolnay/rust-toolchain@stable
       - run: npm ci --ignore-scripts
-      - name: Apply optional official build overlay
+      - name: Verify required official release secrets
+        shell: pwsh
+        env:
+          ENGINE_REPO: ${{ secrets.QDL_PRIVATE_ENGINE_REPO }}
+          ENGINE_SSH_KEY: ${{ secrets.QDL_PRIVATE_ENGINE_SSH_KEY }}
+          OVERLAY_B64: ${{ secrets.QDL_PRIVATE_OVERLAY_B64 }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ([string]::IsNullOrWhiteSpace($env:ENGINE_REPO) -or [string]::IsNullOrWhiteSpace($env:ENGINE_SSH_KEY)) {
+            throw 'Missing required QDL_PRIVATE_ENGINE_REPO or QDL_PRIVATE_ENGINE_SSH_KEY secret; refusing to build an incomplete official release.'
+          }
+          if ([string]::IsNullOrWhiteSpace($env:OVERLAY_B64)) {
+            throw 'Missing required QDL_PRIVATE_OVERLAY_B64 secret; refusing to build an incomplete official release.'
+          }
+      - name: Fetch proprietary core engine from private repository
+        uses: actions/checkout@v5
+        with:
+          repository: ${{ secrets.QDL_PRIVATE_ENGINE_REPO }}
+          ref: ${{ secrets.QDL_PRIVATE_ENGINE_REF || 'main' }}
+          ssh-key: ${{ secrets.QDL_PRIVATE_ENGINE_SSH_KEY }}
+          path: _qdl_private_engine_stage
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Stage proprietary engine and official Hub overlay
+        shell: pwsh
         env:
           OVERLAY_B64: ${{ secrets.QDL_PRIVATE_OVERLAY_B64 }}
-        run: node -e "const fs=require('node:fs'),z=require('node:zlib');const b=(process.env.OVERLAY_B64||'').trim();if(b){fs.writeFileSync('crates/quark-core/src/hub.rs',z.gunzipSync(Buffer.from(b,'base64')));console.log('Applied official build overlay.');}"
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $src = Join-Path $PWD "_qdl_private_engine_stage/crates/quark-transfer/src/engine_private"
+          $dst = Join-Path $PWD "crates/quark-transfer/src/engine_private"
+          if (-not (Test-Path (Join-Path $src "mod.rs"))) {
+            throw 'Proprietary engine repository missing crates/quark-transfer/src/engine_private/mod.rs'
+          }
+          if (Test-Path $dst) { Remove-Item $dst -Recurse -Force }
+          Copy-Item $src $dst -Recurse -Force
+          Remove-Item (Join-Path $PWD "_qdl_private_engine_stage") -Recurse -Force
+          node -e "const fs=require('node:fs'),z=require('node:zlib');const b=(process.env.OVERLAY_B64||'').trim();if(!b){process.exit(1);}fs.writeFileSync('crates/quark-core/src/hub.rs',z.gunzipSync(Buffer.from(b,'base64')));"
+          Write-Host 'Staged proprietary core engine and official Hub overlay.'
       - run: npm run check:js
-      - run: cargo test --workspace --locked
+      - name: Run full official Rust test suite
+        env:
+          QDL_REQUIRE_PROPRIETARY_ENGINE: '1'
+        run: cargo test --workspace --locked --features quark-transfer/proprietary-engine
       - name: Build Windows NSIS Setup & Portable ZIP
         shell: pwsh
         env:
           CARGO_TARGET_DIR: ${{ github.workspace }}/target
+          QDL_REQUIRE_PROPRIETARY_ENGINE: '1'
         run: |
           $ErrorActionPreference = 'Stop'
-          npm run build -- --bundles nsis -- --locked
+          npm run build -- --bundles nsis -- --locked --features proprietary-engine
           $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
           $outDir = Join-Path $PWD "dist-release"
           New-Item -ItemType Directory -Force -Path $outDir | Out-Null
@@ -118,10 +157,17 @@ jobs:
           1. 双击「夸克网盘极简版.exe」即可运行，无需安装。
           2. 需要 Windows 10/11 系统自带的 Microsoft Edge WebView2 运行时。
           3. 如需开启在线更新与轻量前端热更新，可在设置中手动开启「连接作者服务器」。
+          4. 本官方完整版遵循官方使用许可，公开主体代码采用 AGPL-3.0-only，详见项目仓库 LICENSING.md。
           "@ | Set-Content -Path (Join-Path $stageInner "使用说明.txt") -Encoding UTF8
 
           $zipDest = Join-Path $outDir "QuarkDriveLite-$version-Windows-x64-Portable.zip"
           python -c "import zipfile, pathlib, sys; root=pathlib.Path(sys.argv[1]); out=pathlib.Path(sys.argv[2]); zf=zipfile.ZipFile(out, 'w', zipfile.ZIP_DEFLATED, compresslevel=9); [zf.write(p, p.relative_to(root).as_posix()) for p in sorted(root.rglob('*')) if p.is_file()]; zf.close()" $portableStage $zipDest
+      - name: Scrub private source tree from runner workspace
+        if: always()
+        shell: pwsh
+        run: |
+          Remove-Item -Path "_qdl_private_engine_stage", "crates/quark-transfer/src/engine_private" -Recurse -Force -ErrorAction SilentlyContinue
+          git checkout -- crates/quark-core/src/hub.rs 2>$null | Out-Null
       - uses: actions/upload-artifact@v4
         with:
           name: release-windows-x64
@@ -146,18 +192,52 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev libfuse2 librsvg2-dev libayatana-appindicator3-dev
       - run: npm ci --ignore-scripts
-      - name: Apply optional official build overlay
+      - name: Verify required official release secrets
+        env:
+          ENGINE_REPO: ${{ secrets.QDL_PRIVATE_ENGINE_REPO }}
+          ENGINE_SSH_KEY: ${{ secrets.QDL_PRIVATE_ENGINE_SSH_KEY }}
+          OVERLAY_B64: ${{ secrets.QDL_PRIVATE_OVERLAY_B64 }}
+        run: |
+          if [[ -z "${ENGINE_REPO// }" || -z "${ENGINE_SSH_KEY// }" ]]; then
+            echo 'Missing required QDL_PRIVATE_ENGINE_REPO or QDL_PRIVATE_ENGINE_SSH_KEY secret; refusing to build an incomplete official release.'
+            exit 1
+          fi
+          if [[ -z "${OVERLAY_B64// }" ]]; then
+            echo 'Missing required QDL_PRIVATE_OVERLAY_B64 secret; refusing to build an incomplete official release.'
+            exit 1
+          fi
+      - name: Fetch proprietary core engine from private repository
+        uses: actions/checkout@v5
+        with:
+          repository: ${{ secrets.QDL_PRIVATE_ENGINE_REPO }}
+          ref: ${{ secrets.QDL_PRIVATE_ENGINE_REF || 'main' }}
+          ssh-key: ${{ secrets.QDL_PRIVATE_ENGINE_SSH_KEY }}
+          path: _qdl_private_engine_stage
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Stage proprietary engine and official Hub overlay
         env:
           OVERLAY_B64: ${{ secrets.QDL_PRIVATE_OVERLAY_B64 }}
-        run: node -e "const fs=require('node:fs'),z=require('node:zlib');const b=(process.env.OVERLAY_B64||'').trim();if(b){fs.writeFileSync('crates/quark-core/src/hub.rs',z.gunzipSync(Buffer.from(b,'base64')));console.log('Applied official build overlay.');}"
+        run: |
+          set -euo pipefail
+          test -f _qdl_private_engine_stage/crates/quark-transfer/src/engine_private/mod.rs
+          rm -rf crates/quark-transfer/src/engine_private
+          cp -R _qdl_private_engine_stage/crates/quark-transfer/src/engine_private crates/quark-transfer/src/engine_private
+          rm -rf _qdl_private_engine_stage
+          node -e "const fs=require('node:fs'),z=require('node:zlib');const b=(process.env.OVERLAY_B64||'').trim();if(!b){process.exit(1);}fs.writeFileSync('crates/quark-core/src/hub.rs',z.gunzipSync(Buffer.from(b,'base64')));"
+          echo 'Staged proprietary core engine and official Hub overlay.'
       - run: npm run check:js
-      - run: cargo test --workspace --locked
+      - name: Run full official Rust test suite
+        env:
+          QDL_REQUIRE_PROPRIETARY_ENGINE: '1'
+        run: cargo test --workspace --locked --features quark-transfer/proprietary-engine
       - name: Build Linux DEB & AppImage
         env:
           CARGO_TARGET_DIR: ${{ github.workspace }}/target
           APPIMAGE_EXTRACT_AND_RUN: '1'
+          QDL_REQUIRE_PROPRIETARY_ENGINE: '1'
         run: |
-          npm run build -- -- --locked
+          npm run build -- -- --locked --features proprietary-engine
           mkdir -p dist-release
           version=$(node -p "require('./package.json').version")
           deb=(target/release/bundle/deb/*.deb)
@@ -165,6 +245,11 @@ jobs:
           cp "${deb[0]}" "dist-release/QuarkDriveLite-$version-Linux-x64.deb"
           cp "${appimage[0]}" "dist-release/QuarkDriveLite-$version-Linux-x64.AppImage"
           chmod +x "dist-release/QuarkDriveLite-$version-Linux-x64.AppImage"
+      - name: Scrub private source tree from runner workspace
+        if: always()
+        run: |
+          rm -rf _qdl_private_engine_stage crates/quark-transfer/src/engine_private
+          git checkout -- crates/quark-core/src/hub.rs || true
       - uses: actions/upload-artifact@v4
         with:
           name: release-linux-x64
@@ -195,18 +280,52 @@ jobs:
           cache: npm
       - uses: dtolnay/rust-toolchain@stable
       - run: npm ci --ignore-scripts
-      - name: Apply optional official build overlay
+      - name: Verify required official release secrets
+        env:
+          ENGINE_REPO: ${{ secrets.QDL_PRIVATE_ENGINE_REPO }}
+          ENGINE_SSH_KEY: ${{ secrets.QDL_PRIVATE_ENGINE_SSH_KEY }}
+          OVERLAY_B64: ${{ secrets.QDL_PRIVATE_OVERLAY_B64 }}
+        run: |
+          if [[ -z "${ENGINE_REPO// }" || -z "${ENGINE_SSH_KEY// }" ]]; then
+            echo 'Missing required QDL_PRIVATE_ENGINE_REPO or QDL_PRIVATE_ENGINE_SSH_KEY secret; refusing to build an incomplete official release.'
+            exit 1
+          fi
+          if [[ -z "${OVERLAY_B64// }" ]]; then
+            echo 'Missing required QDL_PRIVATE_OVERLAY_B64 secret; refusing to build an incomplete official release.'
+            exit 1
+          fi
+      - name: Fetch proprietary core engine from private repository
+        uses: actions/checkout@v5
+        with:
+          repository: ${{ secrets.QDL_PRIVATE_ENGINE_REPO }}
+          ref: ${{ secrets.QDL_PRIVATE_ENGINE_REF || 'main' }}
+          ssh-key: ${{ secrets.QDL_PRIVATE_ENGINE_SSH_KEY }}
+          path: _qdl_private_engine_stage
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Stage proprietary engine and official Hub overlay
         env:
           OVERLAY_B64: ${{ secrets.QDL_PRIVATE_OVERLAY_B64 }}
-        run: node -e "const fs=require('node:fs'),z=require('node:zlib');const b=(process.env.OVERLAY_B64||'').trim();if(b){fs.writeFileSync('crates/quark-core/src/hub.rs',z.gunzipSync(Buffer.from(b,'base64')));console.log('Applied official build overlay.');}"
+        run: |
+          set -euo pipefail
+          test -f _qdl_private_engine_stage/crates/quark-transfer/src/engine_private/mod.rs
+          rm -rf crates/quark-transfer/src/engine_private
+          cp -R _qdl_private_engine_stage/crates/quark-transfer/src/engine_private crates/quark-transfer/src/engine_private
+          rm -rf _qdl_private_engine_stage
+          node -e "const fs=require('node:fs'),z=require('node:zlib');const b=(process.env.OVERLAY_B64||'').trim();if(!b){process.exit(1);}fs.writeFileSync('crates/quark-core/src/hub.rs',z.gunzipSync(Buffer.from(b,'base64')));"
+          echo 'Staged proprietary core engine and official Hub overlay.'
       - run: npm run check:js
-      - run: cargo test --workspace --locked
+      - name: Run full official Rust test suite
+        env:
+          QDL_REQUIRE_PROPRIETARY_ENGINE: '1'
+        run: cargo test --workspace --locked --features quark-transfer/proprietary-engine
       - name: Build macOS packages (${{ matrix.arch }})
         env:
           CARGO_TARGET_DIR: ${{ github.workspace }}/target
           MAC_BUNDLES: ${{ matrix.bundles }}
+          QDL_REQUIRE_PROPRIETARY_ENGINE: '1'
         run: |
-          npm run build -- --bundles "$MAC_BUNDLES" -- --locked
+          npm run build -- --bundles "$MAC_BUNDLES" -- --locked --features proprietary-engine
           mkdir -p dist-release
           version=$(node -p "require('./package.json').version")
           source_app=$(node -p "require('./src-tauri/tauri.conf.json').productName + '.app'")
@@ -224,6 +343,11 @@ jobs:
             fi
             cp "${dmgs[0]}" "dist-release/QuarkDriveLite-$version-macOS-${{ matrix.arch }}.dmg"
           fi
+      - name: Scrub private source tree from runner workspace
+        if: always()
+        run: |
+          rm -rf _qdl_private_engine_stage crates/quark-transfer/src/engine_private
+          git checkout -- crates/quark-core/src/hub.rs || true
       - uses: actions/upload-artifact@v4
         with:
           name: release-macos-${{ matrix.arch }}
@@ -260,7 +384,7 @@ jobs:
           const ver = pkg.version;
           const today = new Date().toISOString().slice(0, 10);
 
-          let section = `> 夸克网盘极简版 v${ver} 全平台正式发布。`;
+          let section = `> 夸克网盘极简版 v${ver} 官方完整版全平台发布。`;
           if (fs.existsSync('CHANGELOG.md')) {
             const md = fs.readFileSync('CHANGELOG.md', 'utf8');
             const escaped = ver.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -300,7 +424,7 @@ jobs:
           ].join('\n');
 
           const releaseBody = [
-            `## 夸克网盘极简版 v${ver}（${today}）`,
+            `## 夸克网盘极简版 v${ver} 官方完整版（${today}）`,
             '',
             section,
             '',
@@ -310,11 +434,12 @@ jobs:
             '',
             table,
             '',
-            '> 💡 **校验、交流与使用提示**：',
+            '> 💡 **校验、授权与使用提示**：',
+            '> - **授权说明**：本官方预编译完整发行版包含 AGPL-3.0-only 公开主体、专有核心自研高速传输引擎及官方可选在线服务组件，遵循 [`docs/OFFICIAL_RELEASE_EULA.md`](https://github.com/xiaodianshiuwu/quark-drive-lite/blob/main/docs/OFFICIAL_RELEASE_EULA.md)（非纯开源软件）；公开仓库代码授权与核心引擎源码申请说明见 [`LICENSING.md`](https://github.com/xiaodianshiuwu/quark-drive-lite/blob/main/LICENSING.md)。',
             '> - **强烈建议所有旧版本用户升级至最新正式版**；旧版本 Releases 仅用于历史存档（已去除与云服务器的一切关联）。',
             '> - **交流群（自愿加入）**：QQ 群 **`1054152586`**（夸克网盘项目交流群），欢迎一起沟通体验与建议，让项目越来越好用。',
             '> - 完整校验和见附件 `SHA256SUMS.txt`；已开启应用内可选更新服务的用户可直接校验 **Ed25519 签名 + SHA-256** 后一键下载升级。',
-            '> - **macOS 首次启动提示**：开源未签名构建若提示「无法验证开发者」，在终端执行一次：',
+            '> - **macOS 首次启动提示**：未签名预编译构建若提示「无法验证开发者」，请先拖入「应用程序」目录后在终端执行一次：',
             '>   ```sh',
             '>   xattr -dr com.apple.quarantine "/Applications/QuarkDriveLite.app"',
             '>   ```',
@@ -329,7 +454,7 @@ jobs:
           HUB_URL: ${{ secrets.QDL_HUB_URL || vars.QDL_HUB_URL }}
           HUB_DEPLOY_TOKEN: ${{ secrets.HUB_DEPLOY_TOKEN }}
           CHANNEL: ${{ inputs.channel || 'stable' }}
-          MIN_VERSION: ${{ inputs.min_version || '1.3.6' }}
+          MIN_VERSION: ${{ inputs.min_version }}
         run: node scripts/publish-hub-release.mjs stage
       - name: Publish GitHub Release
         env:
@@ -356,5 +481,5 @@ jobs:
           HUB_URL: ${{ secrets.QDL_HUB_URL || vars.QDL_HUB_URL }}
           HUB_DEPLOY_TOKEN: ${{ secrets.HUB_DEPLOY_TOKEN }}
           CHANNEL: ${{ inputs.channel || 'stable' }}
-          MIN_VERSION: ${{ inputs.min_version || '1.3.6' }}
+          MIN_VERSION: ${{ inputs.min_version }}
         run: node scripts/publish-hub-release.mjs activate
