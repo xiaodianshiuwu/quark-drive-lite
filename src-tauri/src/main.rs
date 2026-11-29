@@ -1170,10 +1170,23 @@ fn show_startup_notice(title: &str, message: &str, is_error: bool) {
     }
 }
 
+fn exit_startup_gracefully(app: &tauri::App, already_running: bool, message: &str) -> ! {
+    if let Some(main_win) = app.get_webview_window("main") {
+        let _ = main_win.hide();
+    }
+    show_startup_notice(
+        if already_running {
+            "夸克网盘极简版已在运行"
+        } else {
+            "夸克网盘极简版启动失败"
+        },
+        message,
+        !already_running,
+    );
+    std::process::exit(if already_running { 0 } else { 1 });
+}
+
 fn main() {
-    let startup_failure: Arc<std::sync::Mutex<Option<(bool, String)>>> =
-        Arc::new(std::sync::Mutex::new(None));
-    let startup_failure_setup = startup_failure.clone();
     let context=tauri::generate_context!();
     #[cfg(debug_assertions)]
     let context = {
@@ -1248,14 +1261,20 @@ fn main() {
             };
             if let Ok(meta) = std::fs::symlink_metadata(&profile) {
                 if !meta.file_type().is_dir() {
-                    return Err(Box::new(Error::new("STORAGE", "资料目录必须为普通目录")));
+                    exit_startup_gracefully(app, false, "资料目录必须为普通目录");
                 }
             }
-            std::fs::create_dir_all(&profile)?;
+            if let Err(e) = std::fs::create_dir_all(&profile) {
+                exit_startup_gracefully(app, false, &format!("创建资料目录失败：{e}"));
+            }
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(&profile, std::fs::Permissions::from_mode(0o700))?;
+                if let Err(e) =
+                    std::fs::set_permissions(&profile, std::fs::Permissions::from_mode(0o700))
+                {
+                    exit_startup_gracefully(app, false, &format!("设置资料目录权限失败：{e}"));
+                }
             }
             let mut opts = std::fs::OpenOptions::new();
             opts.read(true).write(true).create(true);
@@ -1283,30 +1302,31 @@ fn main() {
                     prev_hook(info);
                 }));
             }
-            let profile_lock = opts.open(profile.join("app.lock"))?;
+            let profile_lock = match opts.open(profile.join("app.lock")) {
+                Ok(f) => f,
+                Err(e) => {
+                    exit_startup_gracefully(app, false, &format!("打开实例锁文件失败：{e}"));
+                }
+            };
             if fs2::FileExt::try_lock_exclusive(&profile_lock).is_err() {
-                if let Ok(mut slot) = startup_failure_setup.lock() {
-                    *slot = Some((
-                        true,
-                        "夸克网盘极简版已在运行中（可能是后台旧版本尚未退出）。请先退出已运行的客户端窗口，或直接切换回现有窗口使用。".into(),
-                    ));
-                }
-                return Err(Box::new(Error::new(
-                    "CONFLICT",
-                    "此资料目录已有客户端正在运行",
-                )));
+                exit_startup_gracefully(
+                    app,
+                    true,
+                    "夸克网盘极简版已在运行中（可能是后台旧版本尚未退出）。请先完全退出已运行的客户端（macOS 可按 ⌘Q，Windows/Linux 请从应用菜单或系统托盘退出）后再打开。",
+                );
             }
-            let core = Core::open(profile.clone()).inspect_err(|e| {
-                if let Ok(mut slot) = startup_failure_setup.lock() {
-                    *slot = Some((false, e.message.clone()));
-                }
-            })?;
-            let transfers = TransferManager::open(core.clone()).inspect_err(|e| {
-                if let Ok(mut slot) = startup_failure_setup.lock() {
-                    *slot = Some((false, e.message.clone()));
-                }
-            })?;
-            let hub = HubClient::new(core.clone(), HubConfig::from_env_or_default())?;
+            let core = match Core::open(profile.clone()) {
+                Ok(c) => c,
+                Err(e) => exit_startup_gracefully(app, false, &e.message),
+            };
+            let transfers = match TransferManager::open(core.clone()) {
+                Ok(t) => t,
+                Err(e) => exit_startup_gracefully(app, false, &e.message),
+            };
+            let hub = match HubClient::new(core.clone(), HubConfig::from_env_or_default()) {
+                Ok(h) => h,
+                Err(e) => exit_startup_gracefully(app, false, &e.message),
+            };
             {
                 let hub_obs = hub.clone();
                 transfers.set_observer(Arc::new(move |sample| {
@@ -1322,12 +1342,14 @@ fn main() {
             // Agent 子系统：工具宿主 = 真实 Core/TransferManager；generation 供会话绑定。
             let host = ToolHost::new(core.clone(), transfers.clone());
             let generation_core = core.clone();
-            let agent = AgentRuntime::new(
+            let agent = match AgentRuntime::new(
                 profile.clone(),
                 host,
                 Arc::new(move || generation_core.session_generation()),
-            )
-            .map_err(|e| Error::new(e.code.as_str(), e.message))?;
+            ) {
+                Ok(a) => a,
+                Err(e) => exit_startup_gracefully(app, false, &e.message),
+            };
             let state = State {
                 core,
                 transfers: transfers.clone(),
@@ -1449,22 +1471,6 @@ fn main() {
     let app = match app {
         Ok(app) => app,
         Err(err) => {
-            if let Some((already_running, msg)) = startup_failure
-                .lock()
-                .ok()
-                .and_then(|mut g| g.take())
-            {
-                show_startup_notice(
-                    if already_running {
-                        "夸克网盘极简版已在运行"
-                    } else {
-                        "夸克网盘极简版启动失败"
-                    },
-                    &msg,
-                    !already_running,
-                );
-                std::process::exit(if already_running { 0 } else { 1 });
-            }
             show_startup_notice(
                 "夸克网盘极简版启动失败",
                 &format!("初始化桌面环境失败：{err}"),

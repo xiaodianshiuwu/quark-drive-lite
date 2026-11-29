@@ -9104,6 +9104,6 @@
     openStorageDetailModal: openStorageDetailModal,
     loadRecycle: loadRecycle,
     getRowCount: function () { return rowMap.size; },
-    version: '1.3.6'
+    version: '1.3.7'
   };
 })();
