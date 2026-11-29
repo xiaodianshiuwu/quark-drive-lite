@@ -7,7 +7,7 @@ report=$(realpath -m "$2")
 sandbox=$(mktemp -d)
 mkdir -p "$(dirname "$report")" "$sandbox/files/chosen"
 echo "Linux desktop fixture" >"$sandbox/files/upload fixture.txt"
-export LANG=C.UTF-8 GDK_BACKEND=x11 GTK_USE_PORTAL=0
+export LANG=C.UTF-8 LC_ALL=C.UTF-8 LANGUAGE=en GDK_BACKEND=x11 GTK_USE_PORTAL=0
 export QK_PROFILE_DIR="$sandbox/profile" QK_SMOKE_REPORT="$report" QK_SMOKE_DESKTOP=1 QK_SMOKE_EXIT=1
 export QK_SMOKE_SOURCE="$sandbox/files"
 
@@ -31,14 +31,19 @@ file_manager_pid=$!
 app_pid=$!
 
 find_window() {
-  local windows
+  local windows deadline=$((SECONDS + 25))
   echo "Waiting for window: $1" >&2
-  if ! windows=$(timeout 25s xdotool search --onlyvisible --sync "${2:---name}" "$1"); then
-    wmctrl -lx >&2
-    if [[ -f $report ]]; then cat "$report" >&2; fi
-    return 1
-  fi
-  printf '%s\n' "${windows%%$'\n'*}"
+  while (( SECONDS < deadline )); do
+    # A transient window can disappear while xdotool walks the X11 window tree.
+    if windows=$(xdotool search --onlyvisible "${2:---name}" "$1" 2>/dev/null) && [[ -n $windows ]]; then
+      printf '%s\n' "${windows%%$'\n'*}"
+      return
+    fi
+    sleep 0.2
+  done
+  wmctrl -lx >&2
+  if [[ -f $report ]]; then cat "$report" >&2; fi
+  return 1
 }
 
 choose() {
@@ -51,9 +56,9 @@ choose() {
 }
 
 main=$(find_window '^夸克网盘 · 极简版$')
-choose '^选择文件$' "$QK_SMOKE_SOURCE/upload fixture.txt"
-choose '^选择文件夹$' "$QK_SMOKE_SOURCE/chosen"
-save=$(find_window '^选择保存目录$')
+choose '^Select Files$' "$QK_SMOKE_SOURCE/upload fixture.txt"
+choose '^Select Folders$' "$QK_SMOKE_SOURCE/chosen"
+save=$(find_window '^Select Download Folder$')
 xdotool windowactivate --sync "$save" key Escape
 confirm=$(find_window '^Linux QA 确认$')
 xdotool windowactivate --sync "$confirm"
@@ -104,11 +109,20 @@ wmctrl -i -r "$(printf '0x%x' "$source")" -e 0,5,25,240,120
 xdotool windowactivate --sync "$source"
 xdotool mousemove --window "$source" 100 60 mousedown 1 sleep 0.2 mousemove 275 125 sleep 0.3 mousemove --window "$main" 540 330 sleep 0.8 mouseup 1
 
-login=$(find_window '^登录夸克网盘 · 扫码后自动返回$')
+login=$(find_window '^Sign in to Quark Drive$')
 # Let the login loop read the WebKitGTK cookie store before closing the window.
 sleep 4
 wmctrl -ic "$(printf '0x%x' "$login")"
 timeout 20s tail --pid="$app_pid" -f /dev/null
 wait "$app_pid"
 app_pid=
-node -e 'const report=require(process.argv[1]); if (!report.passed) { console.error(report); process.exitCode=1; } else { console.log(report.checks.length+" native checks passed"); }' "$report"
+python3 - "$report" <<'PYREPORT'
+import json
+import sys
+
+with open(sys.argv[1]) as report_file:
+    report = json.load(report_file)
+if not report["passed"]:
+    sys.exit(json.dumps(report, ensure_ascii=False))
+print(f'{len(report["checks"])} native checks passed')
+PYREPORT

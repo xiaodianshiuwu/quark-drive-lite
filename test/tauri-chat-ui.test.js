@@ -599,6 +599,7 @@ test('清除配置：二次确认后才调用 clearConfig，并回到展开的�
   await app.click('chat-btn-clear-config');
   const confirmCall = app.calls.filter((c) => c.ns === 'dialog' && c.name === 'confirm').pop();
   assert.deepEqual(plain(confirmCall.args), [{
+    operation: 'chat_clear',
     title: '清除大模型配置',
     message: '将删除 Base URL、模型名以及本机加密存储中的 API Key。',
     detail: '对话历史不受影响；清除后需要重新填写才能继续对话。',

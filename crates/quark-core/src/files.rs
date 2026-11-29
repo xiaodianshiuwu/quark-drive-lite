@@ -805,7 +805,7 @@ impl Core {
                     "文件夹 fid",
                 )?;
                 let env = self
-                    .get_in_session(
+                    .get_metadata(
                         generation,
                         "/1/clouddrive/dir/detail",
                         &[
@@ -813,6 +813,7 @@ impl Core {
                             ("fetch_by_path", "0".into()),
                             ("scene", "pc_dir_detail".into()),
                         ],
+                        self.metadata_timeout(&params),
                     )
                     .await?;
                 Ok(parse_dir_detail(&fid, &env))

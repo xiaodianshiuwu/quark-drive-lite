@@ -1,5 +1,6 @@
 (async () => {
   const checks = [], check = (name, ok) => checks.push({name, ok: !!ok});
+  let linuxRuntime;
   try {
     const readyBy = Date.now() + 25000;
     while (!window.qk || !document.getElementById('tut-btn-skip')) {
@@ -8,6 +9,7 @@
     }
     check('bundled interface', document.querySelector('.brand-text')?.textContent.includes('夸克网盘'));
     check('native bridge', !!window.qk && !!window.__TAURI__);
+    check('cold startup timing available', performance.getEntriesByName('qdl-ui-ready', 'mark').length === 1);
     check('quit action available', !!document.getElementById('btn-quit') && typeof window.qk.app.quit === 'function');
     check('visible interface', document.querySelector('.sidebar')?.getBoundingClientRect().width > 100 && document.querySelector('.topbar')?.getBoundingClientRect().height > 0);
     const settings = await window.qk.settings.get();
@@ -64,6 +66,16 @@
     }
     const appInfo = await window.qk.app.info();
     check('Rust app info command', typeof appInfo?.version === 'string' && appInfo.version.length > 0);
+    if (window.qk.platform === 'linux') {
+      linuxRuntime = appInfo.linuxRuntime;
+      check('Linux runtime reports an active display backend', ['X11', 'Wayland'].includes(linuxRuntime?.display));
+    }
+    const profile = await window.qk.app.profileInfo();
+    check('isolated profile shows actual and default paths', !!profile.active && !!profile.default && !profile.pending);
+    check('cloud telemetry defaults off', settings.telemetryOptIn === false && hubCfg.telemetryOptIn === false);
+    let consentError;
+    try { await window.qk.settings.set({telemetryOptIn:true}); } catch (error) { consentError = error.code; }
+    check('generic settings cannot bypass the telemetry toggle', !!consentError && (await window.qk.settings.get()).telemetryOptIn === false);
     const changed = await window.qk.settings.set({theme: 'dark', downloadParallel: 48, askDownloadDir: true});
     check('Rust settings persist relaxed limits', changed.theme === 'dark' && changed.downloadParallel === 48 && changed.askDownloadDir === true && (await window.qk.settings.get()).downloadParallel === 48);
     await window.qk.settings.set({theme: settings.theme, downloadParallel: settings.downloadParallel, askDownloadDir: settings.askDownloadDir});
@@ -81,14 +93,12 @@
     const mcp=await window.qk.agent.mcpConfig();check('packaged MCP adapter path',mcp.mcpServers['quark-mini'].args[0].includes('adapters'));
     document.querySelector('[data-view="settings"]').click();
     document.querySelector('#set-ai-beta [data-ai-beta="on"]').click();
-    await new Promise(r => setTimeout(r, 120));
-    check('AI Beta opt-in reveals chat and agent', document.getElementById('nav-chat')?.hidden === false && document.getElementById('agent-card')?.hidden === false);
+    check('AI Beta opt-in reveals chat and agent', await waitFor(() => document.getElementById('nav-chat')?.hidden === false && document.getElementById('agent-card')?.hidden === false));
     document.querySelector('[data-view="chat"]').click();check('chat view',!document.getElementById('view-chat').hidden);
     const chat=await window.qk.chat.status();check('Rust chat status',chat.configured===false);
     document.querySelector('[data-view="settings"]').click();
     document.querySelector('#set-ai-beta [data-ai-beta="off"]').click();
-    await new Promise(r => setTimeout(r, 120));
-    check('AI Beta opt-out restores minimal mode', document.getElementById('nav-chat')?.hidden === true && document.getElementById('agent-card')?.hidden === true);
+    check('AI Beta opt-out restores minimal mode', await waitFor(() => document.getElementById('nav-chat')?.hidden === true && document.getElementById('agent-card')?.hidden === true));
     document.querySelector('[data-view="files"]').click();
     check('no mock data', !location.search.includes('mock=1'));
     if (window.__qkSmokeDesktop) {
@@ -117,5 +127,5 @@
       check('desktop login window cancellation', loginCode === 'ABORTED');
     }
   } catch(e) { checks.push({name:'exception',ok:false,code:e.code || 'JS',message:String(e.message).slice(0,180)}); }
-  await window.__TAURI__.core.invoke('smoke_report', {report:{checks, passed: checks.every(c => c.ok), runtime:'Tauri 2 / system WebView / Rust', userAgent:navigator.userAgent}});
+  await window.__TAURI__.core.invoke('smoke_report', {report:{checks, passed: checks.every(c => c.ok), runtime:'Tauri 2 / system WebView / Rust', linuxRuntime, uiReadyMs:Math.round(performance.getEntriesByName('qdl-ui-ready', 'mark')[0]?.startTime || 0), userAgent:navigator.userAgent}});
 })();

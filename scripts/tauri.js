@@ -15,12 +15,30 @@ const remap = new Map([
   [path.resolve(env.CARGO_HOME || path.join(homedir(), '.cargo')), '/cargo'],
   [path.resolve(target), '/build'],
 ]);
+const privateSource = 'crates/quark-transfer/src/engine_private';
+const engineRoot = path.join(root, privateSource);
+const sourceNames = release && fs.existsSync(engineRoot)
+  ? fs.readdirSync(engineRoot, { recursive: true })
+    .map(name => name.split(path.sep).join('/'))
+    .filter(name => name.endsWith('.rs'))
+    .sort()
+  : [];
 const buildEnv = { ...env };
 if (release) {
   const userFlags = env.CARGO_ENCODED_RUSTFLAGS !== undefined
     ? env.CARGO_ENCODED_RUSTFLAGS.split('\x1f').filter(Boolean)
     : (env.RUSTFLAGS || '').split(/\s+/).filter(Boolean);
   const remaps = [...remap].map(([dir, replacement]) => `--remap-path-prefix=${dir}=${replacement}`);
+  // Rust sources may be named relative to the workspace or by an absolute path.
+  // Give release-only private source spans opaque paths for panic diagnostics.
+  sourceNames.forEach((name, index) => {
+    const display = `/qdl-engine/${index + 1}.rs`;
+    for (const file of [`crates/quark-transfer/src/engine_private/${name}`, `src/engine_private/${name}`, path.join(engineRoot, name)]) {
+      for (const variant of new Set([file, file.split('/').join(path.sep)])) {
+        remaps.push(`--remap-path-prefix=${variant}=${display}`);
+      }
+    }
+  });
   buildEnv.CARGO_ENCODED_RUSTFLAGS = [...userFlags, ...remaps].join('\x1f');
 }
 
@@ -33,7 +51,8 @@ child.on('exit', (code, signal) => {
   if (code !== 0 || !release) return;
   try {
     const suffix = process.platform === 'win32' ? '.exe' : '';
-    const binary = fs.readFileSync(path.join(releaseTarget, 'quark-drive-lite-tauri' + suffix));
+    const binaryPath = path.join(releaseTarget, 'quark-drive-lite-tauri' + suffix);
+    const binary = fs.readFileSync(binaryPath);
     for (const [dir, replacement] of remap) {
       const variants = new Set([dir, dir.split(path.sep).join('/')]);
       if ([...variants].some(value => (
@@ -42,7 +61,33 @@ child.on('exit', (code, signal) => {
         throw new Error(`Release binary contains an unremapped ${replacement} build path.`);
       }
     }
-    console.log('Release binary build path check passed.');
+    for (const pathMarker of ['_qdl_private_engine_stage', 'src/engine_private/', 'src\\engine_private\\']) {
+      if (binary.includes(Buffer.from(pathMarker)) || binary.includes(Buffer.from(pathMarker, 'utf16le'))) {
+        throw new Error('Release binary contains an unremapped private source path.');
+      }
+    }
+    if (process.platform === 'darwin') {
+      const segments = spawnSync('otool', ['-l', binaryPath], { encoding: 'utf8' });
+      const exports = spawnSync('nm', ['-gU', binaryPath], { encoding: 'utf8' });
+      if (segments.status !== 0 || exports.status !== 0 || /segname\s+__DWARF/.test(segments.stdout)
+          || /nlocalsym\s+[1-9]/.test(segments.stdout) || /engine_private|quark_transfer.*engine/.test(exports.stdout)) {
+        throw new Error('macOS release retains debug sections, local symbols, or private exports.');
+      }
+    } else if (process.platform === 'linux') {
+      const sections = spawnSync('readelf', ['-SW', binaryPath], { encoding: 'utf8' });
+      const exports = spawnSync('readelf', ['--dyn-syms', '--wide', binaryPath], { encoding: 'utf8' });
+      if (sections.status !== 0 || exports.status !== 0 || /\.(?:debug_\w+|zdebug_\w+|symtab)\s/.test(sections.stdout)
+          || /engine_private|quark_transfer.*engine/.test(exports.stdout)) {
+        throw new Error('Linux release retains debug sections, local symbols, or private exports.');
+      }
+    } else if (process.platform === 'win32') {
+      const header = binary.readUInt32LE(0x3c);
+      if (binary.toString('binary', header, header + 4) !== 'PE\0\0'
+          || binary.readUInt32LE(header + 12) !== 0 || binary.readUInt32LE(header + 16) !== 0) {
+        throw new Error('Windows release retains a COFF symbol table or the PE header is invalid.');
+      }
+    }
+    console.log('Release binary source path and symbol checks passed.');
   } catch (error) {
     process.stderr.write(error.message + '\n');
     process.exitCode = 1;

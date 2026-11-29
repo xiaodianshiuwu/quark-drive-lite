@@ -16,10 +16,15 @@ M1、M2、M3、M4、M5、M6 等 Apple Silicon Mac 使用同一个 arm64 安装�
 
 [Linux 桌面补充验收和打包记录](https://github.com/xiaodianshiuwu/quark-drive-lite/actions/runs/45178218642) · [首次补包记录](https://github.com/xiaodianshiuwu/quark-drive-lite/actions/runs/45166907866)。
 
+## 原生组件语言
+
+文件选择器、确认框、启动提示和原生菜单按系统的首选显示语言。系统提供的按钮、侧栏与文件管理器使用所在系统的翻译。应用自己写的原生提示和标题提供简体中文、繁体中文、英语、日语、韩语、法语、德语和西班牙语，按系统语言顺序选用已有译文，最后回退到英语。第三方网页和文件管理器自身的语言设置由其运行环境决定。
+
 ## Linux 安装包
 
-- 在 x86_64 桌面上运行。DEB 由 APT 安装，系统需提供 GTK 3 和 WebKitGTK 4.1。Ubuntu 22.04 是构建和验证基线。 已安装首批 v1.0.0 DEB 的用户可运行 `sudo apt install --reinstall ./QuarkDriveLite-1.0.0-Linux-x64.deb` 覆盖安装。
+- 在 x86_64 桌面上运行。DEB 由 APT 安装，系统需提供 GTK 3 和 WebKitGTK 4.1。Ubuntu 22.04 是构建基线，兼容性工作流同时覆盖 Ubuntu 22.04 与 24.04。已安装首批 v1.0.0 DEB 的用户可运行 `sudo apt install --reinstall ./QuarkDriveLite-1.0.0-Linux-x64.deb` 覆盖安装。
 - AppImage 运行时需要兼容的 Linux 桌面和 FUSE 2。没有 FUSE 时可运行 `./QuarkDriveLite-1.0.0-Linux-x64.AppImage --appimage-extract-and-run`。
+- 设置显示发行版和实际图形后端。原生 Wayland 与 X11 都由 GTK 自动选择。需要排查图形问题时可使用 `--linux-software-rendering` 关闭 WebKit 的合成模式。具备 X11 或 XWayland 会话时可使用 `--linux-x11`，两个参数也可同时使用。
 - 文件、目录选择和确认均使用 GTK 原生对话框。桌面可使用 XDG 门户。支持 `org.freedesktop.FileManager1` 的文件管理器会选中文件，其他桌面会打开相应目录。
 - 构建与验收命令见[兼容性工作流](../.github/workflows/p0-compatibility.yml)。Windows、macOS 与 Linux 分别使用原生构建环境。
 
@@ -47,7 +52,7 @@ macOS 构建默认只生成 `.app`，脚本验证完整 bundle 的本地签名�
 
 桌面应用本身不需要 Node。外部 MCP 客户端使用 `node` 运行应用内置并安装到 `<profile>/agent/adapters/<内容哈希>/` 的脚本，需能找到 Node.js；不再依赖源码树当前目录。
 
-资料目录：macOS `~/Library/Application Support/cn.quarkdrive.lite.tauri`，Windows `%APPDATA%\cn.quarkdrive.lite.tauri`，Linux `$XDG_DATA_HOME/cn.quarkdrive.lite.tauri` 或 `~/.local/share/cn.quarkdrive.lite.tauri`。`QK_PROFILE_DIR` 可覆盖开发/验收 profile。
+系统默认资料目录分别是 macOS `~/Library/Application Support/cn.quarkdrive.lite.tauri`、Windows `%APPDATA%\cn.quarkdrive.lite.tauri`、Linux `$XDG_DATA_HOME/cn.quarkdrive.lite.tauri` 或 `~/.local/share/cn.quarkdrive.lite.tauri`。设置中的「应用资料目录」显示实际位置，允许打开目录、选择空目录并安排迁移。下载位置由独立的下载设置管理，系统 WebView 使用平台管理的缓存位置。启动时设置 `QK_PROFILE_DIR` 会接管资料路径，该次运行可查看实际路径。
 
 会话、Agent 和对话配置均含敏感资料，不能放入代码或交付包。配置损坏时写入会拒绝覆盖原文件；对话配置可通过明确的清除操作重设。Windows 实机验收见 [WINDOWS_QA_CHECKLIST.md](WINDOWS_QA_CHECKLIST.md)。
 

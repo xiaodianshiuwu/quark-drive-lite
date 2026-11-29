@@ -64,10 +64,14 @@
       downloadConcurrency: 2,
       downloadParallel: 16,
       downloadStrategy: 'auto',
+      backgroundMetadataTimeoutSeconds: 6,
       uploadPartConcurrency: 3,
       theme: 'light',
       aiBetaEnabled: false,
       serverOptIn: false,
+      telemetryOptIn: false,
+      updateChannel: 'stable',
+      announcementTargeting: false,
       serverPrompted: false,
       tutorialSeen: false,
       viewMode: 'list',
@@ -158,7 +162,8 @@
   var quotaRefreshTimer = null;
   var hubPollTimer = null;
   var lastQuotaRefreshAt = 0;
-  var quotaRefreshing = false;
+  var quotaRefresh = null;
+  var profileRefresh = null;
   var quotaRefreshTicks = 0;
   var transferRefreshTimer = null;
   var transferRefreshLastAt = 0;
@@ -642,6 +647,7 @@
   async function doLogin() {
     try {
       var s = await API.auth.login();
+      if (s && s.loginPending) return;
       invalidateDirCache();
       applyAccount(s);
       clearExpiredBanner();
@@ -684,6 +690,8 @@
     state.transfers = [];
     state.transfersLoaded = false;
     renderTransfers(true);
+    quotaRefresh = null;
+    profileRefresh = null;
     dirDetailCache.clear();
     dirDetailInflight.clear();
     state.recycle.items = [];
@@ -893,66 +901,54 @@
     box.appendChild(out);
   }
 
-  async function refreshQuota() {
+  async function refreshQuota(manual) {
     var account = state.account;
     if (!API.injected || !account || !account.loggedIn || account.expired) return;
-    try {
-      var q = await API.auth.quota();
-      if (!sameAccountSession(account)) return;
-      if (q && typeof q.total === 'number' && q.total > 0) {
-        state.quota = q;
-        lastQuotaRefreshAt = Date.now();
-        renderAccount();
-        if (state.view === 'settings') renderSettings();
-      }
-    } catch (e) { /* 容量信息失败不打扰用户 */ }
+    if (quotaRefresh && sameAccountSession(quotaRefresh.account) && (!manual || quotaRefresh.manual)) return quotaRefresh.promise;
+    var request = { account: account, manual: !!manual };
+    quotaRefresh = request;
+    request.promise = API.auth.quota(manual ? undefined : { background: true }).then(function (q) {
+      if (quotaRefresh !== request || !sameAccountSession(account) || !q || typeof q.total !== 'number' || q.total <= 0) return;
+      state.quota = q;
+      lastQuotaRefreshAt = Date.now();
+      renderAccount();
+      if (state.view === 'settings') renderSettings();
+    }).catch(function () { /* 容量暂时不可用时保留上一次数据 */ }).finally(function () {
+      if (quotaRefresh === request) quotaRefresh = null;
+    });
+    return request.promise;
   }
 
-  /**
-   * 后台静默同步账号状态与剩余空间（每 90 秒一次，及上传/删除完成或恢复可见时按需触发）。
-   * 仅在已登录且页面可见时运行，避免无意义请求与界面闪动。
-   */
+  /** 可见时按需刷新容量。账号资料独立刷新，避免上游慢请求拖住容量显示。 */
   async function silentRefreshAccountAndQuota(opts) {
     var o = opts || {};
-    if (!API.injected || needsLoginState() || quotaRefreshing) return;
+    if (!API.injected || needsLoginState()) return;
     if (!o.force && typeof document !== 'undefined' && document.hidden) return;
     var account = state.account;
     if (!account || !account.loggedIn || account.expired) return;
-    quotaRefreshing = true;
-    quotaRefreshTicks += 1;
-    try {
-      var tasks = [API.auth.quota().catch(function () { return null; })];
-      var syncProfile = !!o.withAccount || (quotaRefreshTicks % 2 === 1);
-      if (syncProfile && API.has('auth', 'getUserInfo')) {
-        tasks.push(API.auth.getUserInfo().catch(function () { return null; }));
-      }
-      var res = await Promise.all(tasks);
-      if (!sameAccountSession(account)) return;
-      var q = res[0];
-      var info = res[1];
-      var changed = false;
-      if (q && typeof q.total === 'number' && q.total > 0) {
-        state.quota = q;
-        lastQuotaRefreshAt = Date.now();
-        changed = true;
-      }
-      if (info && typeof info === 'object') {
+    if (!quotaRefresh || !sameAccountSession(quotaRefresh.account)) quotaRefreshTicks += 1;
+    var quota = refreshQuota(o.manual);
+    var syncProfile = !!o.withAccount || (quotaRefreshTicks % 2 === 1);
+    if (syncProfile && API.has('auth', 'getUserInfo') && (!profileRefresh || !sameAccountSession(profileRefresh))) {
+      profileRefresh = account;
+      API.auth.getUserInfo({ background: true }).then(function (info) {
+        if (profileRefresh !== account || !sameAccountSession(account) || !info || typeof info !== 'object') return;
+        var changed = false;
         ['nickname', 'memberLabel', 'avatar'].forEach(function (k) {
           if (info[k] && info[k] !== state.account[k]) {
             state.account[k] = info[k];
             changed = true;
           }
         });
-      }
-      if (changed) {
-        renderAccount();
-        if (state.view === 'settings') renderSettings();
-      }
-    } catch (_) {
-      /* 静默容错，不打扰用户 */
-    } finally {
-      quotaRefreshing = false;
+        if (changed) {
+          renderAccount();
+          if (state.view === 'settings') renderSettings();
+        }
+      }).catch(function () { /* 账号资料会在下次可见时刷新 */ }).finally(function () {
+        if (profileRefresh === account) profileRefresh = null;
+      });
     }
+    return quota;
   }
 
   /* ================================================================== *
@@ -1013,7 +1009,10 @@
     build(api);
     var focusable = panel.querySelector('[data-autofocus="1"]') || panel.querySelector('input, textarea, select') || panel.querySelector('button');
     if (focusable && typeof focusable.focus === 'function') {
-      setTimeout(function () { try { focusable.focus(); } catch (e) {} }, 30);
+      setTimeout(function () {
+        if (closed || overlayStack[overlayStack.length - 1] !== api) return;
+        try { focusable.focus(); } catch (_) {}
+      }, 30);
     }
     return api;
   }
@@ -2694,9 +2693,11 @@
     if (!o.force && dirDetailInflight.has(key)) {
       return dirDetailInflight.get(key);
     }
+    var account = state.account;
     var p = (async function () {
       try {
-        var res = await API.fs.dirDetail(key);
+        var res = await API.fs.dirDetail(key, o.manual ? undefined : { background: true });
+        if (dirDetailInflight.get(key) !== p || !sameAccountSession(account)) return null;
         if (!res || typeof res !== 'object') {
           dirDetailCache.set(key, { fid: key, failed: true, ts: Date.now() });
           return null;
@@ -2718,10 +2719,14 @@
         }
         return entry;
       } catch (_) {
-        dirDetailCache.set(key, { fid: key, failed: true, ts: Date.now() });
+        if (dirDetailInflight.get(key) === p && sameAccountSession(account)) {
+          dirDetailCache.set(key, Object.assign({}, cached, { fid: key, failed: true, ts: Date.now() }));
+          var failedItem = findItem(key);
+          if (failedItem && state.inspectorOpen && state.inspectorFid === key) renderInspector(failedItem);
+        }
         return null;
       } finally {
-        dirDetailInflight.delete(key);
+        if (dirDetailInflight.get(key) === p) dirDetailInflight.delete(key);
       }
     })();
     dirDetailInflight.set(key, p);
@@ -2732,42 +2737,36 @@
    * 自动后台统计当前可视区内的文件夹真实大小并即时回填列表「大小」列，
    * 无需点开详情抽屉；并发受远端热配置控制（默认 2），对 500/超时目录自动负缓存冷却。
    */
+  var dirPrefetchQueue = [];
+  var dirPrefetchActive = 0;
+
+  function drainFolderPrefetch() {
+    while (dirPrefetchQueue.length && dirPrefetchActive < runtimeTuning.dirDetailConcurrency) {
+      var job = dirPrefetchQueue.shift();
+      if (job.seq !== listSeq || state.view !== 'files' || needsLoginState() || !rowMap.has(job.fid)) continue;
+      if (dirDetailInflight.has(job.fid)) continue;
+      dirPrefetchActive += 1;
+      (async function (activeJob) {
+        try {
+          await fetchDirDetail(activeJob.fid);
+        } finally {
+          dirPrefetchActive -= 1;
+          drainFolderPrefetch();
+        }
+      })(job);
+    }
+  }
+
   function prefetchFolderSizes(dirs, seq) {
     if (!API.injected || needsLoginState() || !API.has('fs', 'dirDetail')) return;
-    var queue = [];
     var now = Date.now();
-    for (var i = 0; i < dirs.length; i++) {
-      var d = dirs[i];
-      if (!d || !d.dir || !d.fid) continue;
-      var fid = String(d.fid);
-      var cached = dirDetailCache.get(fid);
-      if (cached && cached.failed && (now - cached.ts) < runtimeTuning.dirDetailNegCacheMs) continue;
-      if (cached && !cached.failed && cached.finished && (now - cached.ts) < 60000) continue;
-      if (cached && !cached.failed && !cached.finished && cached.nextRetryAt && now < cached.nextRetryAt) continue;
-      if (dirDetailInflight.has(fid)) continue;
-      queue.push(fid);
-    }
-    if (!queue.length) return;
-    var concurrency = Math.min(runtimeTuning.dirDetailConcurrency || 2, queue.length);
-    for (var w = 0; w < concurrency; w++) {
-      (async function () {
-        while (queue.length) {
-          if (seq !== listSeq || state.view !== 'files' || needsLoginState()) return;
-          var nextFid = queue.shift();
-          if (!nextFid) continue;
-          var entry = await fetchDirDetail(nextFid);
-          if (entry && !entry.finished && seq === listSeq && state.view === 'files') {
-            entry.nextRetryAt = Date.now() + 8000;
-            (function (retryFid) {
-              setTimeout(function () {
-                if (seq !== listSeq || state.view !== 'files' || needsLoginState()) return;
-                fetchDirDetail(retryFid, { force: true });
-              }, 2000);
-            })(nextFid);
-          }
-        }
-      })();
-    }
+    dirPrefetchQueue = dirs.map(function (dir) { return { fid: String(dir.fid), seq: seq }; }).filter(function (job) {
+      if (dirDetailInflight.has(job.fid)) return false;
+      var cached = dirDetailCache.get(job.fid);
+      var ttl = !cached ? 0 : cached.failed ? runtimeTuning.dirDetailNegCacheMs : cached.finished ? 60000 : 8000;
+      return !cached || now - cached.ts >= ttl;
+    });
+    drainFolderPrefetch();
   }
 
   function setInspectorOpen(open) {
@@ -2942,15 +2941,15 @@
       refreshDirBtn.setAttribute('aria-label', '重新统计文件夹大小');
       refreshDirBtn.appendChild(icon('refresh'));
       refreshDirBtn.addEventListener('click', function () {
-        dirDetailCache.delete(fidStr);
-        renderInspector(item);
-        fetchDirDetail(fidStr, { force: true }).then(function () {
+        fetchDirDetail(fidStr, { force: true, manual: true }).then(function () {
           if (state.inspectorOpen && state.inspectorFid === fidStr) renderInspector(item);
         });
       });
-      if (dInfo) {
+      if (dInfo && dInfo.failed && dInfo.size == null) {
+        addKv('文件夹大小', '暂未取得 · 可点击重试', { actionBtn: refreshDirBtn });
+      } else if (dInfo) {
         var sizeStr = (dInfo.size > 0 ? fmtSize(dInfo.size) : '0 B') + '（' + fmtInt(dInfo.size) + ' 字节）';
-        addKv('文件夹大小', dInfo.finished ? sizeStr : ('统计中 · 当前 ' + fmtSize(dInfo.size)), { actionBtn: refreshDirBtn });
+        addKv('文件夹大小', dInfo.failed ? ('上次统计 · ' + sizeStr) : (dInfo.finished ? sizeStr : ('统计中 · 当前 ' + fmtSize(dInfo.size))), { actionBtn: refreshDirBtn });
         addKv('内含项目', fmtInt(dInfo.items) + ' 项' + (dInfo.finished ? '' : '（扫描中…）'));
       } else if (API.has('fs', 'dirDetail')) {
         addKv('文件夹大小', '正在统计…', { actionBtn: refreshDirBtn });
@@ -3752,15 +3751,11 @@
         refreshBtn.disabled = true;
         rowsBox.textContent = '';
         rowsBox.appendChild(h('div', 'picker-loading', '正在读取各来源空间占用…'));
-        var tasks = [
-          silentRefreshAccountAndQuota({ force: true, withAccount: true }),
-          API.has('fs', 'storageDetail') ? API.fs.storageDetail().catch(function () { return null; }) : Promise.resolve(null)
-        ];
-        var res = await Promise.all(tasks);
+        refreshQuota(true).then(function () { if (alive) paintSummary(); });
+        var detail = API.has('fs', 'storageDetail') ? await API.fs.storageDetail().catch(function () { return null; }) : null;
         if (!alive) return;
         refreshBtn.disabled = false;
         paintSummary();
-        var detail = res[1];
         var list = (detail && Array.isArray(detail.list)) ? detail.list.slice() : [];
         list = list.filter(function (x) { return (Number(x.size) || 0) > 0 || (Number(x.count) || 0) > 0; });
         list.sort(function (a, b) { return (Number(b.size) || 0) - (Number(a.size) || 0); });
@@ -5441,6 +5436,7 @@
     var o = opts || {};
     if (API.injected && API.has('dialog', 'confirm')) {
       return API.dialog.confirm({
+        operation: o.operation,
         title: o.title || '请确认',
         message: o.message || '',
         detail: o.detail || '',
@@ -5465,6 +5461,7 @@
     if (!agentBridgeReady() || !st) { toast('warn', '尚未读取到 Agent 接入状态'); return; }
     if (st.enabled) {
       var okDisable = await agentConfirm({
+        operation: 'agent_disable',
         title: '停用 Agent 接入',
         message: '停用后桥接凭据立即删除，已连接的 Agent 会立即失效，需要重新配置。',
         detail: '授权范围会保留，再次启用时无需重新配置。',
@@ -5493,6 +5490,7 @@
   async function agentRotate() {
     if (!agentBridgeReady()) return;
     var ok = await agentConfirm({
+      operation: 'agent_rotate',
       title: '重新生成桥接凭据',
       message: '旧的桥接凭据会立即失效，已连接的 Agent 会断开，需要重新配置后才能连接。',
       detail: '正在运行的监听会重启，端点可能变化；MCP 客户端无需改动配置文件。',
@@ -5537,6 +5535,7 @@
         return;
       }
       var ok = await agentConfirm({
+        operation: 'agent_allow_delete',
         title: '开启 Agent 删除权限',
         message: '开启后，外部 Agent 与内置对话可在授权目录内将文件移入网盘回收站。',
         detail: '删除仍受授权目录限制并需核对文件名，且文件会进入网盘回收站（可找回）。',
@@ -6285,6 +6284,7 @@
     if (!chatBridgeReady()) { toast('warn', '未注入桥接层，无法清除配置'); return; }
     if (ag.sending) { toast('warn', '正在处理中，请等这一轮结束'); return; }
     var ok = await agentConfirm({
+      operation: 'chat_clear',
       title: '清除大模型配置',
       message: '将删除 Base URL、模型名以及本机加密存储中的 API Key。',
       detail: '对话历史不受影响；清除后需要重新填写才能继续对话。',
@@ -6483,6 +6483,12 @@
     if (info && info.version) {
       var plat = info.platform ? (' · ' + info.platform + (info.arch ? '/' + info.arch : '')) : '';
       el.appVersionText.textContent = '夸克网盘极简版 v' + info.version + ' · ' + (info.runtime || 'Tauri 2 + Rust') + plat;
+      if (info.linuxRuntime) {
+        var runtime = info.linuxRuntime;
+        [runtime.distro, runtime.display, runtime.softwareRendering ? '兼容渲染' : ''].filter(Boolean).forEach(function (label) {
+          el.appVersionText.textContent += ' · ' + label;
+        });
+      }
     } else {
       el.appVersionText.textContent = '夸克网盘极简版 v1.2.0 · Tauri 2 + Rust';
     }
@@ -6497,6 +6503,56 @@
     renderAppVersion();
   }
 
+  var profileLocation = null;
+  var profileActionPending = false;
+
+  function renderProfileLocation() {
+    var row = $('set-profile-location');
+    if (!row) return;
+    row.hidden = !profileLocation;
+    if (!profileLocation) return;
+    $('profile-active').value = profileLocation.active || '';
+    $('profile-default').textContent = '系统默认：' + (profileLocation.default || '');
+    $('btn-profile-pick').disabled = !profileLocation.managed || profileActionPending;
+    $('btn-profile-enter').disabled = !profileLocation.managed || profileActionPending;
+    $('btn-profile-cancel').hidden = !profileLocation.pending;
+    $('btn-profile-cancel').disabled = profileActionPending;
+    var status = $('profile-pending');
+    var notes = [];
+    if (profileLocation.warning) notes.push(profileLocation.warning);
+    if (profileLocation.pending) notes.push('下次启动迁移至 ' + profileLocation.pending);
+    if (!profileLocation.managed) notes.push('当前由启动环境指定');
+    status.hidden = !notes.length;
+    status.textContent = notes.join(' · ');
+  }
+
+  async function loadProfileLocation() {
+    if (!API.has('app', 'profileInfo')) return;
+    try {
+      profileLocation = await API.app.profileInfo();
+      renderProfileLocation();
+    } catch (err) {
+      reportError(err, '读取应用资料目录失败');
+    }
+  }
+
+  async function changeProfileLocation(cancel, enteredPath) {
+    if (!profileLocation || !profileLocation.managed || profileActionPending) return;
+    profileActionPending = true;
+    renderProfileLocation();
+    try {
+      var target = cancel ? null : (enteredPath === undefined ? await API.dialog.saveDir({ purpose: 'profile' }) : enteredPath);
+      if (!cancel && !target) return;
+      profileLocation = await API.app.scheduleProfileMove({ target: target });
+      toast('ok', cancel ? '已取消迁移' : '已安排迁移。完全退出后重新打开应用即可生效，原目录会保留。');
+    } catch (err) {
+      reportError(err, '无法更改资料目录');
+    } finally {
+      profileActionPending = false;
+      renderProfileLocation();
+    }
+  }
+
   function updatePerfWarning() {
     if (!el.setPerfWarn) return;
     var upC = parseInt(el.upConc ? el.upConc.value : state.settings.uploadConcurrency, 10) || state.settings.uploadConcurrency;
@@ -6507,10 +6563,10 @@
     if (upC > 6) highs.push('同时上传数 ' + upC + '（建议 ≤ 6）');
     if (upP > 12) highs.push('上传分片并发 ' + upP + '（建议 ≤ 12）');
     if (dnC > 6) highs.push('同时下载数 ' + dnC + '（建议 ≤ 6）');
-    if (dnP > 32) highs.push('单文件下载连接 ' + dnP + '（建议 ≤ 32）');
+    if (state.settings.downloadStrategy === 'parallel' && dnP > 32) highs.push('单文件下载连接 ' + dnP + '（建议 ≤ 32）');
     el.setPerfWarn.hidden = highs.length === 0;
     if (highs.length && el.setPerfWarnText) {
-      el.setPerfWarnText.textContent = '已超过建议阈值：' + highs.join('、') + '。设置不设上限，但过高可能导致内存占用飙升、磁盘抖动、界面卡顿或触发限流。';
+      el.setPerfWarnText.textContent = '已超过建议阈值：' + highs.join('、') + '。遇到网盘限速时，建议先用「自动」策略或从 4–8 路试起。高并发可能增加内存和磁盘开销。';
     }
   }
 
@@ -6537,11 +6593,15 @@
           uploadConcurrency: Math.max(1, Number(s.uploadConcurrency) || 2),
           downloadConcurrency: Math.max(1, Number(s.downloadConcurrency) || 2),
           downloadParallel: Math.max(1, Number(s.downloadParallel) || 16),
+          backgroundMetadataTimeoutSeconds: s.backgroundMetadataTimeoutSeconds == null ? 6 : minInt(s.backgroundMetadataTimeoutSeconds, 0, 6),
           downloadStrategy: ['auto', 'sequential', 'parallel'].indexOf(s.downloadStrategy) >= 0 ? s.downloadStrategy : 'auto',
           uploadPartConcurrency: Math.max(1, Number(s.uploadPartConcurrency) || 3),
           theme: s.theme === 'dark' ? 'dark' : 'light',
           aiBetaEnabled: s.aiBetaEnabled === true,
           serverOptIn: s.serverOptIn === true,
+          telemetryOptIn: s.telemetryOptIn === true,
+          updateChannel: s.updateChannel === 'beta' ? 'beta' : 'stable',
+          announcementTargeting: s.announcementTargeting === true,
           serverPrompted: s.serverPrompted === true,
           tutorialSeen: s.tutorialSeen === true,
           viewMode: s.viewMode === 'grid' ? 'grid' : 'list',
@@ -6576,6 +6636,9 @@
     if (el.upPart) el.upPart.value = state.settings.uploadPartConcurrency;
     if (el.downParallel) el.downParallel.value = state.settings.downloadParallel;
     if (el.downStrategy) el.downStrategy.value = state.settings.downloadStrategy;
+    var manualParallel = $('manual-download-parallel');
+    if (manualParallel) manualParallel.hidden = state.settings.downloadStrategy !== 'parallel';
+    if (el.metadataTimeout) el.metadataTimeout.value = state.settings.backgroundMetadataTimeoutSeconds;
     updatePerfWarning();
     applyTheme(state.settings.theme);
     applyAiBeta(state.settings.aiBetaEnabled);
@@ -6672,6 +6735,31 @@
         b.setAttribute('aria-checked', active ? 'true' : 'false');
         b.disabled = !hubBridgeReady();
       });
+    }
+    var telemetry = $('hub-telemetry-optin');
+    if (telemetry) {
+      var available = API.has('hub', 'setTelemetryOptIn');
+      $('hub-telemetry-row').hidden = !available;
+      telemetry.checked = on && state.settings.telemetryOptIn;
+      telemetry.disabled = !available || !on || !!state.hub.telemetryChanging;
+      $('hub-telemetry-status').textContent = !on ? '开启作者服务器连接后可选择授权。'
+        : (telemetry.checked ? '已授权 · 可随时取消' : '未授权');
+    }
+    var channel = $('hub-update-channel');
+    if (channel) {
+      channel.value = state.settings.updateChannel || 'stable';
+      channel.disabled = state.hub.checking || state.hub.downloading;
+    }
+    var targeted = $('hub-ann-targeting');
+    if (targeted) {
+      targeted.checked = state.settings.announcementTargeting;
+      targeted.disabled = !on;
+    }
+    var recipient = $('hub-ann-recipient');
+    if (recipient) {
+      var id = on && state.settings.announcementTargeting && state.hub.config && state.hub.config.announcementRecipient;
+      recipient.hidden = !id;
+      recipient.textContent = id ? '本设备公告编号：' + id : '';
     }
     if (el.btnHubCheck) el.btnHubCheck.disabled = !hubBridgeReady() || !on || state.hub.checking;
     if (el.btnHubLogs) el.btnHubLogs.disabled = !hubBridgeReady();
@@ -6959,6 +7047,7 @@
     try {
       var cfg = await API.hub.setOptIn({ optIn: on });
       state.settings.serverOptIn = on;
+      state.settings.telemetryOptIn = !!(cfg && cfg.telemetryOptIn);
       state.settings.serverPrompted = true;
       if (cfg && typeof cfg === 'object') state.hub.config = cfg;
       renderHubSettings();
@@ -6971,7 +7060,6 @@
       if (on && !o.skipProbe) {
         startHubPollLoop();
         checkHubUpdate({ silent: true });
-        sendHubTelemetry('opt_in');
         loadMyFeedback({ silent: true, background: state.view !== 'feedback' });
       } else if (!on) {
         stopHubPollLoop();
@@ -7016,7 +7104,7 @@
     if (el.hubUpdateChangelog) {
       el.hubUpdateChangelog.textContent = info.changelog || '（暂无更新说明）';
     }
-    var rec = info.recommendedAsset && info.recommendedAsset.filename ? info.recommendedAsset : null;
+    var rec = info.hasUpdate && info.recommendedAsset && info.recommendedAsset.filename ? info.recommendedAsset : null;
     var isAppImage = info.installType === 'appimage' || info.recommendedAssetKey === 'linux-x64-appimage';
     if (el.btnHubDownload) {
       el.btnHubDownload.hidden = !rec;
@@ -7063,13 +7151,22 @@
     }
   }
 
-  async function checkHubUpdate(opts) {
+  var hubUpdateRequest = null;
+  function checkHubUpdate(opts) {
+    if (!hubUpdateRequest) {
+      hubUpdateRequest = runHubUpdateCheck(opts).finally(function () {
+        hubUpdateRequest = null;
+      });
+    }
+    return hubUpdateRequest;
+  }
+
+  async function runHubUpdateCheck(opts) {
     var o = opts || {};
     if (!hubBridgeReady() || !state.settings.serverOptIn) {
       if (!o.silent) toast('info', '请先开启「作者服务器连接」后再检查更新');
       return null;
     }
-    if (state.hub.checking) return null;
     state.hub.checking = true;
     state.hub.lastUpdateCheckAt = Date.now();
     renderHubSettings();
@@ -7132,19 +7229,16 @@
           var bannerBtns = [
             { label: mustUpgrade ? '立即前往升级' : (hasRec ? '查看更新' : '查看更新说明'), primary: hasRec || mustUpgrade, onClick: function () {
               if (!mustUpgrade) clearBanner('hub-update');
-              setView('settings');
-              if (el.hubCard && typeof el.hubCard.scrollIntoView === 'function') {
-                el.hubCard.scrollIntoView({ behavior: 'smooth', block: 'center' });
-              }
+              openUpdateSettings();
             } }
           ];
-          if (!hasRec && API.has('hub', 'openReleasePage')) {
+          if (!hasRec && (API.has('hub', 'openReleasePage') || API.has('hub', 'openExternalUrl'))) {
             bannerBtns.unshift({
               label: isAppImagePkg ? '前往 GitHub 下载 AppImage' : '前往 GitHub 下载',
               primary: true,
               onClick: function () {
                 if (!mustUpgrade) clearBanner('hub-update');
-                API.hub.openReleasePage().catch(function (err) { reportError(err, '打开 GitHub 发布页失败'); });
+                openCurrentRelease();
               }
             });
           }
@@ -7169,11 +7263,11 @@
         try { dismissedB = localStorage.getItem('qk-dismissed-banner-id') || ''; } catch (_) {}
         if (liveBanner.dismissible === false || dismissedB !== bId) {
           var bActs = [];
-          if (liveBanner.ctaLabel && typeof liveBanner.ctaUrl === 'string' && /^https:\/\//i.test(liveBanner.ctaUrl)) {
+          if (liveBanner.ctaLabel && (liveBanner.ctaAction === 'update' || (typeof liveBanner.ctaUrl === 'string' && /^https:\/\//i.test(liveBanner.ctaUrl)))) {
             bActs.push({
               label: String(liveBanner.ctaLabel).slice(0, 24),
               primary: true,
-              onClick: function () { openAnnouncementLink(liveBanner.ctaUrl); }
+              onClick: function () { openAnnouncementLink(liveBanner.ctaUrl, liveBanner.ctaAction); }
             });
           }
           if (liveBanner.dismissible !== false) {
@@ -7251,7 +7345,7 @@
   }
 
   async function sendHubTelemetry(eventType) {
-    if (!hubBridgeReady() || !state.settings.serverOptIn) return;
+    if (!hubBridgeReady() || !state.settings.serverOptIn || !state.settings.telemetryOptIn) return;
     try {
       var list = state.transfers || [];
       var dlSpeeds = [];
@@ -7537,17 +7631,46 @@
     });
   }
 
-  function openAnnouncementLink(url) {
-    function openUpdateSettings() {
-      setView('settings');
-      if (el.hubCard) el.hubCard.scrollIntoView({ block: 'start' });
-      toast('warn', '打开链接失败，请在设置的更新区域下载新版。');
+  async function openUpdateSettings() {
+    setView('settings');
+    if (hubUpdateRequest || (!state.hub.latest && state.settings.serverOptIn)) {
+      await checkHubUpdate({ silent: true });
     }
-    if (!API.has('hub', 'openExternalUrl')) {
-      openUpdateSettings();
-      return;
+    if (state.view !== 'settings') return;
+    requestAnimationFrame(function () {
+      if (state.view !== 'settings') return;
+      var target = [el.btnHubDownload, el.btnHubGithub, el.hubUpdatePanel, el.btnHubCheck].find(function (element) {
+        return element && !element.hidden && typeof element.scrollIntoView === 'function'
+          && (!element.closest || !element.closest('[hidden]'));
+      });
+      if (!target) return;
+      target.scrollIntoView({ block: 'center' });
+      if (target.tagName === 'BUTTON' && !target.disabled) target.focus({ preventScroll: true });
+    });
+  }
+
+  async function openCurrentRelease() {
+    var release = state.hub.latest;
+    try {
+      if (release && release.hasUpdate && release.channel === 'beta' && API.has('hub', 'openExternalUrl')
+          && /^\d+\.\d+\.\d+-beta\.\d+$/.test(release.latestVersion)) {
+        await API.hub.openExternalUrl({ url: 'https://github.com/xiaodianshiuwu/quark-drive-lite/releases/tag/v' + release.latestVersion });
+      } else if (API.has('hub', 'openReleasePage')) {
+        await API.hub.openReleasePage();
+      } else {
+        toast('info', '请访问 GitHub Releases 下载最新安装包');
+      }
+    } catch (err) {
+      reportError(err, '打开 GitHub 发布页失败');
     }
-    API.hub.openExternalUrl({ url: url }).catch(openUpdateSettings);
+  }
+
+  function openAnnouncementLink(url, action) {
+    var releases = /^https:\/\/github\.com\/xiaodianshiuwu\/quark-drive-lite\/releases(?:[/?#]|$)/i;
+    if (action === 'update' || !url || releases.test(url) || !API.has('hub', 'openExternalUrl')) {
+      return openUpdateSettings();
+    }
+    return API.hub.openExternalUrl({ url: url }).catch(openUpdateSettings);
   }
 
   function showServerAnnouncementPopup(popup) {
@@ -7557,8 +7680,8 @@
     try { dismissed = localStorage.getItem('qk-dismissed-popup-id') || ''; } catch (_) {}
     if (popup.dismissible !== false && dismissed === pid) return;
     if (state.hub.shownPopupId === pid) return;
-    state.hub.shownPopupId = pid;
     if (hasActiveOverlay()) return;
+    state.hub.shownPopupId = pid;
     openOverlay(function (ui) {
       var level = popup.level === 'error' ? 'error' : (popup.level === 'warn' ? 'warn' : 'info');
       var head = h('div', 'dlg-head');
@@ -7573,7 +7696,7 @@
       ui.panel.appendChild(body);
 
       var foot = h('div', 'dlg-foot');
-      if (popup.ctaLabel && typeof popup.ctaUrl === 'string' && /^https:\/\//i.test(popup.ctaUrl)) {
+      if (popup.ctaLabel && (popup.ctaAction === 'update' || (typeof popup.ctaUrl === 'string' && /^https:\/\//i.test(popup.ctaUrl)))) {
         var ctaBtn = h('button', 'btn btn-primary', String(popup.ctaLabel).slice(0, 28));
         ctaBtn.type = 'button';
         ctaBtn.addEventListener('click', function () {
@@ -7581,7 +7704,7 @@
             try { localStorage.setItem('qk-dismissed-popup-id', pid); } catch (_) {}
           }
           ui.close(true);
-          openAnnouncementLink(popup.ctaUrl);
+          openAnnouncementLink(popup.ctaUrl, popup.ctaAction);
         });
         foot.appendChild(ctaBtn);
       }
@@ -7621,7 +7744,7 @@
         var ul = h('ul', 'optin-list');
         ul.appendChild(h('li', null, '不开启承诺：选择「暂不开启」后，客户端底层严格拦截，绝对不会向作者服务器发送任何请求或数据。'));
         ul.appendChild(h('li', null, '开启后作用：① 接收作者最新更新日志、公告通知并直链下载经签名与 SHA-256 校验的安装包；② 在侧边栏「反馈」直接向作者反馈问题（可自选是否附带脱敏日志）。'));
-        ul.appendChild(h('li', null, '脱敏与安全保障：仅可能上传经严格脱敏的非敏感普通数据（版本、错误码、下载/上传速度与性能摘要），绝不包含文件名、路径、Cookie、账号或任何隐私，全程 X25519 + AES-256-GCM 端到端加密，安全无泄露，能帮助作者更好改进应用，非常感谢！'));
+        ul.appendChild(h('li', null, '自动遥测默认关闭。你可以在设置中单独授权，也可以随时撤销。'));
         body.appendChild(ul);
 
         var note = h('div', 'optin-callout');
@@ -7657,6 +7780,7 @@
       if (cfg && typeof cfg === 'object') {
         state.hub.config = cfg;
         state.settings.serverOptIn = cfg.optIn === true;
+        state.settings.telemetryOptIn = cfg.telemetryOptIn === true;
         state.settings.serverPrompted = cfg.prompted === true;
       }
     } catch (_) { /* 静默 */ }
@@ -7672,13 +7796,13 @@
       await showServerOptInModal();
       return;
     }
-    // 严格遵守：仅当用户已显式开启 serverOptIn 时才在后台检查更新、同步作者回复与上报脱敏心跳
+    // 服务器连接授权用于更新与反馈，自动心跳还有单独的授权。
     if (state.settings.serverOptIn) {
       startHubPollLoop();
       checkHubUpdate({ silent: true });
       loadMyFeedback({ silent: true, background: true });
       setTimeout(function () {
-        if (state.settings.serverOptIn && !state.hub.telemetrySent) {
+        if (state.settings.telemetryOptIn && !state.hub.telemetrySent) {
           sendHubTelemetry('startup');
         }
       }, 4500);
@@ -8317,6 +8441,9 @@
         saveSettings({ downloadParallel: v });
       });
     }
+    if (el.metadataTimeout) el.metadataTimeout.addEventListener('change', function () {
+      saveSettings({ backgroundMetadataTimeoutSeconds: minInt(el.metadataTimeout.value, 0, 6) });
+    });
     if (el.downStrategy) el.downStrategy.addEventListener('change', function () {
       saveSettings({ downloadStrategy: el.downStrategy.value });
     });
@@ -8327,6 +8454,54 @@
         setHubOptIn(b.dataset.hubOptin === 'on');
       });
     }
+    var channel = $('hub-update-channel');
+    if (channel) channel.addEventListener('change', async function () {
+      var selected = channel.value;
+      if (hubUpdateRequest) await hubUpdateRequest;
+      if (!await saveSettings({ updateChannel: selected })) return;
+      state.hub.latest = null;
+      state.hub.downloadedPath = '';
+      state.hub.downloadedVersion = '';
+      clearBanner('hub-update');
+      renderHubUpdateResult(null);
+      if (state.settings.serverOptIn) await checkHubUpdate({ silent: false });
+    });
+    var targeted = $('hub-ann-targeting');
+    if (targeted) targeted.addEventListener('change', async function () {
+      if (!await saveSettings({ announcementTargeting: targeted.checked })) return;
+      await initHubOnBoot();
+    });
+    var telemetry = $('hub-telemetry-optin');
+    if (telemetry) telemetry.addEventListener('change', async function () {
+      var optIn = telemetry.checked;
+      state.hub.telemetryChanging = true;
+      renderHubSettings();
+      try {
+        var cfg = await API.hub.setTelemetryOptIn({ optIn: optIn });
+        state.hub.config = cfg;
+        state.settings.telemetryOptIn = cfg.telemetryOptIn === true;
+        state.hub.telemetrySent = false;
+        if (state.settings.telemetryOptIn) sendHubTelemetry('opt_in');
+      } catch (err) {
+        reportError(err, '更改遥测授权失败');
+      } finally {
+        state.hub.telemetryChanging = false;
+        renderHubSettings();
+      }
+    });
+    var openProfile = $('btn-profile-open');
+    if (openProfile) openProfile.addEventListener('click', function () {
+      if (profileLocation) API.dialog.openPath(profileLocation.active).catch(function (err) { reportError(err, '打开资料目录失败'); });
+    });
+    var pickProfile = $('btn-profile-pick');
+    if (pickProfile) pickProfile.addEventListener('click', function () { changeProfileLocation(false); });
+    var enterProfile = $('btn-profile-enter');
+    if (enterProfile) enterProfile.addEventListener('click', async function () {
+      var path = await promptDialog({ title: '资料目录路径', message: '输入一个现有空目录的绝对路径。', confirmText: '安排迁移' });
+      if (path) await changeProfileLocation(false, path);
+    });
+    var cancelProfile = $('btn-profile-cancel');
+    if (cancelProfile) cancelProfile.addEventListener('click', function () { changeProfileLocation(true); });
     if (el.btnHubCheck) el.btnHubCheck.addEventListener('click', function () { checkHubUpdate({ silent: false }); });
     if (el.btnHubLogs) el.btnHubLogs.addEventListener('click', openHubLogPreviewModal);
     if (el.btnHubDownload) el.btnHubDownload.addEventListener('click', downloadHubUpdate);
@@ -8352,19 +8527,7 @@
         API.dialog.showInFolder(state.hub.downloadedPath).catch(function (err) { reportError(err, '定位安装包失败'); });
       });
     }
-    if (el.btnHubGithub) {
-      el.btnHubGithub.addEventListener('click', function () {
-        if (API.has('hub', 'openReleasePage')) {
-          API.hub.openReleasePage().then(function () {
-            toast('info', '已在浏览器中打开 GitHub Releases 下载页');
-          }).catch(function (err) {
-            reportError(err, '打开 GitHub Releases 失败');
-          });
-        } else {
-          toast('info', '请访问 GitHub Releases 下载最新安装包');
-        }
-      });
-    }
+    if (el.btnHubGithub) el.btnHubGithub.addEventListener('click', openCurrentRelease);
     if (el.fbBtnEnable) el.fbBtnEnable.addEventListener('click', function () { setHubOptIn(true); });
     if (el.fbBtnPreview) el.fbBtnPreview.addEventListener('click', openHubLogPreviewModal);
     if (el.fbBtnSubmit) el.fbBtnSubmit.addEventListener('click', submitFeedbackForm);
@@ -8791,6 +8954,7 @@
     el.downConc = $('set-down-conc');
     el.upPart = $('set-up-part');
     el.downParallel = $('set-down-parallel');
+    el.metadataTimeout = $('set-metadata-timeout');
     el.downStrategy = $('set-down-strategy');
     el.setPerfWarn = $('set-perf-warn');
     el.setPerfWarnText = $('set-perf-warn-text');
@@ -8943,7 +9107,7 @@
   }
 
   async function boot() {
-    var bootStartedAt = Date.now();
+    var bootStartedAt = performance.now();
     cacheEls();
     // 优先应用本地缓存主题，避免深色模式首帧白屏闪烁
     try {
@@ -9027,9 +9191,15 @@
     refreshCachedRowHeight();
 
     // 并发初始化：设置、版本信息、登录状态同时拉取，显著缩短冷启动首屏时间
-    var settingsTask = loadSettings();
+    var bootPhases = { navigationToBootMs: Math.round(bootStartedAt), uiInitMs: Math.round(performance.now() - bootStartedAt) };
+    var settingsStartedAt = performance.now();
+    var settingsTask = loadSettings().finally(function () {
+      bootPhases.settingsMs = Math.round(performance.now() - settingsStartedAt);
+    });
     loadAppInfo();
+    loadProfileLocation();
 
+    var authStartedAt = performance.now();
     var acct = null;
     try {
       acct = await API.auth.status();
@@ -9040,20 +9210,9 @@
       else reportError(err, '读取登录状态失败');
     }
 
-    await settingsTask;
-    // L2 看门狗确认：在 DOM 与桥接就绪后立刻确认，避免慢网 loadPage 或新手教程触发 8s 误回滚
-    if (API.has('hub', 'uiReady')) {
-      API.hub.uiReady().then(function (st) {
-        if (st && st.tuning) applyRuntimeTuning(st.tuning);
-      }).catch(function () {});
-    }
-    startAutoRefreshLoop();
-
-    if (acct && acct.loggedIn && !acct.expired) {
-      refreshQuota();
-      refreshTransfers();
-      await loadPage({ reset: true });
-    } else {
+    bootPhases.authStatusMs = Math.round(performance.now() - authStartedAt);
+    var loggedIn = !!(acct && acct.loggedIn && !acct.expired);
+    if (!loggedIn) {
       state.loadedOnce = true;
       renderEmpty(
         acct && acct.expired ? '登录状态已失效，请重新登录' : '登录夸克账号后即可浏览、上传和下载你的网盘文件',
@@ -9061,17 +9220,35 @@
         { login: true }
       );
       renderStatusBar();
-      refreshTransfers();
+      bootPhases.firstUsableMs = Math.round(performance.now());
     }
+    refreshTransfers();
 
+    await settingsTask;
+    // Confirm the local interface before waiting for the cloud list or the tutorial.
+    if (API.has('hub', 'uiReady')) {
+      API.hub.uiReady().then(function (st) {
+        if (st && st.tuning) applyRuntimeTuning(st.tuning);
+      }).catch(function () {});
+    }
+    startAutoRefreshLoop();
+
+    if (loggedIn) {
+      refreshQuota();
+      var listStartedAt = performance.now();
+      await loadPage({ reset: true });
+      bootPhases.firstListMs = Math.round(performance.now() - listStartedAt);
+      bootPhases.firstUsableMs = Math.round(performance.now());
+    }
+    performance.mark('qdl-ui-ready');
+    var bootMs = Math.round(performance.now() - bootStartedAt);
+    recordDiag(bootMs >= 4000 ? 'warn' : 'info', 'perf', 'BOOT_TIMING', 'app boot ready in ' + bootMs + 'ms', {
+      durationMs: bootMs,
+      meta: Object.assign(bootPhases, { loggedIn: loggedIn, view: state.view, items: state.items.length })
+    });
     if (!API.isMock && !state.settings.tutorialSeen) {
       await showOnboardingTutorial();
     }
-    var bootMs = Date.now() - bootStartedAt;
-    recordDiag(bootMs >= 4000 ? 'warn' : 'info', 'perf', 'BOOT_TIMING', 'app boot ready in ' + bootMs + 'ms', {
-      durationMs: bootMs,
-      meta: { loggedIn: !!(acct && acct.loggedIn), view: state.view, items: state.items.length }
-    });
     initHubOnBoot();
   }
 

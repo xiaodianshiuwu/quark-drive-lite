@@ -494,6 +494,7 @@ test('停用与重新生成凭据：系统确认框参数正确，取消时不�
   await app.click('agent-btn-disable');
   const confirmCall = app.calls.filter((c) => c.ns === 'dialog' && c.name === 'confirm').pop();
   assert.deepEqual(plain(confirmCall.args), [{
+    operation: 'agent_disable',
     title: '停用 Agent 接入',
     message: '停用后桥接凭据立即删除，已连接的 Agent 会立即失效，需要重新配置。',
     detail: '授权范围会保留，再次启用时无需重新配置。',

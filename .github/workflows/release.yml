@@ -3,18 +3,20 @@ name: Automated 4-OS Release & Hub Publish
 on:
   push:
     tags:
-      - 'v*'
+      - 'v*-beta.*'
   workflow_dispatch:
     inputs:
       tag:
         description: 'Release tag (e.g. v1.3.7)'
         required: true
-      channel:
-        description: 'Release channel (stable / beta)'
+      publish:
+        description: 'Publish this tag to GitHub and Hub after all checks pass'
+        type: boolean
         required: false
-        default: 'stable'
-        type: choice
-        options: [stable, beta]
+        default: false
+      validated_beta:
+        description: 'Version-matched Beta tag already validated for a stable release'
+        required: false
       min_version:
         description: 'Optional minimum client version (omit to keep updates optional)'
         required: false
@@ -33,17 +35,23 @@ jobs:
     outputs:
       tag: ${{ steps.tag.outputs.name }}
       sha: ${{ steps.commit.outputs.sha }}
+      channel: ${{ steps.tag.outputs.channel }}
     steps:
       - name: Validate release tag input
         id: tag
         env:
           TAG_NAME: ${{ inputs.tag || github.ref_name }}
         run: |
-          if [[ ! "$TAG_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9]+([.-][A-Za-z0-9]+)*)?$ ]]; then
-            echo 'Expected a version tag such as v1.3.7.'
+          if [[ "$TAG_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-beta\.[0-9]+$ ]]; then
+            channel=beta
+          elif [[ "$TAG_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            channel=stable
+          else
+            echo 'Expected vX.Y.Z or vX.Y.Z-beta.N.'
             exit 1
           fi
           echo "name=$TAG_NAME" >> "$GITHUB_OUTPUT"
+          echo "channel=$channel" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           ref: refs/tags/${{ steps.tag.outputs.name }}
@@ -63,6 +71,24 @@ jobs:
             exit 1
           fi
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
+      - name: Verify stable promotion comes from its tested Beta
+        if: steps.tag.outputs.channel == 'stable'
+        env:
+          TAG_NAME: ${{ steps.tag.outputs.name }}
+          VALIDATED_BETA: ${{ inputs.validated_beta }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if [[ ! "$VALIDATED_BETA" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-beta\.[0-9]+$ || "${VALIDATED_BETA%-beta.*}" != "$TAG_NAME" ]]; then
+            echo 'Provide a tested Beta tag for this exact version.'
+            exit 1
+          fi
+          if [[ "$(gh release view "$VALIDATED_BETA" --json isDraft,isPrerelease --jq '(.isPrerelease and (.isDraft | not))')" != 'true' ]]; then
+            echo 'The Beta must have a published prerelease.'
+            exit 1
+          fi
+          git fetch --no-tags origin "refs/tags/$VALIDATED_BETA"
+          node scripts/verify-release-promotion.mjs "$(git rev-parse 'FETCH_HEAD^{commit}')" "$(git rev-parse HEAD)"
 
       - name: Verify release commit identity
         env:
@@ -115,6 +141,7 @@ jobs:
           ENGINE_REF: ${{ secrets.QDL_PRIVATE_ENGINE_REF }}
           OVERLAY_SHA256: ${{ secrets.QDL_PRIVATE_OVERLAY_SHA256 }}
           OVERLAY_B64: ${{ secrets.QDL_PRIVATE_OVERLAY_B64 }}
+          BUILD_RECEIPT: dist-release/build-inputs-windows-x64.sha256
         run: node scripts/stage-official-engine.mjs
       - run: npm run check:js
       - name: Run full official Rust test suite
@@ -155,6 +182,44 @@ jobs:
 
           $zipDest = Join-Path $outDir "QuarkDriveLite-$version-Windows-x64-Portable.zip"
           python -c "import zipfile, pathlib, sys; root=pathlib.Path(sys.argv[1]); out=pathlib.Path(sys.argv[2]); zf=zipfile.ZipFile(out, 'w', zipfile.ZIP_DEFLATED, compresslevel=9); [zf.write(p, p.relative_to(root).as_posix()) for p in sorted(root.rglob('*')) if p.is_file()]; zf.close()" $portableStage $zipDest
+      - name: Verify official Windows installer and portable startup
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          $setup = (Resolve-Path "dist-release/QuarkDriveLite-$version-Windows-x64-Setup.exe").Path
+          $zip = (Resolve-Path "dist-release/QuarkDriveLite-$version-Windows-x64-Portable.zip").Path
+          $qa = Join-Path $env:RUNNER_TEMP 'qdl-official-windows-qa'
+          New-Item -ItemType Directory $qa | Out-Null
+          python -c "import sys,zipfile; z=zipfile.ZipFile(sys.argv[1]); assert z.testzip() is None; names=z.infolist(); assert len(names)==2 and all(n.flag_bits & 0x800 for n in names); z.extractall(sys.argv[2])" $zip "$qa/便携测试"
+          if ($LASTEXITCODE -ne 0) { throw 'Invalid portable ZIP' }
+          $portable = @(Get-ChildItem "$qa/便携测试" -Filter '*.exe' -Recurse)
+          if ($portable.Count -ne 1) { throw 'Expected one portable executable' }
+          $install = Join-Path $qa '安装 测试'
+          $installer = Start-Process -FilePath $setup -ArgumentList "/S /D=$install" -Wait -PassThru
+          if ($installer.ExitCode -ne 0) { throw "Installer exit $($installer.ExitCode)" }
+          $binary = Join-Path $install 'quark-drive-lite-tauri.exe'
+          if ((Get-FileHash $portable[0].FullName).Hash -ne (Get-FileHash $binary).Hash) { throw 'Installed and portable binaries differ' }
+          function Test-Startup($path, $profile) {
+            $env:QK_PROFILE_DIR = $profile
+            $process = Start-Process -FilePath $path -PassThru
+            try {
+              for ($i = 0; $i -lt 20 -and !(Test-Path "$profile/app.lock"); $i++) {
+                if ($process.HasExited) { throw "Startup exit $($process.ExitCode)" }
+                Start-Sleep -Seconds 1
+              }
+              if (!(Test-Path "$profile/app.lock")) { throw 'Profile unavailable' }
+              Start-Sleep -Seconds 3
+              if ($process.HasExited) { throw "Startup exit $($process.ExitCode)" }
+            } finally {
+              if (!$process.HasExited) { Stop-Process -Id $process.Id -Force; $process.WaitForExit() }
+            }
+          }
+          Test-Startup $binary "$qa/setup-profile"
+          Test-Startup $portable[0].FullName "$qa/portable-profile"
+          $uninstall = Start-Process -FilePath (Join-Path $install 'uninstall.exe') -ArgumentList '/S' -Wait -PassThru
+          for ($i = 0; $i -lt 15 -and (Test-Path $binary); $i++) { Start-Sleep -Seconds 1 }
+          if ($uninstall.ExitCode -ne 0 -or (Test-Path $binary)) { throw 'Silent uninstall failed' }
       - name: Scrub private source tree from runner workspace
         if: always()
         shell: pwsh
@@ -186,7 +251,7 @@ jobs:
       - name: Install Linux native dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev libfuse2 librsvg2-dev libayatana-appindicator3-dev
+          sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev libfuse2 librsvg2-dev libayatana-appindicator3-dev xvfb dbus-x11 openbox xdotool wmctrl imagemagick desktop-file-utils fonts-noto-cjk
       - run: npm ci --ignore-scripts
       - name: Verify required official release inputs
         env:
@@ -210,6 +275,7 @@ jobs:
           ENGINE_REF: ${{ secrets.QDL_PRIVATE_ENGINE_REF }}
           OVERLAY_SHA256: ${{ secrets.QDL_PRIVATE_OVERLAY_SHA256 }}
           OVERLAY_B64: ${{ secrets.QDL_PRIVATE_OVERLAY_B64 }}
+          BUILD_RECEIPT: dist-release/build-inputs-linux-x64.sha256
         run: node scripts/stage-official-engine.mjs
       - run: npm run check:js
       - name: Run full official Rust test suite
@@ -230,6 +296,22 @@ jobs:
           cp "${deb[0]}" "dist-release/QuarkDriveLite-$version-Linux-x64.deb"
           cp "${appimage[0]}" "dist-release/QuarkDriveLite-$version-Linux-x64.AppImage"
           chmod +x "dist-release/QuarkDriveLite-$version-Linux-x64.AppImage"
+      - name: Verify official DEB install, uninstall and AppImage startup
+        run: |
+          version=$(node -p "require('./package.json').version")
+          deb="$PWD/dist-release/QuarkDriveLite-$version-Linux-x64.deb"
+          image="$PWD/dist-release/QuarkDriveLite-$version-Linux-x64.AppImage"
+          test "$(dpkg-deb -f "$deb" Architecture)" = amd64
+          test "$(dpkg-deb -f "$deb" Version)" = "$version"
+          package=$(dpkg-deb -f "$deb" Package)
+          sudo apt-get install -y "$deb"
+          desktop=$(dpkg -L "$package" | awk '/[.]desktop$/')
+          desktop-file-validate "$desktop"
+          dbus-run-session -- xvfb-run -a bash scripts/linux-package-smoke.sh /usr/bin/quark-drive-lite-tauri "$RUNNER_TEMP/official-deb.png"
+          sudo apt-get remove -y "$package"
+          test ! -e /usr/bin/quark-drive-lite-tauri
+          test ! -e "$desktop"
+          dbus-run-session -- xvfb-run -a bash scripts/linux-package-smoke.sh "$image" "$RUNNER_TEMP/official-appimage.png"
       - name: Scrub private source tree from runner workspace
         if: always()
         run: |
@@ -290,6 +372,7 @@ jobs:
           ENGINE_REF: ${{ secrets.QDL_PRIVATE_ENGINE_REF }}
           OVERLAY_SHA256: ${{ secrets.QDL_PRIVATE_OVERLAY_SHA256 }}
           OVERLAY_B64: ${{ secrets.QDL_PRIVATE_OVERLAY_B64 }}
+          BUILD_RECEIPT: dist-release/build-inputs-${{ matrix.arch }}-macos.sha256
         run: node scripts/stage-official-engine.mjs
       - run: npm run check:js
       - name: Run full official Rust test suite
@@ -320,6 +403,55 @@ jobs:
             fi
             cp "${dmgs[0]}" "dist-release/QuarkDriveLite-$version-macOS-${{ matrix.arch }}.dmg"
           fi
+      - name: Verify official ZIP and disk image startup
+        env:
+          EXPECTED_ARCH: ${{ matrix.arch }}
+          MAC_BUNDLES: ${{ matrix.bundles }}
+        run: |
+          qa=$(mktemp -d)
+          mounted=
+          pid=
+          cleanup() {
+            if [[ -n "$pid" ]]; then kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; fi
+            if [[ -n "$mounted" ]]; then hdiutil detach "$qa/dmg" || true; fi
+            rm -rf "$qa"
+          }
+          trap cleanup EXIT
+          verify_app() {
+            local app="$1" profile="$2" executable binary
+            codesign --verify --deep --strict "$app"
+            executable=$(/usr/libexec/PlistBuddy -c 'Print CFBundleExecutable' "$app/Contents/Info.plist")
+            test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$app/Contents/Info.plist")" = "$version"
+            binary="$app/Contents/MacOS/$executable"
+            test "$(lipo -archs "$binary")" = "$EXPECTED_ARCH"
+            QK_PROFILE_DIR="$profile" "$binary" >"$qa/startup.log" 2>&1 &
+            pid=$!
+            for attempt in {1..20}; do
+              test -f "$profile/app.lock" && break
+              kill -0 "$pid" || { cat "$qa/startup.log"; exit 1; }
+              sleep 1
+            done
+            test -f "$profile/app.lock"
+            sleep 5
+            kill -0 "$pid" || { cat "$qa/startup.log"; exit 1; }
+            kill "$pid"
+            wait "$pid" || true
+            pid=
+          }
+          version=$(node -p "require('./package.json').version")
+          zip="dist-release/QuarkDriveLite-$version-macOS-$EXPECTED_ARCH.zip"
+          unzip -t "$zip"
+          ditto -x -k "$zip" "$qa/安装 测试"
+          verify_app "$qa/安装 测试/QuarkDriveLite.app" "$qa/zip-profile"
+          if [[ "$MAC_BUNDLES" == *dmg* ]]; then
+            dmg="dist-release/QuarkDriveLite-$version-macOS-$EXPECTED_ARCH.dmg"
+            hdiutil verify "$dmg"
+            hdiutil attach -readonly -nobrowse -mountpoint "$qa/dmg" "$dmg"
+            mounted=1
+            apps=("$qa/dmg/"*.app)
+            test "${#apps[@]}" -eq 1
+            verify_app "${apps[0]}" "$qa/dmg-profile"
+          fi
       - name: Scrub private source tree from runner workspace
         if: always()
         run: |
@@ -331,11 +463,8 @@ jobs:
           path: dist-release/
           if-no-files-found: error
 
-  publish:
-    environment: official-release
+  audit-artifacts:
     needs: [release-source, compatibility, build-windows, build-linux, build-macos]
-    permissions:
-      contents: write
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
@@ -350,6 +479,32 @@ jobs:
           path: all-artifacts
           pattern: release-*
           merge-multiple: true
+      - name: Verify official build inputs match across platforms and the tested Beta
+        env:
+          CHANNEL: ${{ needs.release-source.outputs.channel }}
+          VALIDATED_BETA: ${{ inputs.validated_beta }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          shopt -s nullglob
+          receipts=(all-artifacts/build-inputs-*.sha256)
+          if [ "${#receipts[@]}" -ne 4 ]; then
+            echo 'Expected build input checksums from all four builders.'
+            exit 1
+          fi
+          cp "${receipts[0]}" BUILD_INPUTS.sha256
+          if ! grep -Eq '^[a-f0-9]{64}$' BUILD_INPUTS.sha256; then
+            echo 'Invalid official build input checksum.'
+            exit 1
+          fi
+          for receipt in "${receipts[@]}"; do cmp -s "$receipt" BUILD_INPUTS.sha256 || exit 1; done
+          rm -- "${receipts[@]}"
+          if [[ "$CHANNEL" == stable ]]; then
+            gh release download "$VALIDATED_BETA" --pattern BUILD_INPUTS.sha256 --output beta-inputs.sha256
+            if ! cmp -s beta-inputs.sha256 BUILD_INPUTS.sha256; then
+              echo 'The official engine or overlay changed since the validated Beta.'
+              exit 1
+            fi
+          fi
       - name: Generate unified SHA256SUMS.txt & rich Chinese Release Notes
         run: |
           cd all-artifacts
@@ -360,9 +515,11 @@ jobs:
           const fs = require('node:fs');
           const pkg = JSON.parse(fs.readFileSync('package.json', 'utf8'));
           const ver = pkg.version;
+          const isBeta = ver.includes('-beta.');
+          const tier = isBeta ? 'Beta 测试版' : '正式版';
           const today = new Date().toISOString().slice(0, 10);
 
-          let section = `> 夸克网盘极简版 v${ver} 官方完整版全平台发布。`;
+          let section = `> 夸克网盘极简版 v${ver} ${tier}。`;
           if (fs.existsSync('CHANGELOG.md')) {
             const md = fs.readFileSync('CHANGELOG.md', 'utf8');
             const escaped = ver.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -402,7 +559,7 @@ jobs:
           ].join('\n');
 
           const releaseBody = [
-            `## 夸克网盘极简版 v${ver} 官方完整版（${today}）`,
+            `## 夸克网盘极简版 v${ver} ${tier}（${today}）`,
             '',
             section,
             '',
@@ -414,7 +571,9 @@ jobs:
             '',
             '> 💡 **校验、授权与使用提示**：',
             '> - **授权说明**：本官方预编译完整发行版包含 AGPL-3.0-only 公开主体、专有核心自研高速传输引擎及官方可选在线服务组件，遵循 [`docs/OFFICIAL_RELEASE_EULA.md`](https://github.com/xiaodianshiuwu/quark-drive-lite/blob/main/docs/OFFICIAL_RELEASE_EULA.md)（非纯开源软件）；公开仓库代码授权与核心引擎源码申请说明见 [`LICENSING.md`](https://github.com/xiaodianshiuwu/quark-drive-lite/blob/main/LICENSING.md)。',
-            '> - **强烈建议所有旧版本用户升级至最新正式版**；旧版本 Releases 仅用于历史存档（已去除与云服务器的一切关联）。',
+            isBeta
+              ? '> - **Beta 可选**。切换到 Beta 通道即可体验最近的优化。正式版会纳入已经验收的 Beta 改进。'
+              : '> - **正式通道默认启用**。可在设置中检查更新并决定何时安装。',
             '> - **交流群（自愿加入）**：QQ 群 **`1054152586`**（夸克网盘项目交流群），欢迎一起沟通体验与建议，让项目越来越好用。',
             '> - 完整校验和见附件 `SHA256SUMS.txt`；已开启应用内可选更新服务的用户可直接校验 **Ed25519 签名 + SHA-256** 后一键下载升级。',
             '> - **macOS 首次启动提示**：未签名预编译构建若提示「无法验证开发者」，请先拖入「应用程序」目录后在终端执行一次：',
@@ -427,11 +586,44 @@ jobs:
           fs.writeFileSync('release-notes.md', releaseBody, 'utf8');
           fs.writeFileSync('hub-changelog.txt', section.slice(0, 8000), 'utf8');
           EOF
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: audited-release
+          retention-days: 3
+          path: |
+            all-artifacts/
+            BUILD_INPUTS.sha256
+            release-notes.md
+            hub-changelog.txt
+          if-no-files-found: error
+
+  publish:
+    if: github.event_name == 'workflow_dispatch' && inputs.publish
+    environment: official-release
+    needs: [release-source, audit-artifacts]
+    permissions:
+      contents: write
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ needs.release-source.outputs.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: '24'
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: audited-release
+      - name: Confirm audited payload integrity
+        run: |
+          cd all-artifacts
+          sha256sum --check --strict SHA256SUMS.txt
       - name: Stage and verify Hub packages
         env:
           HUB_URL: ${{ secrets.QDL_HUB_URL || vars.QDL_HUB_URL }}
           HUB_DEPLOY_TOKEN: ${{ secrets.HUB_DEPLOY_TOKEN }}
-          CHANNEL: ${{ inputs.channel || 'stable' }}
+          CHANNEL: ${{ needs.release-source.outputs.channel }}
           MIN_VERSION: ${{ inputs.min_version }}
         run: node scripts/publish-hub-release.mjs stage
       - name: Publish GitHub Release
@@ -439,6 +631,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG_NAME: ${{ needs.release-source.outputs.tag }}
           RELEASE_SHA: ${{ needs.release-source.outputs.sha }}
+          CHANNEL: ${{ needs.release-source.outputs.channel }}
         run: |
           tag_commit=$(git ls-remote --exit-code origin "refs/tags/$TAG_NAME" "refs/tags/$TAG_NAME^{}" |
             awk 'NR == 1 { sha=$1 } /\^\{\}$/ { sha=$1 } END { print sha }')
@@ -446,11 +639,20 @@ jobs:
             echo 'The release tag changed after verification.'
             exit 1
           fi
+          flags=(--prerelease=false --latest=true)
+          if [[ "$CHANNEL" == beta ]]; then flags=(--prerelease --latest=false); fi
           if gh release view "$TAG_NAME" >/dev/null 2>&1; then
-            gh release edit "$TAG_NAME" --title "夸克网盘极简版 $TAG_NAME" --notes-file release-notes.md
-            gh release upload "$TAG_NAME" all-artifacts/* --clobber
+            if gh release view "$TAG_NAME" --json assets --jq '.assets[].name' | grep -Fxq BUILD_INPUTS.sha256; then
+              gh release download "$TAG_NAME" --pattern BUILD_INPUTS.sha256 --output existing-inputs.sha256
+              if ! cmp -s existing-inputs.sha256 BUILD_INPUTS.sha256; then
+                echo 'An existing Release for this tag has different official build inputs.'
+                exit 1
+              fi
+            fi
+            gh release edit "$TAG_NAME" "${flags[@]}" --title "夸克网盘极简版 $TAG_NAME" --notes-file release-notes.md
+            gh release upload "$TAG_NAME" all-artifacts/* BUILD_INPUTS.sha256 --clobber
           else
-            gh release create "$TAG_NAME" all-artifacts/* --verify-tag \
+            gh release create "$TAG_NAME" all-artifacts/* BUILD_INPUTS.sha256 --verify-tag "${flags[@]}" \
               --title "夸克网盘极简版 $TAG_NAME" \
               --notes-file release-notes.md
           fi
@@ -458,6 +660,6 @@ jobs:
         env:
           HUB_URL: ${{ secrets.QDL_HUB_URL || vars.QDL_HUB_URL }}
           HUB_DEPLOY_TOKEN: ${{ secrets.HUB_DEPLOY_TOKEN }}
-          CHANNEL: ${{ inputs.channel || 'stable' }}
+          CHANNEL: ${{ needs.release-source.outputs.channel }}
           MIN_VERSION: ${{ inputs.min_version }}
         run: node scripts/publish-hub-release.mjs activate

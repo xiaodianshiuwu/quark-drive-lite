@@ -41,7 +41,8 @@ const release = {
   channel: process.env.CHANNEL || 'stable',
   releaseDate: new Date().toISOString().slice(0, 10),
   changelog: readFileSync('hub-changelog.txt', 'utf8').trim(),
-  ...(process.env.MIN_VERSION?.trim() ? { minVersion: process.env.MIN_VERSION.trim() } : {}),
+  ...(process.env.CHANNEL !== 'beta' && process.env.MIN_VERSION?.trim()
+    ? { minVersion: process.env.MIN_VERSION.trim() } : {}),
 };
 
 async function request(route, { method = 'GET', contentType, body } = {}) {
@@ -81,7 +82,13 @@ function assertComplete(record) {
   for (const expected of packages) assertPackageMatches(assets[expected.key], expected);
 }
 
-const { releases } = await request('/api/admin/releases');
+const { releases, dualReleaseChannels } = await request('/api/admin/releases');
+if (release.channel === 'beta' && (!dualReleaseChannels || !/^\d+\.\d+\.\d+-beta\.\d+$/.test(version))) {
+  throw new Error('Beta publication requires a Hub with separate release channels and a Beta version.');
+}
+if (release.channel === 'stable' && !/^\d+\.\d+\.\d+$/.test(version)) {
+  throw new Error('Stable publication requires a stable version.');
+}
 const existing = releases.find((entry) => entry.version === version);
 if (mode === 'activate') {
   assertComplete(existing);
@@ -91,7 +98,7 @@ if (mode === 'activate') {
     const active = live.releases.find((entry) => entry.version === version && entry.is_latest === 1);
     assertComplete(active);
   }
-  console.log(`Hub release v${version} is active with all five packages.`);
+  console.log(`Hub ${release.channel} release v${version} is active with all five packages.`);
 } else if (existing?.is_latest === 1) {
   assertComplete(existing);
   console.log(`Hub release v${version} is already active with matching packages.`);

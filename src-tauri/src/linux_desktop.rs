@@ -1,4 +1,4 @@
-use crate::shell_error;
+use crate::{desktop_locale, shell_error};
 use gtk::prelude::*;
 use quark_core::{Error, Result};
 use serde_json::{json, Value};
@@ -52,39 +52,44 @@ async fn show_dialog(
     params: Value,
 ) -> Result<Value> {
     if method == "dialog.confirm" {
-        let message = params["message"].as_str().unwrap_or("");
-        let detail = params["detail"].as_str().unwrap_or("");
+        let (title, message, detail) = desktop_locale::confirmation(&params);
         let dialog = gtk::MessageDialog::new(
             Some(parent),
             gtk::DialogFlags::MODAL | gtk::DialogFlags::DESTROY_WITH_PARENT,
             gtk::MessageType::Question,
-            gtk::ButtonsType::None,
+            gtk::ButtonsType::OkCancel,
             message,
         );
-        dialog.set_title(params["title"].as_str().unwrap_or("确认操作"));
-        dialog.set_secondary_text(Some(detail));
-        dialog.add_button("取消", gtk::ResponseType::Cancel);
-        dialog.add_button("确定", gtk::ResponseType::Ok);
+        dialog.set_title(title);
+        dialog.set_secondary_text(Some(detail).filter(|text| !text.is_empty()));
         dialog.set_default_response(gtk::ResponseType::Cancel);
         let response = dialog.run_future().await;
         dialog.close();
-        unsafe { dialog.destroy(); }
+        unsafe {
+            dialog.destroy();
+        }
         return Ok(json!(response == gtk::ResponseType::Ok));
     }
 
     let (title, action, multiple) = match method {
-        "dialog.pickFiles" => ("选择文件", gtk::FileChooserAction::Open, true),
-        "dialog.pickDirs" => ("选择文件夹", gtk::FileChooserAction::SelectFolder, true),
-        "dialog.saveDir" => ("选择保存目录", gtk::FileChooserAction::SelectFolder, false),
+        "dialog.pickFiles" => (
+            desktop_locale::text("pick_files"),
+            gtk::FileChooserAction::Open,
+            true,
+        ),
+        "dialog.pickDirs" => (
+            desktop_locale::text("pick_dirs"),
+            gtk::FileChooserAction::SelectFolder,
+            true,
+        ),
+        "dialog.saveDir" => (
+            desktop_locale::directory_picker_title(&params),
+            gtk::FileChooserAction::SelectFolder,
+            false,
+        ),
         _ => return Err(Error::new("INVALID_ARG", "未知系统操作")),
     };
-    let picker = gtk::FileChooserNative::new(
-        Some(title),
-        Some(parent),
-        action,
-        Some("选择"),
-        Some("取消"),
-    );
+    let picker = gtk::FileChooserNative::new(Some(title), Some(parent), action, None, None);
     picker.set_modal(true);
     picker.set_select_multiple(multiple);
     if let Some(path) = params["defaultPath"].as_str().filter(|p| !p.is_empty()) {
@@ -109,4 +114,38 @@ async fn show_dialog(
     } else {
         Ok(json!(paths.first()))
     }
+}
+
+pub fn configure_rendering() {
+    // GTK and WebKit read their rendering environment during initialization.
+    for arg in std::env::args_os().skip(1) {
+        if arg == "--linux-x11"
+            && std::env::var_os("DISPLAY").is_some_and(|value| !value.is_empty())
+        {
+            std::env::set_var("GDK_BACKEND", "x11");
+        } else if arg == "--linux-software-rendering" {
+            std::env::set_var("WEBKIT_DISABLE_COMPOSITING_MODE", "1");
+        }
+    }
+}
+
+pub fn runtime_info() -> Value {
+    let distro = std::fs::read_to_string("/etc/os-release")
+        .or_else(|_| std::fs::read_to_string("/usr/lib/os-release"))
+        .ok()
+        .and_then(|info| {
+            info.lines()
+                .find_map(|line| line.strip_prefix("PRETTY_NAME="))
+                .map(|name| name.trim_matches(['"', '\'']).to_string())
+        });
+    let display = gtk::gdk::Display::default().map(|display| match display.type_().name() {
+        "GdkWaylandDisplay" => "Wayland",
+        "GdkX11Display" => "X11",
+        _ => "GTK",
+    });
+    json!({
+        "distro": distro,
+        "display": display,
+        "softwareRendering": std::env::var_os("WEBKIT_DISABLE_COMPOSITING_MODE").as_deref() == Some(std::ffi::OsStr::new("1")),
+    })
 }

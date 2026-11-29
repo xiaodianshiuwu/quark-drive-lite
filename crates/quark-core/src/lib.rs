@@ -12,7 +12,7 @@ use serde_json::{json, Value};
 use std::{
     fmt,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, Weak},
     time::Duration,
 };
 
@@ -79,10 +79,13 @@ struct Inner {
     no_proxy: bool,
     state: Mutex<State>,
 }
+type MemberRequest = tokio::sync::OnceCell<Result<Value>>;
+
 struct State {
     store: store::LocalStore,
     document: Value,
     session_generation: u64,
+    member_requests: [Weak<MemberRequest>; 2],
     tuning: tuning::TuningProfile,
 }
 
@@ -122,6 +125,7 @@ impl Core {
                     store,
                     document,
                     session_generation: 0,
+                    member_requests: Default::default(),
                     tuning,
                 }),
             }),
@@ -283,6 +287,7 @@ impl Core {
         state.document = next;
         if replace_session {
             state.session_generation = state.session_generation.wrapping_add(1);
+            state.member_requests = Default::default();
         }
         Ok(())
     }
@@ -307,6 +312,60 @@ impl Core {
         self.request(generation, Method::POST, path, &[], Some(body))
             .await
     }
+    async fn member_info(&self, generation: u64, timeout: Option<Duration>) -> Result<Value> {
+        self.share_member_request(generation, timeout.is_some(), || {
+            self.get_metadata(generation, "/1/clouddrive/member", &[], timeout)
+        })
+        .await
+    }
+
+    async fn share_member_request<F: std::future::Future<Output = Result<Value>>>(
+        &self,
+        generation: u64,
+        background: bool,
+        fetch: impl FnOnce() -> F,
+    ) -> Result<Value> {
+        let request = {
+            let mut state = self.inner.state.lock().unwrap();
+            if state.session_generation != generation {
+                return Err(Error::new("ABORTED", "账号已切换，请重新执行操作"));
+            }
+            let slot = &mut state.member_requests[usize::from(background)];
+            slot.upgrade().unwrap_or_else(|| {
+                let request = Arc::new(MemberRequest::new());
+                *slot = Arc::downgrade(&request);
+                request
+            })
+        };
+        // The weak reference only shares work between overlapping callers.
+        let result = request.get_or_init(fetch).await;
+        self.ensure_session(generation)?;
+        result.clone()
+    }
+
+    fn metadata_timeout(&self, params: &Value) -> Option<Duration> {
+        let seconds = params["background"]
+            .as_bool()
+            .filter(|background| *background)
+            .and_then(|_| self.settings()["backgroundMetadataTimeoutSeconds"].as_u64())?;
+        (seconds != 0).then(|| Duration::from_secs(seconds))
+    }
+
+    async fn get_metadata(
+        &self,
+        generation: u64,
+        path: &str,
+        query: &[(&str, String)],
+        timeout: Option<Duration>,
+    ) -> Result<Value> {
+        match timeout {
+            Some(timeout) => {
+                self.request_once(generation, Method::GET, api_url(path, query)?, None, timeout).await
+            }
+            None => self.get_in_session(generation, path, query).await,
+        }
+    }
+
     async fn browser_account_info(&self, generation: u64) -> Result<Value> {
         // This documented endpoint uses a different envelope from the PC API.
         let url = Url::parse("https://pan.quark.cn/account/info?fr=pc&platform=pc").unwrap();
@@ -356,7 +415,7 @@ impl Core {
         for attempt in 0..tries {
             self.ensure_session(generation)?;
             let result = self
-                .request_once(generation, method.clone(), url.clone(), body.as_ref())
+                .request_once(generation, method.clone(), url.clone(), body.as_ref(), Duration::from_secs(30))
                 .await;
             self.ensure_session(generation)?;
             if attempt + 1 == tries
@@ -376,6 +435,7 @@ impl Core {
         method: Method,
         url: Url,
         body: Option<&Value>,
+        timeout: Duration,
     ) -> Result<Value> {
         let cookie = {
             let state = self.inner.state.lock().unwrap();
@@ -392,7 +452,7 @@ impl Core {
             .inner
             .client
             .request(method, url)
-            .timeout(Duration::from_secs(30))
+            .timeout(timeout)
             .header(header::REFERER, "https://pan.quark.cn/")
             .header(header::ORIGIN, "https://pan.quark.cn")
             .header(header::ACCEPT, "application/json, text/plain, */*")
@@ -508,7 +568,7 @@ impl Core {
                     );
                 }
                 let generation = self.session_generation();
-                let env = self.get_in_session(generation, "/1/clouddrive/member", &[]).await?;
+                let env = self.member_info(generation, self.metadata_timeout(&params)).await?;
                 if let Some(tier) = session::classify_member_tier(&env) {
                     let _ = self.update_in_session_if_changed(generation, |doc| {
                         if !doc["account"].is_object() {
@@ -528,9 +588,10 @@ impl Core {
                 let mut info = json!({"nickname":"","avatar":"","memberLabel":"","memberTier":"UNKNOWN","userId":""});
                 let mut received = false;
                 let mut last_error = None;
+                let timeout = self.metadata_timeout(&params);
                 let (member_res, config_res) = tokio::join!(
-                    self.get_in_session(generation, "/1/clouddrive/member", &[]),
-                    self.get_in_session(generation, "/1/clouddrive/config", &[]),
+                    self.member_info(generation, timeout),
+                    self.get_metadata(generation, "/1/clouddrive/config", &[], timeout),
                 );
                 for res in [member_res, config_res] {
                     match res {
@@ -542,7 +603,7 @@ impl Core {
                         Err(e) => last_error = Some(e),
                     }
                 }
-                if info["userId"].as_str().is_none_or(str::is_empty) {
+                if timeout.is_none() && info["userId"].as_str().is_none_or(str::is_empty) {
                     match self.browser_account_info(generation).await {
                         Ok(env) => {
                             received = true;
@@ -931,6 +992,74 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn background_metadata_timeout_is_configurable_and_bounds_the_response_body() {
+        use std::{io::{Read, Write}, net::TcpListener};
+
+        let dir = tempfile::tempdir().unwrap();
+        let core = Core::open_no_proxy(dir.path()).unwrap();
+        core.replace_cookies(json!([{"name":"fixture","value":"local-only","domain":"quark.cn"}])).unwrap();
+        let generation = core.session_generation();
+        let background = json!({"background":true});
+        assert_eq!(core.metadata_timeout(&background), Some(Duration::from_secs(6)));
+        assert_eq!(core.metadata_timeout(&Value::Null), None);
+        core.call("settings.set", json!({"backgroundMetadataTimeoutSeconds":0})).await.unwrap();
+        assert_eq!(core.metadata_timeout(&background), None);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = Url::parse(&format!("http://{}/1/clouddrive/member", listener.local_addr().unwrap())).unwrap();
+        let worker = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let mut request = [0; 4096];
+            assert!(socket.read(&mut request).unwrap() > 0);
+            socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 64\r\n\r\n{").unwrap();
+            std::thread::sleep(Duration::from_millis(300));
+        });
+        let error = core.request_once(generation, Method::GET, url, None, Duration::from_millis(100))
+            .await.unwrap_err();
+        assert_eq!(error.code, "TIMEOUT");
+        worker.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn overlapping_member_reads_share_one_request_without_crossing_accounts() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = Core::open(dir.path()).unwrap();
+        let generation = core.session_generation();
+        let (started, waiting) = tokio::sync::oneshot::channel();
+        let (release, blocked) = tokio::sync::oneshot::channel();
+        let first = core.share_member_request(generation, true, async || {
+            started.send(()).unwrap();
+            blocked.await.unwrap();
+            Ok(json!({"value": "old"}))
+        });
+        let reads = async {
+            waiting.await.unwrap();
+            let second = core.share_member_request(generation, true, async || {
+                panic!("overlapping callers must share the original request")
+            });
+            let switch = async {
+                // A manual read need not wait for the automatic read's time budget.
+                let manual = core.share_member_request(generation, false, async || Ok(json!("manual")));
+                assert_eq!(manual.await.unwrap(), json!("manual"));
+                core.call("auth.logout", Value::Null).await.unwrap();
+                let new_generation = core.session_generation();
+                let new = core.share_member_request(new_generation, true, async || Ok(json!("new")));
+                assert_eq!(new.await.unwrap(), json!("new"));
+                release.send(()).unwrap();
+            };
+            tokio::join!(second, switch).0
+        };
+        let (first, second) = tokio::join!(first, reads);
+        assert_eq!(first.unwrap_err().code, "ABORTED");
+        assert_eq!(second.unwrap_err().code, "ABORTED");
+
+        let generation = core.session_generation();
+        let retry = core.share_member_request(generation, true, async || Ok(json!("fresh")));
+        assert_eq!(retry.await.unwrap(), json!("fresh"));
+    }
+
+    #[tokio::test]
     async fn account_generation_is_durable_on_success_and_isolates_stale_updates() {
         let dir = tempfile::tempdir().unwrap();
         let core = Core::open(dir.path()).unwrap();
@@ -1010,7 +1139,7 @@ mod tests {
                 // The production public methods only permit the fixed HTTPS origin.
                 // This private request function is invoked against loopback for testing.
                 request_core
-                    .request_once(generation, Method::GET, url, None)
+                    .request_once(generation, Method::GET, url, None, Duration::from_secs(30))
                     .await
             });
             tokio::task::spawn_blocking(move || {

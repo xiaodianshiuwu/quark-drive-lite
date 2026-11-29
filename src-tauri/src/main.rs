@@ -18,6 +18,10 @@ use std::{
 };
 use tauri::{Emitter, Manager};
 
+mod desktop_locale;
+mod profile_location;
+use desktop_locale::text as native_text;
+
 #[cfg(target_os = "linux")]
 mod linux_desktop;
 
@@ -37,6 +41,9 @@ struct State {
     login_generation: Arc<AtomicU64>,
     account_control: Arc<tokio::sync::Mutex<()>>,
     last_unarchive: Arc<std::sync::Mutex<Option<(u64, Value)>>>,
+    profile_location: Arc<profile_location::ProfileLocation>,
+    #[cfg(target_os = "linux")]
+    linux_runtime: Value,
     _profile_lock: Arc<std::fs::File>,
 }
 
@@ -85,6 +92,22 @@ fn arm_hot_ui_watchdog(
 
 fn shell_error(e: impl std::fmt::Display) -> Error {
     Error::new("SYSTEM", e.to_string())
+}
+
+fn file_action_error(action: &str, error: &std::io::Error) -> Error {
+    use std::io::ErrorKind;
+    let reason = match error.kind() {
+        ErrorKind::NotFound => native_text("not_found"),
+        ErrorKind::PermissionDenied => native_text("denied"),
+        ErrorKind::AlreadyExists => native_text("exists"),
+        ErrorKind::InvalidInput => native_text("invalid"),
+        _ => native_text("other"),
+    };
+    let message = match error.raw_os_error() {
+        Some(code) => format!("{action}: {reason} ({code})"),
+        None => format!("{action}: {reason}"),
+    };
+    Error::new("SYSTEM", message)
 }
 
 fn is_local_origin(window: &tauri::WebviewWindow) -> bool {
@@ -316,13 +339,38 @@ async fn qk_call_inner(
         return Ok(json!({ "ok": true }));
     }
     if method == "app.info" {
+        #[cfg(target_os = "linux")]
+        let linux_runtime = &state.linux_runtime;
+        #[cfg(not(target_os = "linux"))]
+        let linux_runtime = &Value::Null;
         return Ok(json!({
             "version": env!("CARGO_PKG_VERSION"),
             "runtime": "Tauri 2 + Rust",
             "platform": std::env::consts::OS,
             "arch": std::env::consts::ARCH,
             "engineKind": state.transfers.engine_kind(),
+            "linuxRuntime": linux_runtime,
         }));
+    }
+    if method == "app.profileInfo" {
+        return Ok(state.profile_location.info());
+    }
+    if method == "app.scheduleProfileMove" {
+        let target = match params.get("target") {
+            Some(Value::Null) => None,
+            Some(Value::String(path)) => Some(PathBuf::from(path)),
+            _ => return Err(Error::new("INVALID_ARG", "请选择资料目录或取消迁移")),
+        };
+        let profile = state.profile_location.clone();
+        return tauri::async_runtime::spawn_blocking(move || {
+            profile.schedule(target.as_deref())?;
+            Ok(profile.info())
+        })
+        .await
+        .map_err(shell_error)?;
+    }
+    if method == "settings.set" && (params.get("telemetryOptIn").is_some() || params.get("serverOptIn").is_some()) {
+        return Err(Error::new("INVALID_ARG", "请使用独立的在线服务与遥测授权入口"));
     }
     if method == "auth.login" {
         let res = login(app.clone(), state.inner().clone()).await;
@@ -355,6 +403,10 @@ async fn qk_call_inner(
                 let opt_in = params["optIn"].as_bool().unwrap_or(false);
                 state.hub.set_opt_in(opt_in, ver)
             }
+            "hub.setTelemetryOptIn" => {
+                let opt_in = params["optIn"].as_bool().ok_or_else(|| Error::new("INVALID_ARG", "请选择是否授权遥测"))?;
+                state.hub.set_telemetry_opt_in(opt_in, ver)
+            }
             "hub.checkUpdate" => state.hub.check_update(ver).await,
             "hub.downloadUpdate" => {
                 let asset_key = params["assetKey"].as_str();
@@ -369,7 +421,7 @@ async fn qk_call_inner(
             }
             "hub.installUpdate" => install_verified_update(app, state, params).await,
             "hub.openReleasePage" => {
-                open::that(quark_core::hub::GITHUB_RELEASES_URL).map_err(shell_error)?;
+                open::that(quark_core::hub::GITHUB_RELEASES_URL).map_err(|e| file_action_error(native_text("browser"), &e))?;
                 Ok(json!({ "ok": true, "url": quark_core::hub::GITHUB_RELEASES_URL }))
             }
             "hub.openExternalUrl" => {
@@ -379,7 +431,7 @@ async fn qk_call_inner(
                 if parsed.scheme() != "https" || !parsed.username().is_empty() || parsed.password().is_some() {
                     return Err(Error::new("FORBIDDEN", "安全策略仅允许打开 HTTPS 外部链接"));
                 }
-                open::that(parsed.as_str()).map_err(shell_error)?;
+                open::that(parsed.as_str()).map_err(|e| file_action_error(native_text("browser"), &e))?;
                 Ok(json!({ "ok": true }))
             }
             "hub.runtimeStatus" => Ok(state.hub.runtime_status(ver)),
@@ -601,7 +653,14 @@ fn reset_unarchive_progress(app: &tauri::AppHandle, state: &State) {
 
 async fn login(app: tauri::AppHandle, state: State) -> Result<Value> {
     if state.login.swap(true, Ordering::SeqCst) {
-        return Err(Error::new("CONFLICT", "登录窗口已打开"));
+        if let Some(window) = app.get_webview_window("login") {
+            let _ = window.unminimize();
+            let _ = window.show();
+            let _ = window.set_focus();
+        }
+        let mut auth = state.core.call("auth.status", Value::Null).await?;
+        auth["loginPending"] = json!(true);
+        return Ok(auth);
     }
     struct Reset(Arc<AtomicBool>);
     impl Drop for Reset {
@@ -617,7 +676,7 @@ async fn login(app: tauri::AppHandle, state: State) -> Result<Value> {
         "login",
         tauri::WebviewUrl::External("https://pan.quark.cn/".parse().unwrap()),
     )
-    .title("登录夸克网盘 · 扫码后自动返回")
+    .title(native_text("login"))
     .inner_size(1000., 760.)
     .incognito(true)
     .on_navigation(|url| {
@@ -975,7 +1034,7 @@ exec "$target"
     #[cfg(target_os = "windows")]
     let message = "已在资源管理器中定位便携版压缩包，解压覆盖即可完成升级";
     #[cfg(target_os = "macos")]
-    let message = "已在 Finder 中定位更新包，解压替换即可升级";
+    let message = "已在访达中定位更新包，解压替换即可升级";
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     let message = "已在文件管理器中定位更新包，请安装升级";
     Ok(json!({
@@ -987,8 +1046,9 @@ exec "$target"
 }
 
 async fn open_local(path: PathBuf, reveal: bool) -> Result<Value> {
-    if !path.is_absolute() || !path.exists() {
-        return Err(Error::new("NOT_FOUND", "请选择存在的本地绝对路径"));
+    let action = native_text(if reveal { "reveal" } else { "open" });
+    if !path.is_absolute() || !path.try_exists().map_err(|e| file_action_error(action, &e))? {
+        return Err(Error::new("NOT_FOUND", native_text("not_found")));
     }
     #[cfg(target_os = "linux")]
     if reveal && linux_desktop::show_item(&path).await.is_ok() {
@@ -998,15 +1058,15 @@ async fn open_local(path: PathBuf, reveal: bool) -> Result<Value> {
         if reveal {
             #[cfg(target_os = "macos")]
             {
-                let status = std::process::Command::new("open")
+                let status = std::process::Command::new("/usr/bin/open")
                     .arg("-R")
                     .arg(&path)
                     .status()
-                    .map_err(shell_error)?;
+                    .map_err(|e| file_action_error(action, &e))?;
                 if !status.success() {
                     return Err(Error::new(
                         "SYSTEM",
-                        format!("无法在访达中定位文件（退出码 {:?}）", status.code()),
+                        status.code().map_or_else(|| action.to_string(), |code| format!("{action} ({code})")),
                     ));
                 }
                 return Ok(());
@@ -1018,14 +1078,11 @@ async fn open_local(path: PathBuf, reveal: bool) -> Result<Value> {
                 let status = std::process::Command::new("explorer")
                     .raw_arg(&arg)
                     .status()
-                    .map_err(shell_error)?;
+                    .map_err(|e| file_action_error(action, &e))?;
                 if !(status.success() || windows_explorer_exit_ok(status.code())) {
                     return Err(Error::new(
                         "SYSTEM",
-                        format!(
-                            "无法在资源管理器中定位文件（退出码 {:?}）",
-                            status.code()
-                        ),
+                        status.code().map_or_else(|| action.to_string(), |code| format!("{action} ({code})")),
                     ));
                 }
                 return Ok(());
@@ -1037,13 +1094,13 @@ async fn open_local(path: PathBuf, reveal: bool) -> Result<Value> {
                 } else {
                     path.parent().unwrap_or(&path)
                 };
-                return open::that(folder).map_err(shell_error);
+                return open::that(folder).map_err(|e| file_action_error(action, &e));
             }
         }
-        open::that(path).map_err(shell_error)
+        open::that(path).map_err(|e| file_action_error(action, &e))
     })
     .await
-    .map_err(shell_error)??;
+    .map_err(|_| Error::new("SYSTEM", action))??;
     Ok(Value::Null)
 }
 
@@ -1079,42 +1136,55 @@ async fn platform_dialog(
     method: &str,
     params: Value,
 ) -> Result<Value> {
-    let mut picker = rfd::AsyncFileDialog::new().set_parent(window);
-    if let Some(p) = params["defaultPath"].as_str().filter(|s| !s.is_empty()) {
-        picker = picker.set_directory(p);
-    }
+    let picker = |title| {
+        let mut picker = rfd::AsyncFileDialog::new().set_parent(window).set_title(title);
+        if let Some(p) = params["defaultPath"].as_str().filter(|s| !s.is_empty()) {
+            picker = picker.set_directory(p);
+        }
+        picker
+    };
     match method {
-        "dialog.pickFiles" => Ok(json!(picker
+        "dialog.pickFiles" => Ok(json!(picker(native_text("pick_files"))
             .pick_files()
             .await
             .unwrap_or_default()
             .iter()
             .map(|h| h.path().to_string_lossy().to_string())
             .collect::<Vec<_>>())),
-        "dialog.pickDirs" => Ok(json!(picker
+        "dialog.pickDirs" => Ok(json!(picker(native_text("pick_dirs"))
             .pick_folders()
             .await
             .unwrap_or_default()
             .iter()
             .map(|h| h.path().to_string_lossy().to_string())
             .collect::<Vec<_>>())),
-        "dialog.saveDir" => Ok(json!(picker
+        "dialog.saveDir" => Ok(json!(picker(desktop_locale::directory_picker_title(&params))
             .pick_folder()
             .await
             .map(|h| h.path().to_string_lossy().to_string()))),
         "dialog.confirm" => {
+            let (title, message, detail) = desktop_locale::confirmation(&params);
+            #[cfg(target_os = "macos")]
+            let ok = desktop_locale::macos_text("Common", "OK", native_text("ok"));
+            #[cfg(target_os = "macos")]
+            let buttons = rfd::MessageButtons::OkCancelCustom(
+                ok.clone(),
+                desktop_locale::macos_text("Common", "Cancel", native_text("cancel")),
+            );
+            #[cfg(not(target_os = "macos"))]
+            let buttons = rfd::MessageButtons::OkCancel;
             let result = rfd::AsyncMessageDialog::new()
                 .set_parent(window)
-                .set_title(params["title"].as_str().unwrap_or("确认操作"))
-                .set_description(format!(
-                    "{}\n{}",
-                    params["message"].as_str().unwrap_or(""),
-                    params["detail"].as_str().unwrap_or("")
-                ))
-                .set_buttons(rfd::MessageButtons::OkCancel)
+                .set_title(title)
+                .set_description(if detail.is_empty() { message.to_owned() } else { format!("{message}\n{detail}") })
+                .set_buttons(buttons)
                 .show()
                 .await;
-            Ok(json!(result == rfd::MessageDialogResult::Ok))
+            #[cfg(target_os = "macos")]
+            let confirmed = matches!(result, rfd::MessageDialogResult::Custom(label) if label == ok);
+            #[cfg(not(target_os = "macos"))]
+            let confirmed = result == rfd::MessageDialogResult::Ok;
+            Ok(json!(confirmed))
         }
         _ => Err(Error::new("INVALID_ARG", "未知系统操作")),
     }
@@ -1149,6 +1219,12 @@ fn show_startup_notice(title: &str, message: &str, is_error: bool) {
     }
     #[cfg(not(target_os = "linux"))]
     {
+        #[cfg(target_os = "macos")]
+        let buttons = rfd::MessageButtons::OkCustom(desktop_locale::macos_text(
+            "Common", "OK", native_text("ok"),
+        ));
+        #[cfg(not(target_os = "macos"))]
+        let buttons = rfd::MessageButtons::Ok;
         rfd::MessageDialog::new()
             .set_title(title)
             .set_description(message)
@@ -1157,13 +1233,14 @@ fn show_startup_notice(title: &str, message: &str, is_error: bool) {
             } else {
                 rfd::MessageLevel::Info
             })
-            .set_buttons(rfd::MessageButtons::Ok)
+            .set_buttons(buttons)
             .show();
     }
     #[cfg(target_os = "linux")]
     {
         let _ = is_error;
         let _ = std::process::Command::new("notify-send")
+            .args(["--app-name", "Quark Drive Lite"])
             .arg(title)
             .arg(message)
             .status();
@@ -1175,11 +1252,7 @@ fn exit_startup_gracefully(app: &tauri::App, already_running: bool, message: &st
         let _ = main_win.hide();
     }
     show_startup_notice(
-        if already_running {
-            "夸克网盘极简版已在运行"
-        } else {
-            "夸克网盘极简版启动失败"
-        },
+        native_text(if already_running { "running_title" } else { "error_title" }),
         message,
         !already_running,
     );
@@ -1187,12 +1260,15 @@ fn exit_startup_gracefully(app: &tauri::App, already_running: bool, message: &st
 }
 
 fn main() {
+    #[cfg(target_os = "linux")]
+    linux_desktop::configure_rendering();
     let context=tauri::generate_context!();
     #[cfg(debug_assertions)]
     let context = {
         let mut context = context;
         if std::env::var_os("QK_SMOKE_REPORT").is_some()
             && std::env::var_os("QK_SMOKE_DESKTOP").is_none()
+            && std::env::var_os("QK_SMOKE_VISIBLE").is_none()
         {
             for window in &mut context.config_mut().app.windows {
                 window.visible = false;
@@ -1231,41 +1307,62 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![qk_call, smoke_report])
         .setup(move |app| {
-            let file_menu = tauri::menu::SubmenuBuilder::new(app, "文件")
-                .quit_with_text("退出客户端")
-                .build()?;
-            #[cfg(target_os = "macos")]
-            let app_menu = {
-                let edit_menu = tauri::menu::SubmenuBuilder::new(app, "编辑")
-                    .undo()
-                    .redo()
-                    .separator()
-                    .cut()
-                    .copy()
-                    .paste()
-                    .select_all()
+            let install_menu = || -> tauri::Result<()> {
+                #[cfg(target_os = "macos")]
+                let file_label = desktop_locale::macos_text("MenuCommands", "File", native_text("file"));
+                #[cfg(not(target_os = "macos"))]
+                let file_label = native_text("file");
+                let file_menu = tauri::menu::SubmenuBuilder::new(app, file_label)
+                    .quit_with_text(native_text("quit"))
                     .build()?;
-                tauri::menu::MenuBuilder::new(app)
+                #[cfg(target_os = "macos")]
+                let app_menu = {
+                    let menu_text = |key, fallback| desktop_locale::macos_text("MenuCommands", key, native_text(fallback));
+                    let edit_menu = tauri::menu::SubmenuBuilder::new(app, native_text("edit"))
+                        .undo_with_text(native_text("undo"))
+                        .redo_with_text(native_text("redo"))
+                        .separator()
+                        .cut_with_text(menu_text("Cut", "cut"))
+                        .copy_with_text(menu_text("Copy", "copy"))
+                        .paste_with_text(menu_text("Paste", "paste"))
+                        .select_all_with_text(menu_text("Select All", "select_all"))
+                        .build()?;
+                    tauri::menu::MenuBuilder::new(app)
+                        .item(&file_menu)
+                        .item(&edit_menu)
+                        .build()?
+                };
+                #[cfg(not(target_os = "macos"))]
+                let app_menu = tauri::menu::MenuBuilder::new(app)
                     .item(&file_menu)
-                    .item(&edit_menu)
-                    .build()?
+                    .build()?;
+                app.set_menu(app_menu).map(|_| ())
             };
-            #[cfg(not(target_os = "macos"))]
-            let app_menu = tauri::menu::MenuBuilder::new(app)
-                .item(&file_menu)
-                .build()?;
-            app.set_menu(app_menu)?;
-            let profile = match std::env::var_os("QK_PROFILE_DIR") {
-                Some(p) => PathBuf::from(p),
-                None => app.path().app_data_dir()?,
-            };
+            if install_menu().is_err() {
+                exit_startup_gracefully(app, false, native_text("desktop_init"));
+            }
+            let override_path = std::env::var_os("QK_PROFILE_DIR").map(PathBuf::from);
+            let default = app.path().app_data_dir().unwrap_or_else(|_| {
+                exit_startup_gracefully(app, false, native_text("profile_path"));
+            });
+            let config = app.path().app_config_dir().unwrap_or_else(|_| {
+                exit_startup_gracefully(app, false, native_text("profile_path"));
+            });
+            let mut profile_location = profile_location::ProfileLocation::open(default, config, override_path)
+                .unwrap_or_else(|err| {
+                    if err.code == "PROFILE_IN_USE" {
+                        exit_startup_gracefully(app, true, native_text("running_body"));
+                    }
+                    exit_startup_gracefully(app, false, &err.message);
+                });
+            let profile = profile_location.path().to_owned();
             if let Ok(meta) = std::fs::symlink_metadata(&profile) {
                 if !meta.file_type().is_dir() {
-                    exit_startup_gracefully(app, false, "资料目录必须为普通目录");
+                    exit_startup_gracefully(app, false, native_text("profile_type"));
                 }
             }
             if let Err(e) = std::fs::create_dir_all(&profile) {
-                exit_startup_gracefully(app, false, &format!("创建资料目录失败：{e}"));
+                exit_startup_gracefully(app, false, &file_action_error(native_text("profile_create"), &e).message);
             }
             #[cfg(unix)]
             {
@@ -1273,16 +1370,17 @@ fn main() {
                 if let Err(e) =
                     std::fs::set_permissions(&profile, std::fs::Permissions::from_mode(0o700))
                 {
-                    exit_startup_gracefully(app, false, &format!("设置资料目录权限失败：{e}"));
+                    exit_startup_gracefully(app, false, &file_action_error(native_text("profile_permissions"), &e).message);
                 }
             }
-            let mut opts = std::fs::OpenOptions::new();
-            opts.read(true).write(true).create(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                opts.mode(0o600);
-            }
+            let profile_lock = profile_location::lock(&profile.join("app.lock")).unwrap_or_else(|err| {
+                if err.code == "PROFILE_IN_USE" {
+                    exit_startup_gracefully(app, true, native_text("running_body"));
+                }
+                exit_startup_gracefully(app, false, &err.message);
+            });
+            let profile_lock = profile_location.apply_pending(profile_lock);
+            let profile = profile_location.path().to_owned();
             {
                 let crash_profile = profile.clone();
                 let prev_hook = std::panic::take_hook();
@@ -1302,30 +1400,17 @@ fn main() {
                     prev_hook(info);
                 }));
             }
-            let profile_lock = match opts.open(profile.join("app.lock")) {
-                Ok(f) => f,
-                Err(e) => {
-                    exit_startup_gracefully(app, false, &format!("打开实例锁文件失败：{e}"));
-                }
-            };
-            if fs2::FileExt::try_lock_exclusive(&profile_lock).is_err() {
-                exit_startup_gracefully(
-                    app,
-                    true,
-                    "夸克网盘极简版已在运行中（可能是后台旧版本尚未退出）。请先完全退出已运行的客户端（macOS 可按 ⌘Q，Windows/Linux 请从应用菜单或系统托盘退出）后再打开。",
-                );
-            }
             let core = match Core::open(profile.clone()) {
                 Ok(c) => c,
-                Err(e) => exit_startup_gracefully(app, false, &e.message),
+                Err(e) => exit_startup_gracefully(app, false, &format!("{} ({})", native_text("core_init"), e.code)),
             };
             let transfers = match TransferManager::open(core.clone()) {
                 Ok(t) => t,
-                Err(e) => exit_startup_gracefully(app, false, &e.message),
+                Err(e) => exit_startup_gracefully(app, false, &format!("{} ({})", native_text("transfer_init"), e.code)),
             };
             let hub = match HubClient::new(core.clone(), HubConfig::from_env_or_default()) {
                 Ok(h) => h,
-                Err(e) => exit_startup_gracefully(app, false, &e.message),
+                Err(e) => exit_startup_gracefully(app, false, &format!("{} ({})", native_text("hub_init"), e.code)),
             };
             {
                 let hub_obs = hub.clone();
@@ -1362,11 +1447,14 @@ fn main() {
                 login_generation: Arc::new(AtomicU64::new(0)),
                 account_control: Arc::new(tokio::sync::Mutex::new(())),
                 last_unarchive: Arc::new(std::sync::Mutex::new(None)),
+                profile_location: Arc::new(profile_location),
+                #[cfg(target_os = "linux")]
+                linux_runtime: linux_desktop::runtime_info(),
                 _profile_lock: Arc::new(profile_lock),
             };
             let main_window = app
                 .get_webview_window("main")
-                .expect("main window configured");
+                .unwrap_or_else(|| exit_startup_gracefully(app, false, native_text("desktop_init")));
             let close_handle = app.handle().clone();
             main_window.on_window_event(move |event| {
                 if let tauri::WindowEvent::CloseRequested { api, .. } = event {
@@ -1396,25 +1484,14 @@ fn main() {
                     let _ = main_window.navigate(hot_ui_entry_url());
                 }
             }
-            {
-                let init_settings = state.core.settings();
-                if init_settings.get("floatingTransferBall").and_then(|v| v.as_bool()) == Some(true) {
-                    sync_floating_window(app.handle(), "float-ball", true);
-                }
+            let init_settings = state.core.settings();
+            if init_settings["floatingTransferBall"].as_bool() == Some(true) {
+                sync_floating_window(app.handle(), "float-ball", true);
             }
-            {
-                let agent_boot = state.agent.clone();
-                let ai_beta_on = state
-                    .core
-                    .settings()
-                    .get("aiBetaEnabled")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
-                if ai_beta_on {
-                    tauri::async_runtime::spawn(async move {
-                        agent_boot.boot().await;
-                    });
-                }
+            if init_settings["aiBetaEnabled"].as_bool() == Some(true) {
+                tauri::async_runtime::spawn(async move {
+                    agent.boot().await;
+                });
             }
             #[cfg(debug_assertions)]
             if std::env::var_os("QK_LOGIN_ON_START").is_some() {
@@ -1470,12 +1547,8 @@ fn main() {
         .build(context);
     let app = match app {
         Ok(app) => app,
-        Err(err) => {
-            show_startup_notice(
-                "夸克网盘极简版启动失败",
-                &format!("初始化桌面环境失败：{err}"),
-                true,
-            );
+        Err(_) => {
+            show_startup_notice(native_text("error_title"), native_text("desktop_init"), true);
             std::process::exit(1);
         }
     };

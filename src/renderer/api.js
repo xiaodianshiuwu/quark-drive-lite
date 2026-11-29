@@ -231,6 +231,8 @@
     app: {
       quit: expose('app', 'quit'),
       info: expose('app', 'info', { silent: true, fallback: null }),
+      profileInfo: expose('app', 'profileInfo'),
+      scheduleProfileMove: expose('app', 'scheduleProfileMove'),
       openView: expose('app', 'openView', { silent: true, fallback: null }),
       unarchiveSession: expose('app', 'unarchiveSession', { silent: true, fallback: null }),
       unarchiveProgress: expose('app', 'unarchiveProgress', { silent: true, fallback: null }),
@@ -380,6 +382,7 @@
     hub: {
       config: expose('hub', 'config', { silent: true, fallback: null }),
       setOptIn: expose('hub', 'setOptIn'),
+      setTelemetryOptIn: expose('hub', 'setTelemetryOptIn'),
       checkUpdate: expose('hub', 'checkUpdate'),
       downloadUpdate: expose('hub', 'downloadUpdate'),
       installUpdate: expose('hub', 'installUpdate'),
@@ -534,6 +537,7 @@
     api.hub = {
       config: expose('hub', 'config', { silent: true, fallback: null }),
       setOptIn: expose('hub', 'setOptIn'),
+      setTelemetryOptIn: expose('hub', 'setTelemetryOptIn'),
       checkUpdate: expose('hub', 'checkUpdate'),
       downloadUpdate: expose('hub', 'downloadUpdate'),
       installUpdate: expose('hub', 'installUpdate'),

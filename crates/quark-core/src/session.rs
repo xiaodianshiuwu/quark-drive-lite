@@ -317,6 +317,7 @@ pub(crate) fn settings(doc: &Value) -> Value {
             "uploadConcurrency":2,
             "downloadConcurrency":2,
             "downloadParallel":16,
+            "backgroundMetadataTimeoutSeconds":6,
             "downloadStrategy":"auto",
             "uploadPartConcurrency":3,
             "theme":"light",
@@ -324,6 +325,9 @@ pub(crate) fn settings(doc: &Value) -> Value {
             "floatingTransferBall":false,
             "floatingUnarchiveWindow":false,
             "serverOptIn":false,
+            "telemetryOptIn":false,
+            "updateChannel":"stable",
+            "announcementTargeting":false,
             "serverPrompted":false,
             "tutorialSeen":false,
             "viewMode":"list",
@@ -342,6 +346,9 @@ pub(crate) fn merge_settings(mut base: Value, patch: Value) -> Value {
         .filter(|s| !s.is_empty() && !s.contains('\0'))
     {
         base["downloadDir"] = json!(dir);
+    }
+    if let Some(seconds) = p.get("backgroundMetadataTimeoutSeconds").and_then(Value::as_u64) {
+        base["backgroundMetadataTimeoutSeconds"] = json!(seconds);
     }
     if let Some(ask) = p.get("askDownloadDir").and_then(Value::as_bool) {
         base["askDownloadDir"] = json!(ask);
@@ -382,8 +389,17 @@ pub(crate) fn merge_settings(mut base: Value, patch: Value) -> Value {
     if let Some(unarchive_win) = p.get("floatingUnarchiveWindow").and_then(Value::as_bool) {
         base["floatingUnarchiveWindow"] = json!(unarchive_win);
     }
+    if let Some(channel @ ("stable" | "beta")) = p.get("updateChannel").and_then(Value::as_str) {
+        base["updateChannel"] = json!(channel);
+    }
+    if let Some(targeting) = p.get("announcementTargeting").and_then(Value::as_bool) {
+        base["announcementTargeting"] = json!(targeting);
+    }
     if let Some(opt_in) = p.get("serverOptIn").and_then(Value::as_bool) {
         base["serverOptIn"] = json!(opt_in);
+    }
+    if let Some(opt_in) = p.get("telemetryOptIn").and_then(Value::as_bool) {
+        base["telemetryOptIn"] = json!(opt_in);
     }
     if let Some(prompted) = p.get("serverPrompted").and_then(Value::as_bool) {
         base["serverPrompted"] = json!(prompted);

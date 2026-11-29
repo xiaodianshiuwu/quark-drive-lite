@@ -19,7 +19,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-22.04, windows-2022, macos-15, macos-15-intel]
+        os: [ubuntu-22.04, ubuntu-24.04, windows-2022, macos-15, macos-15-intel]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
@@ -37,7 +37,9 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev libfuse2 librsvg2-dev libayatana-appindicator3-dev \
+          fuse=libfuse2
+          if [ "${{ matrix.os }}" = ubuntu-24.04 ]; then fuse=libfuse2t64; fi
+          sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev "$fuse" librsvg2-dev libayatana-appindicator3-dev \
             xvfb dbus-x11 openbox xdotool wmctrl imagemagick desktop-file-utils fonts-noto-cjk thunar weston python3-gi
       - run: npm ci --ignore-scripts
       - run: npm run check:js
@@ -130,7 +132,7 @@ jobs:
         run: |
           dbus-run-session -- bash -euo pipefail -c '
             export XDG_RUNTIME_DIR=$(mktemp -d)
-            export GDK_BACKEND=wayland WAYLAND_DISPLAY=qdl-qa
+            export GDK_BACKEND=wayland WAYLAND_DISPLAY=qdl-qa QK_SMOKE_VISIBLE=1
             unset DISPLAY
             weston --backend=headless-backend.so --socket="$WAYLAND_DISPLAY" --idle-time=0 >.work/weston.log 2>&1 &
             compositor=$!
@@ -181,14 +183,14 @@ jobs:
         if: runner.os == 'Linux'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: quark-drive-lite-linux-x64
+          name: quark-drive-lite-linux-x64-${{ matrix.os }}
           path: linux-packages/
           if-no-files-found: error
       - name: Save Linux smoke evidence
         if: always() && runner.os == 'Linux'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: quark-drive-lite-linux-qa
+          name: quark-drive-lite-linux-qa-${{ matrix.os }}
           path: |
             .work/*smoke.json
             .work/weston.log

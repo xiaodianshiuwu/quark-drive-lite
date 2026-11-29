@@ -44,6 +44,8 @@
     app: {
       quit: function () { return call('app.quit'); },
       info: function () { return call('app.info'); },
+      profileInfo: method('app.profileInfo'),
+      scheduleProfileMove: method('app.scheduleProfileMove'),
       openView: method('app.openView'),
       unarchiveSession: method('float.unarchiveSession'),
       unarchiveProgress: method('float.unarchiveProgress'),
@@ -60,7 +62,10 @@
   ['list', 'search', 'mkdir', 'rename', 'move', 'copy', 'remove', 'taskStatus', 'revertRevision', 'storageDetail'].forEach(function (name) {
     api.fs[name] = method('fs.' + name);
   });
-  ['info', 'crumbs', 'dirDetail', 'revisions'].forEach(function (name) { api.fs[name] = method('fs.' + name, 'fid'); });
+  ['info', 'crumbs', 'revisions'].forEach(function (name) { api.fs[name] = method('fs.' + name, 'fid'); });
+  api.fs.dirDetail = function (fid, options) {
+    return call('fs.dirDetail', options && options.background ? { fid: fid, background: true } : { fid: fid });
+  };
   ['rightTimes', 'targetDir'].forEach(function (name) { api.archive[name] = method('archive.' + name, 'fid'); });
   ['preview', 'unarchive'].forEach(function (name) { api.archive[name] = method('archive.' + name); });
   api.archive.queryTask = method('archive.queryTask', 'taskId');
@@ -75,7 +80,10 @@
   api.transfer.clear = method('transfer.clear', 'ids');
   api.transfer.onUpdate = api.onTransferUpdate;
   ['pickDirs', 'pickFiles', 'confirm'].forEach(function (name) { api.dialog[name] = method('dialog.' + name); });
-  api.dialog.saveDir = method('dialog.saveDir', 'defaultPath');
+  api.dialog.saveDir = function (value) {
+    var params = typeof value === 'string' ? { defaultPath: value } : (value || {});
+    return call('dialog.saveDir', params);
+  };
   ['openPath', 'showInFolder'].forEach(function (name) { api.dialog[name] = method('dialog.' + name, 'path'); });
   // Web File objects intentionally contain no native paths in WKWebView/WebView2.
   // Native Tauri drag/drop supplies paths through a dedicated event instead.
@@ -126,7 +134,7 @@
   api.chat.onEvent = function (cb) { return listen('qk:chat-event', cb); };
   // 可选作者服务器（默认关闭，关闭时后端严格零外传）
   [
-    'config', 'setOptIn', 'checkUpdate', 'downloadUpdate', 'installUpdate', 'openReleasePage', 'openExternalUrl',
+    'config', 'setOptIn', 'setTelemetryOptIn', 'checkUpdate', 'downloadUpdate', 'installUpdate', 'openReleasePage', 'openExternalUrl',
     'runtimeStatus', 'applyUiHotfix', 'reloadUi', 'uiReady', 'rollbackUi',
     'sendTelemetry', 'submitFeedback', 'listFeedback', 'replyFeedback', 'logPreview', 'recordEvent'
   ].forEach(function (name) {

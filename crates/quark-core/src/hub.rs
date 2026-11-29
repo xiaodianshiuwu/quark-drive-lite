@@ -182,6 +182,7 @@ impl HubClient {
     pub fn config_info(&self, app_version: &str) -> Value {
         json!({
             "available": false,
+            "telemetryOptIn": false,
             "optIn": false,
             "prompted": true,
             "currentVersion": app_version,
@@ -189,6 +190,10 @@ impl HubClient {
             "arch": std::env::consts::ARCH,
             "releasePageUrl": GITHUB_RELEASES_URL
         })
+    }
+
+    pub fn set_telemetry_opt_in(&self, _opt_in: bool, app_version: &str) -> Result<Value> {
+        Ok(self.config_info(app_version))
     }
 
     pub fn set_opt_in(&self, _opt_in: bool, app_version: &str) -> Result<Value> {

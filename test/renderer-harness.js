@@ -744,6 +744,7 @@ async function bootApp(opts = {}) {
     document: doc,
     location: win.location,
     navigator: win.navigator,
+    performance,
     console,
     setTimeout,
     clearTimeout,

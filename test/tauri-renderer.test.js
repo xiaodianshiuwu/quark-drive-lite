@@ -216,14 +216,19 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
           case 'auth.login': fixture.account={loggedIn:true,expired:false,nickname:'Fixture',userId:'fixture-user'};window.__fixtureEmit('qk:auth-changed',fixture.account);return snapshot(fixture.account);
           case 'auth.logout': fixture.account={loggedIn:false,expired:false};window.__fixtureEmit('qk:auth-changed',fixture.account);return snapshot(fixture.account);
           case 'auth.quota': return snapshot(fixture.quota || {total:1000000, used:1, free:999999});
-          case 'auth.getUserInfo': return snapshot(fixture.account);
+          case 'auth.getUserInfo':
+            if (fixture.deferUserInfo) await new Promise(resolve => { window.__finishUserInfo = resolve; });
+            return snapshot(fixture.account);
           case 'agent.status': return {enabled:false,running:false,writeMode:'read-only',remoteRoots:[],localReadRoots:[],localWriteRoots:[],connections:0};
           case 'agent.journal': return {records:[]};
           case 'agent.mcpConfig': return {mcpServers:{'quark-mini':{command:'node',args:['/fixture/agent/adapters/agent-mcp.js']}}};
           case 'chat.status': return {configured:false,hasKey:false,baseUrl:'',model:'',running:false};
           case 'chat.history': return [];
-          case 'hub.config': return {available:true,optIn:!!fixture.settings.serverOptIn,prompted:!!fixture.settings.serverPrompted,baseUrl:'https://example.invalid',region:'海外节点 · Tokyo (JP)',currentVersion:'1.0.0',recommendedAssetKey:'macos-arm64',cryptoSummary:'HTTPS TLS 1.3 + X25519/AES-256-GCM 端到端加密 + Ed25519 签名校验'};
-          case 'hub.setOptIn': fixture.settings.serverOptIn=!!p.optIn;fixture.settings.serverPrompted=true;return {available:true,optIn:fixture.settings.serverOptIn,prompted:true,baseUrl:'https://example.invalid',region:'海外节点 · Tokyo (JP)',currentVersion:'1.0.0',recommendedAssetKey:'macos-arm64',cryptoSummary:'HTTPS TLS 1.3 + X25519/AES-256-GCM 端到端加密 + Ed25519 签名校验'};
+          case 'hub.config': return {available:true,optIn:!!fixture.settings.serverOptIn,prompted:!!fixture.settings.serverPrompted,telemetryOptIn:!!fixture.settings.telemetryOptIn,baseUrl:'https://example.invalid',region:'海外节点 · Tokyo (JP)',currentVersion:'1.0.0',recommendedAssetKey:'macos-arm64',cryptoSummary:'HTTPS TLS 1.3 + X25519/AES-256-GCM 端到端加密 + Ed25519 签名校验'};
+          case 'hub.setOptIn': fixture.settings.serverOptIn=!!p.optIn;fixture.settings.serverPrompted=true;if(!p.optIn)fixture.settings.telemetryOptIn=false;return {available:true,optIn:fixture.settings.serverOptIn,prompted:true,telemetryOptIn:!!fixture.settings.telemetryOptIn,baseUrl:'https://example.invalid',region:'海外节点 · Tokyo (JP)',currentVersion:'1.0.0',recommendedAssetKey:'macos-arm64',cryptoSummary:'HTTPS TLS 1.3 + X25519/AES-256-GCM 端到端加密 + Ed25519 签名校验'};
+          case 'hub.setTelemetryOptIn':
+            fixture.settings.telemetryOptIn=!!p.optIn;
+            return {optIn:fixture.settings.serverOptIn,telemetryOptIn:fixture.settings.telemetryOptIn};
           case 'hub.checkUpdate': {
             if (!fixture.settings.serverOptIn) throw {code:'OPT_IN_REQUIRED',message:'未开启连接'};
             return snapshot(fixture.hubLatest);
@@ -234,7 +239,7 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
             return {ok:true,path:'/fixture/QuarkDriveLite-1.0.1.zip',filename:'QuarkDriveLite-1.0.1.zip',size:8388608,sha256:'a'.repeat(64),verified:true};
           }
           case 'hub.sendTelemetry': {
-            if (!fixture.settings.serverOptIn) throw {code:'OPT_IN_REQUIRED',message:'未开启连接'};
+            if (!fixture.settings.serverOptIn || !fixture.settings.telemetryOptIn) throw {code:'TELEMETRY_OPT_IN_REQUIRED',message:'未授权遥测'};
             return {ok:true,encrypted:true};
           }
           case 'hub.submitFeedback': {
@@ -472,6 +477,11 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
           case 'dialog.pickDirs': return ['/fixture/local-backup'];
           case 'dialog.pickFiles': return ['/fixture/local-upload.bin'];
           case 'dialog.saveDir': return fixture.customSaveDir || '/fixture';
+          case 'app.profileInfo':
+            return snapshot(fixture.profile ||= {active:'/fixture/profile',default:'/fixture/profile',pending:null,managed:true});
+          case 'app.scheduleProfileMove':
+            fixture.profile.pending=p.target;
+            return snapshot(fixture.profile);
           case 'app.info': return {version:'1.0.0',runtime:'Tauri 2 + Rust (Fixture)',platform:'test',arch:'x64'};
           case 'dialog.openPath': case 'dialog.showInFolder': case 'app.quit': return null;
           default: throw {code:'FIXTURE_UNEXPECTED',message:request.method};
@@ -489,6 +499,12 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
     await new Promise(r => setTimeout(r, 30));
   }
   assert.ok(await evaluate('QKAPI.injected && QKAPI.bridgeInfo().missing.length === 0'));
+  await until('__fixtureCalls.some(c=>c.method==="hub.recordEvent" && c.params.code==="BOOT_TIMING")', 'startup timing sent');
+  const bootMeta = await evaluate('__fixtureCalls.find(c=>c.method==="hub.recordEvent" && c.params.code==="BOOT_TIMING").params.meta');
+  assert.equal(bootMeta.loggedIn, true);
+  for (const phase of ['navigationToBootMs', 'uiInitMs', 'settingsMs', 'authStatusMs', 'firstListMs', 'firstUsableMs']) {
+    assert.ok(Number.isInteger(bootMeta[phase]) && bootMeta[phase] >= 0, phase);
+  }
   await evaluate('(async () => { while (QKUI.state.hasMore) await QKUI.loadPage({}); })()');
   assert.equal(await evaluate('QKUI.state.items.length'), 5100);
   assert.ok(await evaluate('QKUI.getRowCount() <= 40 && document.querySelectorAll(".row").length <= 40'));
@@ -572,11 +588,38 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
     await click('[data-view="settings"]');
     assert.equal(await evaluate('document.getElementById("set-up-part").value'), '3');
     assert.equal(await evaluate('document.getElementById("set-down-strategy").value'), 'auto');
-    for (const [id, value] of [['set-up-part', '5'], ['set-down-parallel', '12'], ['set-down-strategy', 'parallel']]) {
+    assert.equal(await evaluate('document.getElementById("manual-download-parallel").hidden'), true);
+    assert.equal(await evaluate('document.getElementById("set-metadata-timeout").value'), '6');
+    for (const [id, value] of [['set-up-part', '5'], ['set-down-parallel', '12'], ['set-down-strategy', 'parallel'], ['set-metadata-timeout', '0']]) {
       await evaluate('document.getElementById(' + JSON.stringify(id) + ').value=' + JSON.stringify(value) + ';document.getElementById(' + JSON.stringify(id) + ').dispatchEvent(new Event("change",{bubbles:true}))');
     }
+    await until('!document.getElementById("manual-download-parallel").hidden', 'manual limits only in parallel mode');
     await click('[data-theme="dark"].seg');
-    await until('__fixture.settings.uploadPartConcurrency===5 && __fixture.settings.downloadParallel===12 && __fixture.settings.downloadStrategy==="parallel" && document.documentElement.dataset.theme==="dark"', 'settings saved');
+    await until('__fixture.settings.uploadPartConcurrency===5 && __fixture.settings.downloadParallel===12 && __fixture.settings.downloadStrategy==="parallel" && __fixture.settings.backgroundMetadataTimeoutSeconds===0 && document.documentElement.dataset.theme==="dark"', 'settings saved');
+    await click('[data-view="files"]');
+  });
+
+  await t.test('profile settings expose the actual directory and stage or cancel a move', async () => {
+    await click('[data-view="settings"]');
+    await until('document.getElementById("profile-active").value==="/fixture/profile"', 'active profile shown');
+    assert.match(await evaluate('document.getElementById("profile-default").textContent'), /系统默认.*profile/);
+    await click('#btn-profile-open');
+    await until('__fixtureCalls.some(c=>c.method==="dialog.openPath" && c.params.path==="/fixture/profile")', 'active profile revealed');
+    await evaluate('__fixture.customSaveDir="/fixture/empty-profile"');
+    await click('#btn-profile-pick');
+    await until('document.getElementById("profile-pending").textContent.includes("/fixture/empty-profile")', 'migration staged');
+    assert.equal(await evaluate('__fixtureCalls.some(c=>c.method==="dialog.saveDir" && c.params.purpose==="profile")'), true);
+    assert.equal(await evaluate('document.getElementById("profile-active").value'), '/fixture/profile');
+    await click('#btn-profile-cancel');
+    await until('document.getElementById("profile-pending").hidden', 'migration cancelled');
+    await click('#btn-profile-enter');
+    await until('!!document.querySelector(".overlay:not(.overlay-out) .dlg-input")', 'manual path form');
+    await evaluate('document.querySelector(".overlay:not(.overlay-out) .dlg-input").value="/fixture/manual-profile"');
+    await click('.overlay:not(.overlay-out) .dlg-foot .btn:last-child');
+    await until('document.getElementById("profile-pending").textContent.includes("/fixture/manual-profile")', 'typed migration staged');
+    await click('#btn-profile-cancel');
+    await until('document.getElementById("profile-pending").hidden', 'typed migration cancelled');
+    await evaluate('__fixture.customSaveDir=null');
     await click('[data-view="files"]');
   });
 
@@ -835,10 +878,12 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
     await evaluate('__fixture.tasks[0].status="done";__fixture.tasks[0].transferred=__fixture.tasks[0].size;__fixture.tasks[0].speed=0;__fixtureEmit("qk:transfer-update",__fixture.tasks)');
     await until('__fixtureCalls.filter(c=>c.method==="fs.list").length > ' + listBefore, 'auto-refreshed after <10 transfer finished');
     assert.equal(await evaluate('document.getElementById("subbar-transfer-live").hidden'), true, 'live pill hides when no active tasks');
-    await evaluate('__fixture.quota={total:10*1024*1024*1024,used:2*1024*1024*1024,free:8*1024*1024*1024};__fixture.account.memberLabel="SVIP";QKUI.silentRefreshAccountAndQuota({force:true,withAccount:true});void 0');
+    await evaluate('__fixture.quota={total:10*1024*1024*1024,used:2*1024*1024*1024,free:8*1024*1024*1024};__fixture.account.memberLabel="SVIP";__fixture.deferUserInfo=true;QKUI.silentRefreshAccountAndQuota({force:true,withAccount:true});void 0');
     await until('document.getElementById("sidebar-quota-free").textContent.includes("8.00 GB")', 'quota remaining space refreshed in sidebar');
     assert.ok((await evaluate('document.getElementById("sidebar-quota-text").textContent')).includes('2.00 GB'), 'sidebar shows used/total');
-    assert.ok((await evaluate('document.getElementById("account").textContent')).includes('SVIP'), 'account status refreshed');
+    await until('typeof window.__finishUserInfo === "function"', 'pending profile did not delay quota');
+    await evaluate('__fixture.deferUserInfo=false;window.__finishUserInfo()');
+    await until('document.getElementById("account").textContent.includes("SVIP")', 'account status refreshed independently');
     assert.ok((await evaluate('document.getElementById("account").textContent')).includes('8.00 GB'), 'topbar shows remaining space at 1200px default width');
     assert.notEqual(await evaluate('getComputedStyle(document.querySelector(".acct-quota-text")).display'), 'none', 'topbar remaining space must stay visible at 1200px');
     assert.ok((await evaluate('document.getElementById("set-account-hint").textContent')).includes('剩余可用 8.00 GB'), 'settings account hint includes remaining quota');
@@ -867,11 +912,43 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
     await until('__fixture.settings.serverOptIn===false', 'declined opt-in');
     assert.equal(await evaluate('__fixtureCalls.some(c=>c.method==="hub.checkUpdate"||c.method==="hub.sendTelemetry")'), false, 'zero server requests when declined');
 
+    await evaluate('const select=document.getElementById("hub-update-channel");select.value="beta";select.dispatchEvent(new Event("change",{bubbles:true}));');
+    await until('__fixture.settings.updateChannel==="beta"', 'update channel can be selected offline');
+    assert.equal(await evaluate('__fixtureCalls.some(c=>c.method==="hub.checkUpdate")'), false);
+
     // 开启后检查更新并展示 Ed25519 验签通过的更新日志与直链下载按钮
     await click('#set-hub-optin [data-hub-optin="on"]');
     await until('!document.getElementById("hub-update-panel").hidden', 'update manifest loaded after opt-in');
+    assert.equal(await evaluate('document.getElementById("hub-telemetry-optin").checked'), false);
+    assert.equal(await evaluate('__fixtureCalls.some(c=>c.method==="hub.sendTelemetry")'), false);
+    await click('#hub-telemetry-optin');
+    await until('__fixtureCalls.some(c=>c.method==="hub.sendTelemetry") && !document.getElementById("hub-telemetry-optin").disabled', 'telemetry explicitly enabled');
+    await click('#hub-telemetry-optin');
+    await until('__fixture.settings.telemetryOptIn===false && !document.getElementById("hub-telemetry-optin").disabled', 'telemetry revoked');
+    assert.equal(await evaluate('__fixture.settings.serverOptIn'), true);
+    assert.equal(await evaluate('__fixtureCalls.filter(c=>c.method==="hub.sendTelemetry").length'), 1);
     assert.ok((await evaluate('document.getElementById("hub-update-title").textContent')).includes('1.0.1'));
     assert.equal(await evaluate('document.getElementById("btn-hub-download").hidden'), false, 'direct download button visible');
+    await evaluate(`document.getElementById('btn-hub-download').scrollIntoView = () => { window.__updateAnchor = 'download'; };
+      __fixture.hubLatest.popup = {id:'update-anchor',enabled:true,title:'升级提醒',body:'打开更新',
+        ctaLabel:'立即更新',ctaUrl:'https://github.com/xiaodianshiuwu/quark-drive-lite/releases/tag/v1.0.1'}`);
+    await until('!document.getElementById("btn-hub-check").disabled', 'update check ready for popup fixture');
+    await evaluate('QKUI.setView("files")');
+    await evaluate('document.getElementById("btn-hub-check").click()');
+    await until('Array.from(document.querySelectorAll("button")).some(b=>b.textContent==="立即更新")','update popup');
+    assert.equal(await evaluate('QKUI.state.view'), 'files');
+    await evaluate(`Array.from(document.querySelectorAll('button')).find(b=>b.textContent==='立即更新').click()`);
+    await until('window.__updateAnchor==="download"','popup scrolls to direct download');
+    await until('document.activeElement.id==="btn-hub-download"','popup focuses direct download');
+
+    await evaluate(`window.__updateAnchor = null; QKUI.setView('files');
+      __fixture.hubLatest.popup = {id:'explicit-update-anchor',enabled:true,title:'定向升级',body:'打开设置',
+        ctaLabel:'安装更新',ctaAction:'update',ctaUrl:'https://example.com/download'};`);
+    await evaluate('document.getElementById("btn-hub-check").click()');
+    await until('Array.from(document.querySelectorAll("button")).some(b=>b.textContent==="安装更新")','explicit update popup');
+    await evaluate(`Array.from(document.querySelectorAll('button')).find(b=>b.textContent==='安装更新').click()`);
+    await until('window.__updateAnchor==="download"','explicit update action scrolls to download');
+
     await click('#btn-hub-download');
     await until('!document.getElementById("btn-hub-reveal").hidden', 'direct update downloaded and verified');
 

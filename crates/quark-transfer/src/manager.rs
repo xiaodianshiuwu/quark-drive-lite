@@ -1100,6 +1100,9 @@ impl TransferManager {
                     if upload && !Path::new(value).is_absolute() {
                         return Err(err("INVALID_ARG", "上传需要绝对文件路径"));
                     }
+                    if upload && std::fs::metadata(value).is_ok_and(|meta| meta.is_dir()) {
+                        return Err(err("INVALID_ARG", "目前支持上传文件，请打开文件夹后选择其中的文件"));
+                    }
                     let ts = now();
                     let id = Uuid::new_v4().to_string();
                     let base_local_dir = params["localDir"]
@@ -1358,6 +1361,7 @@ impl TransferManager {
     /// mutates all matching tasks under a single lock, performs a single atomic `persist()`,
     /// and notifies the scheduler once (eliminating O(N²) disk fsync storms on Windows).
     async fn requeue_batch(&self, from_status: &str) -> Result<usize> {
+        let generation = self.inner.core.session_generation();
         let account = self.inner.core.account_key();
         if account.is_none() {
             return Ok(0);
@@ -1376,11 +1380,10 @@ impl TransferManager {
                 .map(|t| t.id.clone())
                 .collect()
         };
-        for id in active_to_wait {
-            self.wait_stop(&id).await;
-        }
+        futures_util::future::join_all(active_to_wait.iter().map(|id| self.wait_stop(id))).await;
         let count = {
             let _control = self.inner.controls.lock().await;
+            self.inner.core.ensure_session(generation)?;
             let mut tasks = self.inner.tasks.lock().unwrap();
             let ts = now();
             let mut n = 0usize;

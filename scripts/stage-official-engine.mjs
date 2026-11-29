@@ -1,7 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { cpSync, existsSync, rmSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { cpSync, existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { gunzipSync } from 'node:zlib';
 
 const ref = process.env.ENGINE_REF;
@@ -45,5 +45,11 @@ if (process.argv[2] === '--preflight') {
   cpSync(source, engine, { recursive: true });
   rmSync(stage, { recursive: true });
   writeFileSync(join('crates', 'quark-core', 'src', 'hub.rs'), overlay);
+  const receipt = process.env.BUILD_RECEIPT;
+  if (receipt) {
+    const fingerprint = createHash('sha256').update('qdl-official-inputs-v1\n' + ref + '\n' + expectedOverlayHash).digest('hex');
+    mkdirSync(dirname(receipt), { recursive: true });
+    writeFileSync(receipt, fingerprint + '\n');
+  }
   process.stdout.write('Verified and staged the proprietary engine and official Hub overlay.\n');
 }
