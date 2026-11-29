@@ -5,7 +5,7 @@ from struct import unpack_from
 import sys
 
 
-def portable_form(path, marker):
+def read_x64_payload(path):
     data = bytearray(Path(path).read_bytes())
     if data[:2] != b"MZ":
         raise ValueError("Invalid DOS header")
@@ -18,18 +18,22 @@ def portable_form(path, marker):
     if machine != 0x8664 or magic != 0x20B:
         raise ValueError("Expected an x64 PE32+ executable")
 
-    # Bundle type affects Tauri's runtime behavior. The bundler may also set the PE checksum.
-    if data.count(marker) != 1:
-        raise ValueError("Expected one Tauri bundle type marker")
+    # Bundling may update the PE checksum without changing the application payload.
     checksum = optional_header + 64
-    data[checksum:checksum + 4] = b"\x00" * 4
-    return data.replace(marker, b"__TAURI_BUNDLE_TYPE_VAR_UNK", 1)
+    data[checksum:checksum + 4] = bytes(4)
+    return data
 
 
 if len(sys.argv) != 3:
     raise SystemExit("Usage: verify-windows-package.py portable.exe installed.exe")
-portable = portable_form(sys.argv[1], b"__TAURI_BUNDLE_TYPE_VAR_UNK")
-installed = portable_form(sys.argv[2], b"__TAURI_BUNDLE_TYPE_VAR_NSS")
+portable = read_x64_payload(sys.argv[1])
+installed = read_x64_payload(sys.argv[2])
+portable_marker = b"__TAURI_BUNDLE_TYPE_VAR_UNK"
+if portable.count(portable_marker) != 1:
+    raise SystemExit("Expected one unpatched Tauri bundle marker in the portable file")
+offset = portable.index(portable_marker)
+# Match the documented in-place transformation. Other references to NSS in the code are retained.
+portable[offset:offset + len(portable_marker)] = b"__TAURI_BUNDLE_TYPE_VAR_NSS"
 if portable != installed:
     raise SystemExit("Unexpected differences between portable and installed executables")
 print("Compared x64 executables after normalizing Tauri's bundle marker and PE checksum")
