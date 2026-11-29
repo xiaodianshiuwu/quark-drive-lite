@@ -335,9 +335,11 @@ jobs:
         include:
           - os: macos-15
             arch: arm64
+            binary_arch: arm64
             bundles: app,dmg
           - os: macos-15-intel
             arch: x64
+            binary_arch: x86_64
             bundles: app
     runs-on: ${{ matrix.os }}
     steps:
@@ -405,6 +407,7 @@ jobs:
       - name: Verify official ZIP and disk image startup
         env:
           EXPECTED_ARCH: ${{ matrix.arch }}
+          EXPECTED_BINARY_ARCH: ${{ matrix.binary_arch }}
           MAC_BUNDLES: ${{ matrix.bundles }}
         run: |
           qa=$(mktemp -d)
@@ -422,7 +425,11 @@ jobs:
             executable=$(/usr/libexec/PlistBuddy -c 'Print CFBundleExecutable' "$app/Contents/Info.plist")
             test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$app/Contents/Info.plist")" = "$version"
             binary="$app/Contents/MacOS/$executable"
-            test "$(lipo -archs "$binary")" = "$EXPECTED_ARCH"
+            actual_arch=$(lipo -archs "$binary")
+            if [[ "$actual_arch" != "$EXPECTED_BINARY_ARCH" ]]; then
+              printf 'Unexpected Mach-O architecture %s (wanted %s)\n' "$actual_arch" "$EXPECTED_BINARY_ARCH"
+              exit 1
+            fi
             QK_PROFILE_DIR="$profile" "$binary" >"$qa/startup.log" 2>&1 &
             pid=$!
             for attempt in {1..20}; do
