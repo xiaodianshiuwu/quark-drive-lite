@@ -125,15 +125,25 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
   t.after(async () => {
     if (socket) socket.close();
     child.kill('SIGTERM');
-    await new Promise(resolve => { if (child.exitCode !== null) resolve(); else child.once('exit', resolve); });
+    await new Promise(resolve => {
+      if (child.exitCode !== null || child.signalCode !== null) resolve();
+      else child.once('exit', resolve);
+    });
     fs.rmSync(profile, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   });
   const portFile = path.join(profile, 'DevToolsActivePort');
-  while (!fs.existsSync(portFile)) {
+  let port;
+  while (!port) {
+    try {
+      // Chromium can hold the file open while writing the port on Windows.
+      port = /^([0-9]+)\r?\n/.exec(fs.readFileSync(portFile, 'utf8'))?.[1];
+    } catch (error) {
+      if (!['ENOENT', 'EBUSY', 'EPERM'].includes(error.code)) throw error;
+    }
+    if (port) break;
     if (Date.now() > deadline) throw new Error('Headless browser did not expose a project debug port: ' + browserLog);
     await new Promise(r => setTimeout(r, 50));
   }
-  const port = fs.readFileSync(portFile, 'utf8').split('\n')[0];
   const targets = await (await fetch('http://127.0.0.1:' + port + '/json/list')).json();
   socket = new WebSocket(targets.find(item => item.type === 'page').webSocketDebuggerUrl);
   await new Promise((resolve, reject) => { socket.addEventListener('open', resolve, { once: true }); socket.addEventListener('error', reject, { once: true }); });
