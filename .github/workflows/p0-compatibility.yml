@@ -55,7 +55,10 @@ jobs:
           fi
           "$chrome" --version
           echo "QCK_BROWSER_PATH=$chrome" >> "$GITHUB_ENV"
+      - run: dbus-run-session -- npm test
+        if: runner.os == 'Linux'
       - run: npm test
+        if: runner.os != 'Linux'
       - name: Test native WKWebView and Tauri IPC on macOS Apple Silicon
         if: matrix.os == 'macos-15'
         env:

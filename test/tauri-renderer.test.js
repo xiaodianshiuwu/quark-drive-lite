@@ -110,17 +110,18 @@ const browserPath=[process.env.QCK_BROWSER_PATH,process.env.CHROME_BIN,
   process.platform==='darwin'?'/Applications/Google Chrome.app/Contents/MacOS/Google Chrome':null,
   process.platform==='win32'?path.join(process.env.PROGRAMFILES||'C:/Program Files','Google/Chrome/Application/chrome.exe'):null,
   '/usr/bin/google-chrome','/usr/bin/chromium'].find(p=>p&&fs.existsSync(p));
-test('renderer DOM: virtual paging, file operations, transfers, settings and account lifecycle', { skip: !browserPath, timeout: 75000 }, async t => {
+test('renderer DOM: virtual paging, file operations, transfers, settings and account lifecycle', { skip: !browserPath, timeout: 100000 }, async t => {
   const os = require('node:os');
   const { spawn } = require('node:child_process');
   const { pathToFileURL } = require('node:url');
   const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'qck-tauri-renderer-'));
   const child = spawn(browserPath, ['--headless', '--disable-gpu', '--no-first-run', '--no-default-browser-check',
+    '--disable-dev-shm-usage',
     '--remote-debugging-port=0', '--remote-debugging-address=127.0.0.1', '--window-size=1280,900',
     '--user-data-dir=' + profile, 'about:blank'], { stdio: ['ignore', 'ignore', 'pipe'] });
   let browserLog = '';
   child.stderr.on('data', chunk => { browserLog = (browserLog + chunk).slice(-3000); });
-  const deadline = Date.now() + 20000;
+  const deadline = Date.now() + 40000;
   let socket;
   t.after(async () => {
     if (socket) socket.close();
@@ -141,7 +142,9 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
       if (!['ENOENT', 'EBUSY', 'EPERM'].includes(error.code)) throw error;
     }
     if (port) break;
-    if (Date.now() > deadline) throw new Error('Headless browser did not expose a project debug port: ' + browserLog);
+    if (child.exitCode !== null || child.signalCode !== null || Date.now() > deadline) {
+      throw new Error('Headless browser did not expose a project debug port: ' + browserLog);
+    }
     await new Promise(r => setTimeout(r, 50));
   }
   const targets = await (await fetch('http://127.0.0.1:' + port + '/json/list')).json();

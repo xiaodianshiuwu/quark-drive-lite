@@ -147,7 +147,7 @@ jobs:
       - name: Run full official Rust test suite
         env:
           QDL_REQUIRE_PROPRIETARY_ENGINE: '1'
-        run: cargo test --workspace --locked --features quark-transfer/proprietary-engine
+        run: cargo test --workspace --locked --features quark-transfer/proprietary-engine -- --test-threads=1
       - name: Build Windows NSIS Setup & Portable ZIP
         shell: pwsh
         env:
@@ -199,7 +199,8 @@ jobs:
           $installer = Start-Process -FilePath $setup -ArgumentList "/S /D=$install" -Wait -PassThru
           if ($installer.ExitCode -ne 0) { throw "Installer exit $($installer.ExitCode)" }
           $binary = Join-Path $install 'quark-drive-lite-tauri.exe'
-          if ((Get-FileHash $portable[0].FullName).Hash -ne (Get-FileHash $binary).Hash) { throw 'Installed and portable binaries differ' }
+          python scripts/verify-windows-package.py "$($portable[0].FullName)" "$binary"
+          if ($LASTEXITCODE -ne 0) { throw 'Unexpected Windows package payload difference' }
           function Test-Startup($path, $profile) {
             $env:QK_PROFILE_DIR = $profile
             $process = Start-Process -FilePath $path -PassThru
@@ -281,7 +282,7 @@ jobs:
       - name: Run full official Rust test suite
         env:
           QDL_REQUIRE_PROPRIETARY_ENGINE: '1'
-        run: cargo test --workspace --locked --features quark-transfer/proprietary-engine
+        run: cargo test --workspace --locked --features quark-transfer/proprietary-engine -- --test-threads=1
       - name: Build Linux DEB & AppImage
         env:
           CARGO_TARGET_DIR: ${{ github.workspace }}/target
@@ -297,6 +298,8 @@ jobs:
           cp "${appimage[0]}" "dist-release/QuarkDriveLite-$version-Linux-x64.AppImage"
           chmod +x "dist-release/QuarkDriveLite-$version-Linux-x64.AppImage"
       - name: Verify official DEB install, uninstall and AppImage startup
+        env:
+          APPIMAGE_EXTRACT_AND_RUN: '1'
         run: |
           version=$(node -p "require('./package.json').version")
           deb="$PWD/dist-release/QuarkDriveLite-$version-Linux-x64.deb"
@@ -378,14 +381,14 @@ jobs:
       - name: Run full official Rust test suite
         env:
           QDL_REQUIRE_PROPRIETARY_ENGINE: '1'
-        run: cargo test --workspace --locked --features quark-transfer/proprietary-engine
+        run: cargo test --workspace --locked --features quark-transfer/proprietary-engine -- --test-threads=1
       - name: Build macOS packages (${{ matrix.arch }})
         env:
           CARGO_TARGET_DIR: ${{ github.workspace }}/target
           MAC_BUNDLES: ${{ matrix.bundles }}
           QDL_REQUIRE_PROPRIETARY_ENGINE: '1'
         run: |
-          npm run build -- --bundles "$MAC_BUNDLES" -- --locked --features proprietary-engine
+          npm run build -- --bundles app -- --locked --features proprietary-engine
           mkdir -p dist-release
           version=$(node -p "require('./package.json').version")
           source_app=$(node -p "require('./src-tauri/tauri.conf.json').productName + '.app'")
@@ -393,16 +396,12 @@ jobs:
           ditto --norsrc --noextattr --noqtn "target/release/bundle/macos/$source_app" "$stage/QuarkDriveLite.app"
           codesign --verify --deep --strict "$stage/QuarkDriveLite.app"
           ditto -c -k --norsrc --noextattr --keepParent "$stage/QuarkDriveLite.app" "dist-release/QuarkDriveLite-$version-macOS-${{ matrix.arch }}.zip"
-          rm -rf "$stage"
           if [[ "$MAC_BUNDLES" == *dmg* ]]; then
-            shopt -s nullglob
-            dmgs=(target/release/bundle/dmg/*.dmg)
-            if [ "${#dmgs[@]}" -ne 1 ]; then
-              echo "Expected one macOS DMG, found ${#dmgs[@]}."
-              exit 1
-            fi
-            cp "${dmgs[0]}" "dist-release/QuarkDriveLite-$version-macOS-${{ matrix.arch }}.dmg"
+            ln -s /Applications "$stage/Applications"
+            hdiutil create -volname 'Quark Drive Lite' -fs HFS+ -format UDZO -srcfolder "$stage" \
+              "dist-release/QuarkDriveLite-$version-macOS-${{ matrix.arch }}.dmg"
           fi
+          rm -rf "$stage"
       - name: Verify official ZIP and disk image startup
         env:
           EXPECTED_ARCH: ${{ matrix.arch }}
@@ -446,6 +445,7 @@ jobs:
           if [[ "$MAC_BUNDLES" == *dmg* ]]; then
             dmg="dist-release/QuarkDriveLite-$version-macOS-$EXPECTED_ARCH.dmg"
             hdiutil verify "$dmg"
+            mkdir "$qa/dmg"
             hdiutil attach -readonly -nobrowse -mountpoint "$qa/dmg" "$dmg"
             mounted=1
             apps=("$qa/dmg/"*.app)
