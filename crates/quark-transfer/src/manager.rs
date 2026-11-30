@@ -777,6 +777,14 @@ impl TransferManager {
         }
         Ok(value)
     }
+    pub fn completed_download_path(&self, id: &str) -> Result<PathBuf> {
+        let task = self.task(id)?;
+        let account = self.inner.core.account_key();
+        if account.is_none() || task.account_key != account || task.kind != "download" || task.status != "done" {
+            return Err(err("NOT_FOUND", "下载文件不可用"));
+        }
+        task.local_path.map(PathBuf::from).ok_or_else(|| err("NOT_FOUND", "下载文件不可用"))
+    }
     pub fn resumable_upload(&self, path: &str, parent: &str) -> Option<String> {
         let account = self.inner.core.account_key();
         let current = current_file_stamp(path);

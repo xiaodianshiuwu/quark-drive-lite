@@ -42,6 +42,7 @@ struct State {
     account_control: Arc<tokio::sync::Mutex<()>>,
     last_unarchive: Arc<std::sync::Mutex<Option<(u64, Value)>>>,
     profile_location: Arc<profile_location::ProfileLocation>,
+    managed_update_package: Arc<tokio::sync::Mutex<Option<tempfile::TempDir>>>,
     #[cfg(target_os = "linux")]
     linux_runtime: Value,
     _profile_lock: Arc<std::fs::File>,
@@ -343,8 +344,11 @@ async fn qk_call_inner(
         let linux_runtime = &state.linux_runtime;
         #[cfg(not(target_os = "linux"))]
         let linux_runtime = &Value::Null;
+        let update_status = take_update_status(&state.core.profile_dir());
         return Ok(json!({
             "version": env!("CARGO_PKG_VERSION"),
+            "updateRestored": update_status == Some("restored"),
+            "updateFailed": update_status == Some("failed"),
             "runtime": "Tauri 2 + Rust",
             "platform": std::env::consts::OS,
             "arch": std::env::consts::ARCH,
@@ -410,14 +414,29 @@ async fn qk_call_inner(
             "hub.checkUpdate" => state.hub.check_update(ver).await,
             "hub.downloadUpdate" => {
                 let asset_key = params["assetKey"].as_str();
-                let local_dir = params["localDir"].as_str();
+                let mut managed_package = state.managed_update_package.lock().await;
+                let cache = if params["managed"].as_bool() == Some(true) {
+                    Some(tempfile::Builder::new()
+                        .prefix("qdl-package-")
+                        .tempdir_in(state.core.profile_dir())
+                        .map_err(shell_error)?)
+                } else {
+                    None
+                };
+                let local_dir = match &cache {
+                    Some(dir) => Some(dir.path().to_str().ok_or_else(|| {
+                        Error::new("INVALID_ARG", "更新暂存目录无法以 UTF-8 表示")
+                    })?),
+                    None => params["localDir"].as_str(),
+                };
                 let ev_handle = app.clone();
-                state
-                    .hub
-                    .download_update(ver, asset_key, local_dir, move |prog| {
-                        let _ = ev_handle.emit_to("main", "qk:update-progress", prog);
-                    })
-                    .await
+                let result = state.hub.download_update(ver, asset_key, local_dir, move |prog| {
+                    let _ = ev_handle.emit_to("main", "qk:update-progress", prog);
+                }).await;
+                if result.is_ok() {
+                    *managed_package = cache;
+                }
+                result
             }
             "hub.installUpdate" => install_verified_update(app, state, params).await,
             "hub.openReleasePage" => {
@@ -457,6 +476,9 @@ async fn qk_call_inner(
                 }
             }
             "hub.uiReady" => {
+                if window.label() == "main" {
+                    report_update_ready();
+                }
                 state.hot_ui_confirmed.store(true, Ordering::SeqCst);
                 let st = quark_core::hot_ui::mark_boot_ready(&state.core.profile_dir(), ver);
                 Ok(json!({
@@ -850,6 +872,78 @@ fn prune_windows_update_stages(profile: &std::path::Path) {
     }
 }
 
+fn take_update_status(profile: &std::path::Path) -> Option<&'static str> {
+    let path = profile.join("update-result.txt");
+    if !std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_file() && meta.len() <= 16) {
+        return None;
+    }
+    let status = match std::fs::read_to_string(&path).ok()?.trim() {
+        "restored" => "restored",
+        "failed" => "failed",
+        _ => return None,
+    };
+    let _ = std::fs::remove_file(path);
+    Some(status)
+}
+
+fn report_update_ready() {
+    use std::io::Write;
+    let Some(stage) = std::env::var_os("QDL_REPLACEMENT_STAGE")
+        .or_else(|| std::env::var_os("QDL_MAC_UPDATE_STAGE"))
+        .map(PathBuf::from)
+    else {
+        return;
+    };
+    if !stage.is_absolute()
+        || !stage
+            .file_name()
+            .is_some_and(|name| name.to_string_lossy().starts_with("qdl-update-"))
+    {
+        return;
+    }
+    let Ok(meta) = std::fs::symlink_metadata(&stage) else {
+        return;
+    };
+    if !meta.is_dir() {
+        return;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o077 != 0 {
+            return;
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & 0x400 != 0 {
+            return;
+        }
+    }
+    if let Ok(mut marker) = std::fs::File::create_new(stage.join("ready")) {
+        let _ = writeln!(marker, "{}", std::process::id());
+    }
+}
+
+fn exit_for_update(app: &tauri::AppHandle) {
+    let exit_handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        exit_handle.exit(0);
+    });
+}
+
+async fn discard_managed_update(state: &State, path: &std::path::Path) {
+    let mut package = state.managed_update_package.lock().await;
+    if package
+        .as_ref()
+        .is_some_and(|dir| Some(dir.path()) == path.parent())
+    {
+        *package = None;
+    }
+}
+
 async fn install_verified_update(
     app: &tauri::AppHandle,
     state: &tauri::State<'_, State>,
@@ -865,30 +959,73 @@ async fn install_verified_update(
         .to_ascii_lowercase();
 
     #[cfg(target_os = "windows")]
-    if filename.ends_with(".exe") {
+    {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        use std::os::windows::{fs::MetadataExt, process::CommandExt};
+
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
         let profile = state.core.profile_dir();
-        prune_windows_update_stages(&profile);
-        let (staging, staged_path) = stage_verified_update(&update, &profile).await?;
-        let _ = tokio::time::timeout(Duration::from_secs(4), state.transfers.pause_all()).await;
-        let mut cmd = std::process::Command::new(staged_path);
-        cmd.current_dir(staging.path());
-        if params["silent"].as_bool() == Some(true) {
-            cmd.arg("/S");
+        let target = std::env::current_exe().map_err(shell_error)?;
+        let silent = params["silent"].as_bool() == Some(true);
+        let portable = silent
+            && filename.ends_with("-windows-x64-portable.zip")
+            && state.hub.config_info(env!("CARGO_PKG_VERSION"))["recommendedAssetKey"]
+                == "windows-x64-portable"
+            && std::fs::symlink_metadata(&target)
+                .is_ok_and(|meta| meta.is_file() && meta.file_attributes() & 0x400 == 0);
+        if filename.ends_with(".exe") || portable {
+            let parent = if portable {
+                target
+                    .parent()
+                    .ok_or_else(|| Error::new("SYSTEM", "无法定位便携版所在目录"))?
+            } else {
+                prune_windows_update_stages(&profile);
+                &profile
+            };
+            let (staging, staged_path) = stage_verified_update(&update, parent).await?;
+            state.transfers.pause_all().await?;
+            let mut cmd;
+            if silent {
+                let system_root = std::env::var_os("SystemRoot")
+                    .filter(|path| std::path::Path::new(path).is_absolute())
+                    .ok_or_else(|| Error::new("SYSTEM", "无法定位 Windows 系统目录"))?;
+                let powershell = PathBuf::from(system_root)
+                    .join("System32")
+                    .join("WindowsPowerShell")
+                    .join("v1.0")
+                    .join("powershell.exe");
+                let script = include_str!("windows_update.ps1")
+                    .encode_utf16()
+                    .flat_map(u16::to_le_bytes)
+                    .collect::<Vec<_>>();
+                cmd = std::process::Command::new(powershell);
+                cmd.args(["-NoProfile", "-NonInteractive", "-EncodedCommand", &STANDARD.encode(script)])
+                .creation_flags(CREATE_NO_WINDOW)
+                .env(
+                    "QDL_UPDATE_KIND",
+                    if portable { "portable" } else { "setup" },
+                )
+                .env("QDL_UPDATE_STAGE", staging.path())
+                .env("QDL_UPDATE_SETUP", &staged_path)
+                .env("QDL_UPDATE_APP", &target)
+                .env("QDL_UPDATE_PARENT", std::process::id().to_string())
+                .env("QDL_UPDATE_STATUS", profile.join("update-result.txt"));
+            } else {
+                cmd = std::process::Command::new(&staged_path);
+                cmd.current_dir(staging.path());
+            }
+            cmd.spawn()
+                .map_err(|e| Error::new("SYSTEM", format!("无法启动 Windows 更新：{e}")))?;
+            let _ = staging.keep();
+            discard_managed_update(state, update.path()).await;
+            exit_for_update(app);
+            return Ok(json!({
+                "ok": true,
+                "mode": if portable { "inplace_swap" } else { "installer_launched" },
+                "restarting": true,
+                "message": if silent { "正在退出当前版本，更新完成后会重新打开" } else { "已启动安装程序并正在退出当前版本，请按提示完成升级" }
+            }));
         }
-        cmd.spawn()
-            .map_err(|e| Error::new("SYSTEM", format!("无法启动安装程序：{e}")))?;
-        let _ = staging.keep();
-        let exit_handle = app.clone();
-        tauri::async_runtime::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(350)).await;
-            exit_handle.exit(0);
-        });
-        return Ok(json!({
-            "ok": true,
-            "mode": "installer_launched",
-            "restarting": true,
-            "message": "已启动安装程序并正在退出当前版本，请按提示完成升级"
-        }));
     }
 
     #[cfg(target_os = "macos")]
@@ -912,55 +1049,23 @@ async fn install_verified_update(
             if let Some(parent) = app_bundle.parent() {
                 match stage_verified_update(&update, parent).await {
                     Ok((staging, staged_path)) => {
-                        let script = r#"
-pid="$1"
-zip_path="$2"
-stage="$3"
-app_dest="$4"
-keep_stage=0
-trap 'if [ "$keep_stage" = 0 ]; then /bin/rm -rf "$stage"; fi' 0
-for i in $(/usr/bin/seq 1 80); do
-  kill -0 "$pid" 2>/dev/null || break
-  /bin/sleep 0.25
-done
-if kill -0 "$pid" 2>/dev/null; then exit 1; fi
-unpacked="$stage/unpacked"
-/bin/mkdir "$unpacked" || exit 1
-/usr/bin/ditto -x -k "$zip_path" "$unpacked" || exit 1
-src_app=$(/usr/bin/find "$unpacked" -maxdepth 2 -name "*.app" -type d -print -quit)
-if [ -z "$src_app" ] || ! /usr/bin/codesign --verify --deep --strict "$src_app" >/dev/null 2>&1; then
-  exit 1
-fi
-previous="$stage/previous.app"
-/bin/mv "$app_dest" "$previous" || exit 1
-if /bin/mv "$src_app" "$app_dest"; then
-  /usr/bin/open -a "$app_dest"
-else
-  if ! /bin/mv "$previous" "$app_dest"; then
-    keep_stage=1
-    echo "Previous installation preserved in $previous" >&2
-  fi
-  exit 1
-fi
-"#;
+                        state.transfers.pause_all().await?;
                         std::process::Command::new("/bin/sh")
                             .arg("-c")
-                            .arg(script)
+                            .arg(include_str!("macos_update.sh"))
                             .arg("qdl-updater")
                             .arg(std::process::id().to_string())
                             .arg(staged_path)
                             .arg(staging.path())
                             .arg(app_bundle)
+                            .arg(state.core.profile_dir().join("update-result.txt"))
                             .spawn()
                             .map_err(|e| {
                                 Error::new("SYSTEM", format!("无法启动应用原位升级：{e}"))
                             })?;
                         let _ = staging.keep();
-                        let exit_handle = app.clone();
-                        tauri::async_runtime::spawn(async move {
-                            tokio::time::sleep(Duration::from_millis(350)).await;
-                            exit_handle.exit(0);
-                        });
+                        discard_managed_update(state, update.path()).await;
+                        exit_for_update(app);
                         return Ok(json!({
                             "ok": true,
                             "mode": "inplace_swap",
@@ -977,55 +1082,106 @@ fi
 
     #[cfg(target_os = "linux")]
     if filename.ends_with(".appimage") {
-        if let Some(target) = std::env::var_os("APPIMAGE").map(PathBuf::from) {
-            if let Some(parent) = target.parent() {
-                if std::fs::symlink_metadata(&target).is_ok_and(|m| m.file_type().is_file()) {
-                    match stage_verified_update(&update, parent).await {
-                        Ok((_staging, staged_path)) => {
-                            use std::os::unix::fs::PermissionsExt;
-                            let installed = std::fs::set_permissions(
-                                &staged_path,
-                                std::fs::Permissions::from_mode(0o755),
-                            )
-                            .and_then(|_| std::fs::rename(&staged_path, &target));
-                            if installed.is_ok() {
-                                let relaunch = r#"
-pid="$1"
-target="$2"
-for i in $(seq 1 80); do
-  kill -0 "$pid" 2>/dev/null || break
-  sleep 0.25
-done
-exec "$target"
-"#;
-                                std::process::Command::new("/bin/sh")
-                                    .arg("-c")
-                                    .arg(relaunch)
-                                    .arg("qdl-appimage-relaunch")
-                                    .arg(std::process::id().to_string())
-                                    .arg(&target)
-                                    .spawn()
-                                    .map_err(|e| {
-                                        Error::new("SYSTEM", format!("无法启动已安装更新：{e}"))
-                                    })?;
-                                let exit_handle = app.clone();
-                                tauri::async_runtime::spawn(async move {
-                                    tokio::time::sleep(Duration::from_millis(350)).await;
-                                    exit_handle.exit(0);
-                                });
-                                return Ok(json!({
-                                    "ok": true,
-                                    "mode": "inplace_swap",
-                                    "restarting": true,
-                                    "message": "已原位更新 AppImage 并正在重启至新版本…"
-                                }));
-                            }
-                        }
-                        Err(error) if error.code != "IO" => return Err(error),
-                        Err(_) => {}
-                    }
+        if let Some(target) = std::env::var_os("APPIMAGE")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute() && std::fs::symlink_metadata(p).is_ok_and(|m| m.is_file()))
+        {
+            let parent = target
+                .parent()
+                .ok_or_else(|| Error::new("SYSTEM", "无法定位 AppImage 所在目录"))?;
+            match stage_verified_update(&update, parent).await {
+                Ok((staging, staged_path)) => {
+                    state.transfers.pause_all().await?;
+                    // Start outside the FUSE mount and give the helper its own process group.
+                    use std::os::unix::process::CommandExt;
+                    std::process::Command::new("/bin/sh")
+                        .arg("-c")
+                        .arg(include_str!("linux_appimage_update.sh"))
+                        .arg("qdl-appimage-update")
+                        .arg(std::process::id().to_string())
+                        .arg(staged_path)
+                        .arg(staging.path())
+                        .arg(&target)
+                        .arg(state.core.profile_dir().join("update-result.txt"))
+                        .env_remove("LD_LIBRARY_PATH")
+                        .current_dir(parent)
+                        .process_group(0)
+                        .spawn()
+                        .map_err(|e| {
+                            Error::new("SYSTEM", format!("无法启动 AppImage 更新：{e}"))
+                        })?;
+                    let _ = staging.keep();
+                    discard_managed_update(state, update.path()).await;
+                    exit_for_update(app);
+                    return Ok(json!({
+                        "ok": true,
+                        "mode": "inplace_swap",
+                        "restarting": true,
+                        "message": "正在自动替换 AppImage 并打开新版本…"
+                    }));
                 }
+                Err(error) if error.code != "IO" => return Err(error),
+                Err(_) => {}
             }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    if filename.ends_with(".deb") {
+        let target = std::env::current_exe().map_err(shell_error)?;
+        if params["silent"].as_bool() == Some(true)
+            && target == std::path::Path::new("/usr/bin/quark-drive-lite-tauri")
+            && std::path::Path::new("/usr/bin/pkcon").is_file()
+        {
+            let (staging, staged_path) =
+                stage_verified_update(&update, &state.core.profile_dir()).await?;
+            state.transfers.pause_all().await?;
+            // PackageKit handles dependency resolution and the desktop authorization dialog.
+            // Keep the current client open until the system confirms the new package is installed.
+            let installed = tauri::async_runtime::spawn_blocking(move || {
+                let result = install_deb_with_packagekit(&staged_path);
+                drop(staging);
+                result
+            })
+            .await
+            .map_err(shell_error)??;
+            if !installed {
+                return Err(Error::new(
+                    "INSTALL_FAILED",
+                    "系统未完成安装，当前应用仍可使用。可重试或选择「立即打开安装包」。",
+                ));
+            }
+            discard_managed_update(state, update.path()).await;
+            use std::os::unix::process::CommandExt;
+            std::process::Command::new("/bin/sh")
+                .args([
+                    "-c",
+                    r#"for i in $(/usr/bin/seq 1 120); do
+                        if ! kill -0 "$1" 2>/dev/null; then exec "$2"; fi
+                        /bin/sleep 0.25
+                    done"#,
+                    "qdl-deb-relaunch",
+                ])
+                .arg(std::process::id().to_string())
+                .arg(target)
+                .process_group(0)
+                .spawn()
+                .map_err(|e| {
+                    Error::new("SYSTEM", format!("系统安装已完成，请重新打开应用：{e}"))
+                })?;
+            exit_for_update(app);
+            return Ok(json!({
+                "ok": true, "mode": "installer_launched", "restarting": true,
+                "message": "系统安装已完成，正在打开新版本…"
+            }));
+        }
+
+        update.verify().await?;
+        if open_local(update.path().to_path_buf(), false).await.is_ok() {
+            return Ok(json!({
+                "ok": true, "mode": "installer_opened", "restarting": false,
+                "message": "已将安装包交给系统，请完成系统确认后重新打开应用"
+            }));
         }
     }
 
@@ -1043,6 +1199,56 @@ exec "$target"
         "restarting": false,
         "message": message
     }))
+}
+
+#[cfg(target_os = "linux")]
+fn install_deb_with_packagekit(path: &std::path::Path) -> Result<bool> {
+    const PACKAGE: &str = "quark-drive-lite";
+    let control = |field: &str| {
+        std::process::Command::new("/usr/bin/dpkg-deb")
+            .arg("-f")
+            .arg(path)
+            .arg(field)
+            .output()
+            .ok()
+            .filter(|output| output.status.success())
+            .and_then(|output| String::from_utf8(output.stdout).ok())
+            .map(|value| value.trim().to_owned())
+    };
+    let version = control("Version")
+        .filter(|version| quark_core::hub::version_is_newer(version, env!("CARGO_PKG_VERSION")))
+        .ok_or_else(|| Error::new("INVALID_MANIFEST", "更新包版本与当前版本不匹配"))?;
+    if control("Package").as_deref() != Some(PACKAGE) {
+        return Err(Error::new(
+            "INVALID_MANIFEST",
+            "更新包与系统已安装的软件不一致",
+        ));
+    }
+    let mut command = std::process::Command::new("/usr/bin/pkcon");
+    command.args(["--noninteractive", "--allow-untrusted"]);
+    // Debian treats a dash as a packaging revision. A newer stable app can sort before
+    // its Beta in dpkg. The signed package version must already be newer as an app.
+    if !version.contains('-') && env!("CARGO_PKG_VERSION").starts_with(&format!("{version}-")) {
+        command.arg("--allow-downgrade");
+    }
+    let status = command
+        .arg("install-local")
+        .arg(path)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map_err(shell_error)?;
+    if !status.success() {
+        return Ok(false);
+    }
+    let installed = std::process::Command::new("/usr/bin/dpkg-query")
+        .args(["-W", "-f=${Status}\n${Version}\n", PACKAGE])
+        .output()
+        .map_err(shell_error)?;
+    let expected = format!("install ok installed\n{version}");
+    Ok(installed.status.success()
+        && String::from_utf8_lossy(&installed.stdout).trim_end() == expected)
 }
 
 async fn open_local(path: PathBuf, reveal: bool) -> Result<Value> {
@@ -1448,6 +1654,7 @@ fn main() {
                 account_control: Arc::new(tokio::sync::Mutex::new(())),
                 last_unarchive: Arc::new(std::sync::Mutex::new(None)),
                 profile_location: Arc::new(profile_location),
+                managed_update_package: Arc::new(tokio::sync::Mutex::new(None)),
                 #[cfg(target_os = "linux")]
                 linux_runtime: linux_desktop::runtime_info(),
                 _profile_lock: Arc::new(profile_lock),

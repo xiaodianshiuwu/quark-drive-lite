@@ -938,9 +938,9 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
     await until('!document.getElementById("btn-hub-check").disabled', 'update check ready for popup fixture');
     await evaluate('QKUI.setView("files")');
     await evaluate('document.getElementById("btn-hub-check").click()');
-    await until('Array.from(document.querySelectorAll("button")).some(b=>b.textContent==="立即更新")','update popup');
+    await until('!!document.querySelector(".announce-popup-body")','update popup');
     assert.equal(await evaluate('QKUI.state.view'), 'files');
-    await evaluate(`Array.from(document.querySelectorAll('button')).find(b=>b.textContent==='立即更新').click()`);
+    await evaluate('document.querySelector(".announce-popup-body").closest(".dlg").querySelector(".dlg-foot .btn-primary").click()');
     await until('window.__updateAnchor==="download"','popup scrolls to direct download');
     await until('document.activeElement.id==="btn-hub-download"','popup focuses direct download');
 
@@ -1190,21 +1190,46 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
     await click('#btn-hub-check');
     await until('!!document.querySelector("[data-banner=\\"hub-update\\"]") && !document.getElementById("btn-hub-download").hidden', 'update banner and download button shown');
     // 点「稍后再说」必须关闭横幅并记住忽略版本
-    await click('[data-banner="hub-update"] .btn:not(.btn-primary)');
+    await click('[data-banner="hub-update"] .btn:nth-last-child(2)');
     await until('!document.querySelector("[data-banner=\\"hub-update\\"]")', 'dismiss later button closed update banner');
     assert.equal(await evaluate('QKUI.state.hub.dismissedUpdateVersion'), '1.0.1');
     // 手动再查一次并切回文件视图，点「查看更新」必须跳转设置视图并收起横幅
     await click('#btn-hub-check');
     await until('!!document.querySelector("[data-banner=\\"hub-update\\"]")', 'update banner shown again');
     await evaluate('QKUI.setView("files")');
-    await click('[data-banner="hub-update"] .btn-primary');
+    await evaluate('Array.from(document.querySelectorAll("[data-banner=\\"hub-update\\"] button")).find(b=>b.textContent==="查看更新").click()');
     await until('QKUI.state.view==="settings" && !document.querySelector("[data-banner=\\"hub-update\\"]")', 'view update button navigated to settings and closed banner');
     await click('#btn-hub-download');
     await until('!document.getElementById("btn-hub-open-pkg").hidden', 'open package button shown after verified download');
     await click('#btn-hub-open-pkg');
     await until('__fixtureCalls.some(c=>c.method==="hub.installUpdate" && c.params.path==="/fixture/QuarkDriveLite-1.0.1.zip")', 'one-click install called hub.installUpdate with verified path');
+    await click('#btn-hub-update-all');
+    await until('__fixtureCalls.some(c=>c.method==="hub.downloadUpdate" && c.params.managed===true && c.params.localDir===undefined)', 'auto-update uses private storage');
+    await until('__fixtureCalls.some(c=>c.method==="hub.installUpdate" && c.params.silent===true)', 'one click installs the verified package');
     // 常规更新面板也提供 GitHub Releases 备用下载按钮
     assert.equal(await evaluate('document.getElementById("btn-hub-github").hidden'), false, 'secondary GitHub fallback button visible on update');
+
+    for (const [key, filename] of [
+      ['macos-x64', 'QuarkDriveLite-1.0.1-macOS-x64.zip'],
+      ['windows-x64-setup', 'QuarkDriveLite-1.0.1-Windows-x64-Setup.exe'],
+      ['windows-x64-portable', 'QuarkDriveLite-1.0.1-Windows-x64-Portable.zip'],
+      ['linux-x64-deb', 'QuarkDriveLite-1.0.1-Linux-x64.deb'],
+      ['linux-x64-appimage', 'QuarkDriveLite-1.0.1-Linux-x64.AppImage']
+    ]) {
+      await evaluate(`
+        __fixture.hubLatest = Object.assign({}, __fixture.hubLatest, {
+          installType: '',
+          recommendedAssetKey: ${JSON.stringify(key)},
+          recommendedAsset: { filename: ${JSON.stringify(filename)}, size: 1000000 }
+        });
+      `);
+      await click('#btn-hub-check');
+      await until('!document.getElementById("btn-hub-update-all").hidden && document.querySelector("[data-banner=\\"hub-update\\"] .btn-primary")?.textContent==="立即更新"', key + ' exposes one-click update');
+      const callsBefore = await evaluate('__fixtureCalls.filter(c=>c.method==="hub.installUpdate" && c.params.silent).length');
+      await click('[data-banner="hub-update"] .btn-primary');
+      await until(`__fixtureCalls.filter(c=>c.method==="hub.installUpdate" && c.params.silent).length === ${callsBefore + 1} && !QKUI.state.hub.downloading`, key + ' installs from the banner');
+      assert.equal(await evaluate('__fixtureCalls.filter(c=>c.method==="hub.downloadUpdate").at(-1).params.assetKey'), key);
+    }
 
     // 4b. Linux AppImage 场景（无中转直链）：隐藏直链下载，显示 AppImage 专属中文指引并高亮 GitHub 下载按钮
     await evaluate(`

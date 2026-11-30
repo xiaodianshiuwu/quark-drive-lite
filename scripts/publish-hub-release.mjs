@@ -10,8 +10,7 @@ if (mode !== 'stage' && mode !== 'activate') {
 const token = process.env.HUB_DEPLOY_TOKEN?.trim();
 const rawHubUrl = process.env.HUB_URL?.trim();
 if (!token || !rawHubUrl) {
-  console.log('HUB_DEPLOY_TOKEN or HUB_URL not configured; skipping Hub deployment.');
-  process.exit(0);
+  throw new Error('HUB_DEPLOY_TOKEN and HUB_URL are required for dual publication.');
 }
 
 const hub = new URL(rawHubUrl);
@@ -22,19 +21,29 @@ if (hub.protocol !== 'https:' || hub.username || hub.password ||
 
 const { version } = JSON.parse(readFileSync('package.json', 'utf8'));
 const prefix = `QuarkDriveLite-${version}-`;
-const packages = [
+const auditedPackages = [
   ['macos-arm64', 'macOS-arm64.zip'],
   ['macos-x64', 'macOS-x64.zip'],
   ['windows-x64-setup', 'Windows-x64-Setup.exe'],
   ['windows-x64-portable', 'Windows-x64-Portable.zip'],
   ['linux-x64-deb', 'Linux-x64.deb'],
+  ['linux-x64-appimage-github', 'Linux-x64.AppImage'],
+  ['linux-x64-web-github', 'Linux-x64-Web.tar.gz'],
+  ['linux-arm64-web-github', 'Linux-arm64-Web.tar.gz'],
 ].map(([key, suffix]) => {
   const filename = prefix + suffix;
   const contents = readFileSync(resolve('all-artifacts', filename));
   if (!contents.length) throw new Error(`Empty Hub package: ${filename}`);
   const sha256 = createHash('sha256').update(contents).digest('hex');
-  return { key, filename, contents, sha256 };
+  return { key, filename, contents, size: contents.length, sha256 };
 });
+
+const uploads = auditedPackages.filter((entry) => !entry.key.endsWith('-github'));
+const github = Object.fromEntries(auditedPackages.filter((entry) => entry.key.endsWith('-github'))
+  .map(({ key, filename, size, sha256 }) => [key, {
+    filename, size, sha256,
+    url: `https://github.com/xiaodianshiuwu/quark-drive-lite/releases/download/v${version}/${filename}`,
+  }]));
 
 const release = {
   version,
@@ -65,13 +74,16 @@ async function writeRelease(isLatest) {
   await request('/api/admin/releases', {
     method: 'POST',
     contentType: 'application/json',
-    body: JSON.stringify({ ...release, isLatest }),
+    body: JSON.stringify({
+      ...release, isLatest,
+      ...(!isLatest ? { assets: github } : {}),
+    }),
   });
 }
 
 function assertPackageMatches(actual, expected) {
   if (actual?.filename !== expected.filename ||
-    actual.size !== expected.contents.length || actual.sha256 !== expected.sha256) {
+    actual.size !== expected.size || actual.sha256 !== expected.sha256) {
     throw new Error(`Hub package metadata mismatch: ${expected.filename}`);
   }
 }
@@ -79,7 +91,12 @@ function assertPackageMatches(actual, expected) {
 function assertComplete(record) {
   if (!record) throw new Error('Hub release was not staged.');
   const assets = JSON.parse(record.assets_json);
-  for (const expected of packages) assertPackageMatches(assets[expected.key], expected);
+  for (const expected of auditedPackages) assertPackageMatches(assets[expected.key], expected);
+  for (const [key, expected] of Object.entries(github)) {
+    if (assets[key].url !== expected.url) {
+      throw new Error(`Hub download URL differs from the official GitHub Release: ${key}`);
+    }
+  }
 }
 
 const { releases, dualReleaseChannels } = await request('/api/admin/releases');
@@ -98,7 +115,7 @@ if (mode === 'activate') {
     const active = live.releases.find((entry) => entry.version === version && entry.is_latest === 1);
     assertComplete(active);
   }
-  console.log(`Hub ${release.channel} release v${version} is active with all five packages.`);
+  console.log(`Hub ${release.channel} release v${version} is active with five hosted packages and three signed GitHub links.`);
 } else if (existing?.is_latest === 1) {
   assertComplete(existing);
   console.log(`Hub release v${version} is already active with matching packages.`);
@@ -108,7 +125,7 @@ if (mode === 'activate') {
     throw new Error('Hub needs an active release or maintenance entry before staging.');
   }
   await writeRelease(false);
-  for (const expected of packages) {
+  for (const expected of uploads) {
     const query = new URLSearchParams({ filename: expected.filename, assetKey: expected.key, version });
     const receipt = await request(`/api/admin/releases/upload?${query}`, {
       method: 'POST',
@@ -120,5 +137,5 @@ if (mode === 'activate') {
   const staged = await request('/api/admin/releases');
   const record = staged.releases.find((entry) => entry.version === version && entry.is_latest === 0);
   assertComplete(record);
-  console.log(`Hub release v${version} is staged and all five packages match.`);
+  console.log(`Hub release v${version} is staged with matching upload receipts and signed GitHub links.`);
 }

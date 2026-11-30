@@ -133,14 +133,17 @@ jobs:
         env:
           CARGO_TARGET_DIR: ${{ github.workspace }}/target
         run: |
+          # The quoted block is executed by the D-Bus session shell.
+          # shellcheck disable=SC2016
           dbus-run-session -- bash -euo pipefail -c '
-            export XDG_RUNTIME_DIR=$(mktemp -d)
+            XDG_RUNTIME_DIR=$(mktemp -d)
+            export XDG_RUNTIME_DIR
             export GDK_BACKEND=wayland WAYLAND_DISPLAY=qdl-qa QK_SMOKE_VISIBLE=1
             unset DISPLAY
             weston --backend=headless-backend.so --socket="$WAYLAND_DISPLAY" --idle-time=0 >.work/weston.log 2>&1 &
             compositor=$!
             trap '"'"'kill "$compositor" 2>/dev/null || true; rm -rf "$XDG_RUNTIME_DIR"'"'"' EXIT
-            for attempt in {1..30}; do
+            for _ in {1..30}; do
               test -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY" && break
               sleep 0.2
             done
@@ -181,7 +184,7 @@ jobs:
           test ! -e "$desktop"
 
           dbus-run-session -- xvfb-run -a bash scripts/linux-package-smoke.sh "$appimage_asset" linux-qa/appimage.png
-          (cd linux-packages && sha256sum *.AppImage *.deb > SHA256SUMS-Linux.txt)
+          (cd linux-packages && sha256sum -- ./*.AppImage ./*.deb > SHA256SUMS-Linux.txt)
       - name: Save Linux packages
         if: runner.os == 'Linux'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -246,7 +249,7 @@ jobs:
 
           QK_PROFILE_DIR="$smoke_dir/profile" "$binary" >"$smoke_dir/startup.log" 2>&1 &
           app_pid=$!
-          for attempt in {1..20}; do
+          for _ in {1..20}; do
             test -f "$smoke_dir/profile/app.lock" && break
             kill -0 "$app_pid" 2>/dev/null || { cat "$smoke_dir/startup.log"; exit 1; }
             sleep 1
@@ -255,7 +258,7 @@ jobs:
           sleep 5
           kill -0 "$app_pid" 2>/dev/null || { cat "$smoke_dir/startup.log"; exit 1; }
           echo "Verified x86_64 app signature and startup from the extracted ZIP"
-          (cd macos-intel-packages && shasum -a 256 *.zip > SHA256SUMS-macOS-x64.txt)
+          (cd macos-intel-packages && shasum -a 256 -- ./*.zip > SHA256SUMS-macOS-x64.txt)
       - name: Save macOS Intel package
         if: matrix.os == 'macos-15-intel'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -271,3 +274,32 @@ jobs:
           path: .work/native-smoke.json
           include-hidden-files: true
           if-no-files-found: warn
+
+
+  headless-web:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, ubuntu-22.04-arm]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ inputs.release_sha || github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: '24'
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
+        with:
+          toolchain: '1.98.1'
+      - name: Build without desktop dependencies and verify Web RPC
+        shell: bash
+        run: |
+          cargo build --locked -p quark-web
+          ldd target/debug/quark-web | tee web-runtime-dependencies.txt
+          if grep -Ei 'webkit|libgtk|libX11|libwayland' web-runtime-dependencies.txt; then exit 1; fi
+          export QDL_WEB_BIN="$PWD/target/debug/quark-web"
+          QDL_WEB_BROWSER="$(command -v google-chrome || true)"
+          export QDL_WEB_BROWSER
+          node --test test/web-headless.test.js

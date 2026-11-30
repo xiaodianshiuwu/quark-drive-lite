@@ -2,7 +2,8 @@
 /** Tauri 2 adapter for the existing renderer contract; no Node or Electron runtime. */
 (function (global) {
   if (global.qk) return; // Keep the original Electron build usable during migration.
-  var tauri = global.__TAURI__;
+  var web = !global.__TAURI__ && !!global.__QDL_WEB_BRIDGE__;
+  var tauri = global.__TAURI__ || global.__QDL_WEB_BRIDGE__;
   if (!tauri || !tauri.core || typeof tauri.core.invoke !== 'function') return;
 
   function call(method, params) {
@@ -40,7 +41,7 @@
   var api = {
     auth: {}, fs: {}, archive: {}, recycle: {}, transfer: {}, dialog: {}, settings: {},
     agent: {}, chat: {}, hub: {},
-    platform: platform, runtime: 'tauri',
+    platform: platform, runtime: web ? 'web' : 'tauri',
     app: {
       quit: function () { return call('app.quit'); },
       info: function () { return call('app.info'); },
@@ -141,6 +142,16 @@
     api.hub[name] = method('hub.' + name);
   });
   api.hub.onUpdateProgress = function (cb) { return listen('qk:update-progress', cb); };
+  if (web) {
+    delete api.app.quit;
+    delete api.app.scheduleProfileMove;
+    delete api.hub.installUpdate;
+    delete api.hub.downloadUpdate;
+    delete api.hub.applyUiHotfix;
+    delete api.hub.reloadUi;
+    delete api.hub.rollbackUi;
+    delete api.hub.runtimeStatus;
+  }
   Object.keys(api).forEach(function (key) {
     if (api[key] && typeof api[key] === 'object') Object.freeze(api[key]);
   });

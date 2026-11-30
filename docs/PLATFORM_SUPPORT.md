@@ -57,3 +57,22 @@ macOS 构建默认只生成 `.app`，脚本验证完整 bundle 的本地签名�
 会话、Agent 和对话配置均含敏感资料，不能放入代码或交付包。配置损坏时写入会拒绝覆盖原文件；对话配置可通过明确的清除操作重设。Windows 实机验收见 [WINDOWS_QA_CHECKLIST.md](WINDOWS_QA_CHECKLIST.md)。
 
 Windows x64安装版、免安装版和可复现命令见 [Windows构建交付（2026-10-20）](WINDOWS_BUILD_2026-10-20.md)。交叉编译和解包校验不等于Windows真机验收。
+
+
+## 一键更新
+
+- macOS（Apple Silicon、Intel）在可写的 `.app` 原位更新。若仍从 DMG 打开，首次将应用复制到「应用程序」后再使用。
+- Windows 安装版使用 NSIS，保留 Windows 要求的授权提示。便携版替换原位置的 EXE，新版启动失败时尝试换回旧 EXE。
+- Linux AppImage 在当前可写文件的位置替换，通过带签名清单的 GitHub Release 链接下载。旧客户端首次安装支持此链路的版本后即可使用。DEB 通过 PackageKit 安装并在成功后重启，无 PackageKit 时使用系统的文件关联安装入口。
+
+
+## 无桌面 Linux
+
+Web 服务使用 Rust 核心和随程序内嵌的同一套桌面界面。运行端无需 X11、Wayland、GTK、WebKitGTK 或 Node.js。默认数据保存在 `$XDG_DATA_HOME/quark-drive-lite-web` 或 `~/.local/share/quark-drive-lite-web`。可用 `QK_PROFILE_DIR` 指定绝对资料路径。默认端口为 8787，可用 `QDL_WEB_PORT` 修改。
+
+```sh
+cargo build --locked --release -p quark-web
+./target/release/quark-web
+```
+
+另一台设备可使用 `ssh -N -L 8787:127.0.0.1:8787 user@linux-host`，打开 `http://127.0.0.1:8787/`，输入服务启动时列出的 `web-access.key` 文件中的密钥。登录夸克后，浏览器选择或拖拽文件可以上传。下载完成后可从传输列表把文件保存到当前浏览器。升级 Web 服务时替换程序文件并重启，保留资料目录。

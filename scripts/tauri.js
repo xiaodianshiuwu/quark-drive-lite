@@ -4,9 +4,10 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { homedir } = require('node:os');
 const { root, target, env } = require('./build-env');
-const cli = require.resolve('@tauri-apps/cli/tauri.js');
 const args = process.argv.slice(2);
-const release = args[0] === 'build' && !args.includes('--debug');
+const web = args[0] === 'build-web';
+const cli = web ? null : require.resolve('@tauri-apps/cli/tauri.js');
+const release = web || (args[0] === 'build' && !args.includes('--debug'));
 const targetIndex = args.indexOf('--target');
 const triple = targetIndex >= 0 ? args[targetIndex + 1] : args.find(a => a.startsWith('--target='))?.slice(9);
 const releaseTarget = path.join(target, ...(triple ? [triple] : []), 'release');
@@ -43,7 +44,9 @@ if (release) {
 }
 
 if (args[0] === 'build' && process.platform === 'darwin' && !args.some(a => a === '--bundles' || a.startsWith('--bundles='))) args.push('--bundles', 'app');
-const child = spawn(process.execPath, [cli, ...args], {cwd: root, stdio:'inherit', env: buildEnv});
+const command = web ? 'cargo' : process.execPath;
+const commandArgs = web ? ['build', '--release', '--locked', '-p', 'quark-web', ...args.slice(1)] : [cli, ...args];
+const child = spawn(command, commandArgs, {cwd: root, stdio:'inherit', env: buildEnv});
 child.on('error', e => {process.stderr.write(e.message+'\n');process.exitCode=1;});
 child.on('exit', (code, signal) => {
   if (signal) { process.kill(process.pid, signal); return; }
@@ -51,7 +54,7 @@ child.on('exit', (code, signal) => {
   if (code !== 0 || !release) return;
   try {
     const suffix = process.platform === 'win32' ? '.exe' : '';
-    const binaryPath = path.join(releaseTarget, 'quark-drive-lite-tauri' + suffix);
+    const binaryPath = path.join(releaseTarget, (web ? 'quark-web' : 'quark-drive-lite-tauri') + suffix);
     const binary = fs.readFileSync(binaryPath);
     for (const [dir, replacement] of remap) {
       const variants = new Set([dir, dir.split(path.sep).join('/')]);
@@ -93,7 +96,7 @@ child.on('exit', (code, signal) => {
     process.exitCode = 1;
     return;
   }
-  if (process.platform !== 'darwin' || args.includes('--no-bundle')) return;
+  if (web || process.platform !== 'darwin' || args.includes('--no-bundle')) return;
   const config = JSON.parse(fs.readFileSync(path.join(root, 'src-tauri/tauri.conf.json'), 'utf8'));
   const app = path.join(releaseTarget, 'bundle/macos', config.productName + '.app');
   if (!fs.existsSync(app)) return;

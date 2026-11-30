@@ -6499,6 +6499,8 @@
     try {
       var info = await API.app.info();
       if (info && typeof info === 'object') state.appInfo = info;
+      if (info && info.updateRestored) toast('warn', '新版未能启动，已恢复上一版本。');
+      if (info && info.updateFailed) toast('warn', '上次更新未能完成，请重试或打开安装包检查。');
     } catch (_) { /* 静默 */ }
     renderAppVersion();
   }
@@ -6748,7 +6750,7 @@
     var channel = $('hub-update-channel');
     if (channel) {
       channel.value = state.settings.updateChannel || 'stable';
-      channel.disabled = state.hub.checking || state.hub.downloading;
+      channel.disabled = state.hub.checking || state.hub.downloading || !!state.hub.installing;
     }
     var targeted = $('hub-ann-targeting');
     if (targeted) {
@@ -7106,9 +7108,13 @@
     }
     var rec = info.hasUpdate && info.recommendedAsset && info.recommendedAsset.filename ? info.recommendedAsset : null;
     var isAppImage = info.installType === 'appimage' || info.recommendedAssetKey === 'linux-x64-appimage';
+    if (el.btnHubUpdateAll) {
+      el.btnHubUpdateAll.hidden = !canInstallHubUpdate(info);
+      el.btnHubUpdateAll.disabled = state.hub.downloading || !!state.hub.installing;
+    }
     if (el.btnHubDownload) {
       el.btnHubDownload.hidden = !rec;
-      el.btnHubDownload.disabled = state.hub.downloading;
+      el.btnHubDownload.disabled = state.hub.downloading || !!state.hub.installing;
       if (rec) {
         el.btnHubDownload.textContent = '直链下载 ' + rec.filename + (rec.size ? '（' + fmtBytes(rec.size) + '）' : '');
       }
@@ -7151,6 +7157,17 @@
     }
   }
 
+  function canInstallHubUpdate(info) {
+    if (!info || !info.hasUpdate || !info.recommendedAsset || !API.has('hub', 'installUpdate')) return false;
+    var key = info.recommendedAssetKey;
+    var filename = info.recommendedAsset.filename || '';
+    return /^macos-/.test(key) && /[.]zip$/i.test(filename) ||
+      key === 'windows-x64-setup' && /[.]exe$/i.test(filename) ||
+      key === 'windows-x64-portable' && /[.]zip$/i.test(filename) ||
+      key === 'linux-x64-appimage' && /[.]appimage$/i.test(filename) ||
+      /^linux-.*-deb$/.test(key) && /[.]deb$/i.test(filename);
+  }
+
   var hubUpdateRequest = null;
   function checkHubUpdate(opts) {
     if (!hubUpdateRequest) {
@@ -7180,11 +7197,12 @@
         state.hub.downloadedVersion = '';
       }
       var hasRec = !!(res && res.recommendedAsset && res.recommendedAsset.filename);
+      var autoInstall = canInstallHubUpdate(res);
       var isAppImagePkg = !!(res && (res.installType === 'appimage' || res.recommendedAssetKey === 'linux-x64-appimage'));
       if (el.hubUpdateSummary) {
         el.hubUpdateSummary.textContent = res.hasUpdate
           ? (hasRec
-            ? ('发现新版本 v' + res.latestVersion + '，已通过 Ed25519 签名验证，可直链下载并一键升级。')
+            ? ('发现新版本 v' + res.latestVersion + '，已通过 Ed25519 签名验证，' + (autoInstall ? '可一键下载并安装。' : '可直接下载。'))
             : (isAppImagePkg
               ? ('发现新版本 v' + res.latestVersion + '（已验签）。Linux AppImage 便携版请前往 GitHub Releases 下载最新 .AppImage 覆盖升级。')
               : ('发现新版本 v' + res.latestVersion + '（已验签），请前往 GitHub Releases 下载对应系统安装包。')))
@@ -7222,16 +7240,23 @@
           var bannerMsg = mustUpgrade
             ? ('【重要更新】当前版本 v' + res.currentVersion + ' 已停止旧版在线支持，强烈建议升级至 v' + res.latestVersion + (hasRec ? '（支持应用内一键升级）。' : '（请前往 GitHub Releases 下载最新安装包）。'))
             : (hasRec
-              ? ('发现新版本 v' + res.latestVersion + '（当前 v' + res.currentVersion + '），可前往设置页直链下载。')
+              ? ('发现新版本 v' + res.latestVersion + '（当前 v' + res.currentVersion + '），' + (autoInstall ? '可直接更新。' : '可前往设置页下载。'))
               : (isAppImagePkg
                 ? ('发现新版本 v' + res.latestVersion + '（当前 v' + res.currentVersion + '），AppImage 版请前往 GitHub Releases 下载更新。')
                 : ('发现新版本 v' + res.latestVersion + '（当前 v' + res.currentVersion + '），请前往设置页或 GitHub Releases 下载更新。')));
           var bannerBtns = [
-            { label: mustUpgrade ? '立即前往升级' : (hasRec ? '查看更新' : '查看更新说明'), primary: hasRec || mustUpgrade, onClick: function () {
+            { label: mustUpgrade ? '立即前往升级' : (hasRec ? '查看更新' : '查看更新说明'), primary: !autoInstall && (hasRec || mustUpgrade), onClick: function () {
               if (!mustUpgrade) clearBanner('hub-update');
               openUpdateSettings();
             } }
           ];
+          if (autoInstall) {
+            bannerBtns.unshift({ label: '立即更新', primary: true, onClick: function () {
+              clearBanner('hub-update');
+              openUpdateSettings();
+              downloadHubUpdate(true);
+            } });
+          }
           if (!hasRec && (API.has('hub', 'openReleasePage') || API.has('hub', 'openExternalUrl'))) {
             bannerBtns.unshift({
               label: isAppImagePkg ? '前往 GitHub 下载 AppImage' : '前往 GitHub 下载',
@@ -7316,8 +7341,8 @@
     }
   }
 
-  async function downloadHubUpdate() {
-    if (!hubBridgeReady() || !state.settings.serverOptIn || state.hub.downloading) return;
+  async function downloadHubUpdate(install) {
+    if (!hubBridgeReady() || !state.settings.serverOptIn || state.hub.downloading || state.hub.installing) return;
     var info = state.hub.latest;
     var assetKey = info && info.recommendedAssetKey ? info.recommendedAssetKey : undefined;
     state.hub.downloading = true;
@@ -7325,15 +7350,20 @@
     renderHubUpdateResult(info);
     if (el.hubDlProgress) el.hubDlProgress.hidden = false;
     if (el.hubDlFill) el.hubDlFill.style.width = '4%';
-    if (el.hubDlLabel) el.hubDlLabel.textContent = '正在从作者服务器直链下载安装包…';
+    if (el.hubDlLabel) el.hubDlLabel.textContent = '正在下载安装包…';
     try {
       var res = await API.hub.downloadUpdate({
         assetKey: assetKey,
-        localDir: state.settings.downloadDir || undefined
+        localDir: install ? undefined : (state.settings.downloadDir || undefined),
+        managed: install === true
       });
       state.hub.downloadedPath = res && res.path ? String(res.path) : '';
       state.hub.downloadedVersion = (res && res.version) ? String(res.version) : (info && info.latestVersion ? String(info.latestVersion) : '');
-      toast('ok', '更新包已下载并通过 SHA-256 校验：' + (res.filename || ''));
+      if (install && state.hub.downloadedPath) {
+        await installHubUpdate(true);
+      } else {
+        toast('ok', '更新包已下载并通过 SHA-256 校验：' + (res.filename || ''));
+      }
       renderHubUpdateResult(info);
     } catch (err) {
       if (el.hubDlLabel) el.hubDlLabel.textContent = err && err.message ? err.message : '下载更新包失败';
@@ -7341,6 +7371,31 @@
     } finally {
       state.hub.downloading = false;
       renderHubUpdateResult(info);
+    }
+  }
+
+  async function installHubUpdate(silent) {
+    if (!state.hub.downloadedPath || state.hub.installing) return;
+    state.hub.installing = true;
+    renderHubUpdateResult(state.hub.latest);
+    try {
+      if (silent && el.hubDlLabel) el.hubDlLabel.textContent = '正在安装更新。若系统要求授权，请在系统提示中确认。';
+      if (API.has('hub', 'installUpdate')) {
+        var result = await API.hub.installUpdate({ path: state.hub.downloadedPath, silent: silent === true });
+        if (result && result.message) {
+          if (el.hubDlLabel) el.hubDlLabel.textContent = result.message;
+          toast('ok', result.message);
+        }
+      } else {
+        await API.dialog.openPath(state.hub.downloadedPath);
+      }
+    } catch (error) {
+      if (el.hubDlLabel) el.hubDlLabel.textContent = error && error.message ? error.message : '启动更新失败';
+      reportError(error, '启动更新失败');
+    } finally {
+      state.hub.installing = false;
+      renderHubUpdateResult(state.hub.latest);
+      renderHubSettings();
     }
   }
 
@@ -7595,7 +7650,12 @@
             ui.close('completed');
           }
         });
+        var folderBtn = h('button', 'btn', '选择下载目录');
+        folderBtn.type = 'button';
+        folderBtn.hidden = true;
+        folderBtn.addEventListener('click', pickDownloadDir);
         right.appendChild(prevBtn);
+        right.appendChild(folderBtn);
         right.appendChild(nextBtn);
         foot.appendChild(right);
         ui.panel.appendChild(foot);
@@ -7623,6 +7683,7 @@
           });
           prevBtn.hidden = step === 0;
           var isLast = step === TUTORIAL_STEPS.length - 1;
+          folderBtn.hidden = !isLast || !state.appInfo || state.appInfo.platform !== 'macos';
           nextBtn.textContent = isLast ? (o.manual ? '知道了' : '开始使用') : '下一步';
           skipBtn.hidden = isLast;
         }
@@ -8504,23 +8565,9 @@
     if (cancelProfile) cancelProfile.addEventListener('click', function () { changeProfileLocation(true); });
     if (el.btnHubCheck) el.btnHubCheck.addEventListener('click', function () { checkHubUpdate({ silent: false }); });
     if (el.btnHubLogs) el.btnHubLogs.addEventListener('click', openHubLogPreviewModal);
-    if (el.btnHubDownload) el.btnHubDownload.addEventListener('click', downloadHubUpdate);
-    if (el.btnHubOpenPkg) {
-      el.btnHubOpenPkg.addEventListener('click', async function () {
-        if (!state.hub.downloadedPath) return;
-        if (API.has('hub', 'installUpdate')) {
-          try {
-            var res = await API.hub.installUpdate({ path: state.hub.downloadedPath });
-            if (res && res.message) toast('ok', res.message);
-            return;
-          } catch (err) {
-            reportError(err, '启动一键升级失败');
-            return;
-          }
-        }
-        API.dialog.openPath(state.hub.downloadedPath).catch(function (err) { reportError(err, '打开安装包失败'); });
-      });
-    }
+    if (el.btnHubDownload) el.btnHubDownload.addEventListener('click', function () { downloadHubUpdate(false); });
+    if (el.btnHubUpdateAll) el.btnHubUpdateAll.addEventListener('click', function () { downloadHubUpdate(true); });
+    if (el.btnHubOpenPkg) el.btnHubOpenPkg.addEventListener('click', function () { installHubUpdate(false); });
     if (el.btnHubReveal) {
       el.btnHubReveal.addEventListener('click', function () {
         if (!state.hub.downloadedPath) return;
@@ -8979,6 +9026,7 @@
     el.hubUpdateMeta = $('hub-update-meta');
     el.hubUpdateNotice = $('hub-update-notice');
     el.hubUpdateChangelog = $('hub-update-changelog');
+    el.btnHubUpdateAll = $('btn-hub-update-all');
     el.btnHubDownload = $('btn-hub-download');
     el.btnHubOpenPkg = $('btn-hub-open-pkg');
     el.btnHubReveal = $('btn-hub-reveal');

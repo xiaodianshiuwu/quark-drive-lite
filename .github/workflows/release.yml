@@ -218,6 +218,46 @@ jobs:
           }
           Test-Startup $binary "$qa/setup-profile"
           Test-Startup $portable[0].FullName "$qa/portable-profile"
+          function Test-OneClickUpdate($mode, $path, $asset, $profile) {
+            New-Item -ItemType Directory -Path $profile -Force | Out-Null
+            $env:QK_PROFILE_DIR = $profile
+            $appDir = Split-Path $path
+            $stageDir = if ($mode -eq 'portable') { $appDir } else { $profile }
+            $stage = Join-Path $stageDir ('qdl-update-' + [Guid]::NewGuid().ToString('N'))
+            New-Item -ItemType Directory -Path $stage -Force | Out-Null
+            $stagedAsset = Join-Path $stage (Split-Path $asset -Leaf)
+            Copy-Item -LiteralPath $asset -Destination $stagedAsset
+            $marker = Join-Path $profile 'preserve.txt'
+            Set-Content -LiteralPath $marker -Value 'keep'
+            $old = Start-Process -FilePath $path -PassThru
+            try {
+              $env:QDL_UPDATE_KIND = $mode
+              $env:QDL_UPDATE_STAGE = $stage
+              $env:QDL_UPDATE_SETUP = $stagedAsset
+              $env:QDL_UPDATE_APP = $path
+              $env:QDL_UPDATE_PARENT = [string]$old.Id
+              $env:QDL_UPDATE_STATUS = Join-Path $profile 'update-result.txt'
+              $helper = (Resolve-Path 'src-tauri/src/windows_update.ps1').Path
+              # Use the Windows PowerShell runtime shipped with the system.
+              $code = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes((Get-Content -LiteralPath $helper -Raw)))
+              $updater = Start-Process -FilePath "$env:SystemRoot/System32/WindowsPowerShell/v1.0/powershell.exe" `
+                -ArgumentList @('-NoProfile', '-NonInteractive', '-EncodedCommand', $code) -PassThru
+              Stop-Process -Id $old.Id -ErrorAction SilentlyContinue
+              if (!$updater.WaitForExit(90000)) { $updater.Kill(); throw 'One-click update timed out' }
+              if ($updater.ExitCode -ne 0 -or (Test-Path -LiteralPath $stage)) {
+                throw "One-click $mode update failed or kept staging files"
+              }
+              $current = @(Get-Process | Where-Object { $_.Id -ne $old.Id -and $_.Path -eq $path })
+              if ($current.Count -ne 1 -or (Get-Content -LiteralPath $marker -Raw).Trim() -ne 'keep') {
+                throw "One-click $mode did not restart with preserved user files"
+              }
+            } finally {
+              Get-Process | Where-Object { $_.Path -eq $path } | Stop-Process -ErrorAction SilentlyContinue
+              if (!$old.HasExited) { $old.WaitForExit(5000) | Out-Null }
+            }
+          }
+          Test-OneClickUpdate portable $portable[0].FullName $zip "$qa/portable-update-profile"
+          Test-OneClickUpdate setup $binary $setup "$qa/setup-update-profile"
           $uninstall = Start-Process -FilePath (Join-Path $install 'uninstall.exe') -ArgumentList '/S' -Wait -PassThru
           for ($i = 0; $i -lt 15 -and (Test-Path $binary); $i++) { Start-Sleep -Seconds 1 }
           if ($uninstall.ExitCode -ne 0 -or (Test-Path $binary)) { throw 'Silent uninstall failed' }
@@ -432,7 +472,7 @@ jobs:
             fi
             QK_PROFILE_DIR="$profile" "$binary" >"$qa/startup.log" 2>&1 &
             pid=$!
-            for attempt in {1..20}; do
+            for _ in {1..20}; do
               test -f "$profile/app.lock" && break
               kill -0 "$pid" || { cat "$qa/startup.log"; exit 1; }
               sleep 1
@@ -470,8 +510,86 @@ jobs:
           path: dist-release/
           if-no-files-found: error
 
+  build-web:
+    environment: official-build
+    needs: release-source
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-22.04, arch: x64 }
+          - { os: ubuntu-22.04-arm, arch: arm64 }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ needs.release-source.outputs.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: '24'
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
+        with:
+          toolchain: '1.98.1'
+      - name: Verify required official release inputs
+        env:
+          ENGINE_REPO: ${{ secrets.QDL_PRIVATE_ENGINE_REPO }}
+          ENGINE_SSH_KEY: ${{ secrets.QDL_PRIVATE_ENGINE_SSH_KEY }}
+          ENGINE_REF: ${{ secrets.QDL_PRIVATE_ENGINE_REF }}
+          OVERLAY_SHA256: ${{ secrets.QDL_PRIVATE_OVERLAY_SHA256 }}
+          OVERLAY_B64: ${{ secrets.QDL_PRIVATE_OVERLAY_B64 }}
+        run: node scripts/stage-official-engine.mjs --preflight
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          repository: ${{ secrets.QDL_PRIVATE_ENGINE_REPO }}
+          ref: ${{ secrets.QDL_PRIVATE_ENGINE_REF }}
+          ssh-key: ${{ secrets.QDL_PRIVATE_ENGINE_SSH_KEY }}
+          path: _qdl_private_engine_stage
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Verify and stage proprietary engine and official Hub overlay
+        env:
+          ENGINE_REF: ${{ secrets.QDL_PRIVATE_ENGINE_REF }}
+          OVERLAY_SHA256: ${{ secrets.QDL_PRIVATE_OVERLAY_SHA256 }}
+          OVERLAY_B64: ${{ secrets.QDL_PRIVATE_OVERLAY_B64 }}
+          BUILD_RECEIPT: dist-release/build-inputs-web-${{ matrix.arch }}.sha256
+        run: node scripts/stage-official-engine.mjs
+      - name: Build and test the headless release archive
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target
+          QDL_REQUIRE_PROPRIETARY_ENGINE: '1'
+          ARCH: ${{ matrix.arch }}
+        run: |
+          node scripts/tauri.js build-web --features proprietary-engine
+          version=$(node -p "require('./package.json').version")
+          asset="dist-release/QuarkDriveLite-$version-Linux-$ARCH-Web.tar.gz"
+          work=$(mktemp -d)
+          install -m 755 target/release/quark-web "$work/quark-web"
+          case "$ARCH" in
+            x64) readelf -h "$work/quark-web" | grep -q 'Advanced Micro Devices X86-64' ;;
+            arm64) readelf -h "$work/quark-web" | grep -q 'AArch64' ;;
+          esac
+          ldd "$work/quark-web" | tee "$work/ldd.txt"
+          if grep -Ei 'webkit|libgtk|libX11|libwayland' "$work/ldd.txt"; then exit 1; fi
+          printf '%s\n' './quark-web' 'http://127.0.0.1:8787/' \
+            'See docs/PLATFORM_SUPPORT.md for SSH forwarding and Web access.' > "$work/README.txt"
+          tar -C "$work" -czf "$asset" quark-web README.txt
+          unpacked=$(mktemp -d)
+          tar -xzf "$asset" -C "$unpacked"
+          QDL_WEB_BIN="$unpacked/quark-web" node --test test/web-headless.test.js
+      - name: Scrub private source tree from runner workspace
+        if: always()
+        run: |
+          rm -rf _qdl_private_engine_stage crates/quark-transfer/src/engine_private
+          git checkout -- crates/quark-core/src/hub.rs
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-web-${{ matrix.arch }}
+          path: dist-release/
+          if-no-files-found: error
+
   audit-artifacts:
-    needs: [release-source, compatibility, build-windows, build-linux, build-macos]
+    needs: [release-source, compatibility, build-windows, build-linux, build-macos, build-web]
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
@@ -494,8 +612,8 @@ jobs:
         run: |
           shopt -s nullglob
           receipts=(all-artifacts/build-inputs-*.sha256)
-          if [ "${#receipts[@]}" -ne 4 ]; then
-            echo 'Expected build input checksums from all four builders.'
+          if [ "${#receipts[@]}" -ne 6 ]; then
+            echo 'Expected build input checksums from all six builders.'
             exit 1
           fi
           cp "${receipts[0]}" BUILD_INPUTS.sha256
@@ -549,6 +667,8 @@ jobs:
             ['macOS Intel (x64)', `QuarkDriveLite-${ver}-macOS-x64.zip`, 'Intel 芯片 Mac 压缩包版，解压后拖入「应用程序」'],
             ['Linux x64 (Debian / Ubuntu)', `QuarkDriveLite-${ver}-Linux-x64.deb`, '`sudo apt install ./QuarkDriveLite-' + ver + '-Linux-x64.deb`'],
             ['Linux x64 (通用便携版)', `QuarkDriveLite-${ver}-Linux-x64.AppImage`, '`chmod +x` 赋权后直接运行，支持应用内原位替换升级'],
+            ['Linux x64 (无桌面 Web)', `QuarkDriveLite-${ver}-Linux-x64-Web.tar.gz`, '解压后运行 `./quark-web`'],
+            ['Linux ARM64 (无桌面 Web)', `QuarkDriveLite-${ver}-Linux-arm64-Web.tar.gz`, '解压后运行 `./quark-web`'],
           ];
           const expectedFiles = new Set([...rows.map((row) => row[1]), 'SHA256SUMS.txt']);
           const missing = [...expectedFiles].filter((file) => !files.includes(file) ||
@@ -663,6 +783,24 @@ jobs:
               --title "夸克网盘极简版 $TAG_NAME" \
               --notes-file release-notes.md
           fi
+      - name: Verify externally hosted packages before activating the Hub
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ needs.release-source.outputs.tag }}
+        run: |
+          release=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG_NAME")
+          for suffix in Linux-x64.AppImage Linux-x64-Web.tar.gz Linux-arm64-Web.tar.gz; do
+            asset="QuarkDriveLite-${TAG_NAME#v}-$suffix"
+            digest="sha256:$(sha256sum "all-artifacts/$asset" | cut -d ' ' -f 1)"
+            size=$(stat -c %s "all-artifacts/$asset")
+            url="https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG_NAME/$asset"
+            jq -e --arg name "$asset" --arg digest "$digest" --argjson size "$size" --arg url "$url" '
+              [.assets[] | select(.name == $name)] as $assets |
+              ($assets | length) == 1 and
+              ($assets[0] | .state == "uploaded" and .digest == $digest and
+                .size == $size and .browser_download_url == $url)
+            ' <<< "$release" >/dev/null
+          done
       - name: Activate the complete Hub release
         env:
           HUB_URL: ${{ secrets.QDL_HUB_URL || vars.QDL_HUB_URL }}
