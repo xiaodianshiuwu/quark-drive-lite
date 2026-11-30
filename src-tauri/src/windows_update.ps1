@@ -63,6 +63,7 @@ try {
     }
     throw 'The updated application did not finish starting.'
 } catch {
+    [Console]::Error.WriteLine($_.Exception.Message)
     $status = 'failed'
     if ($portable -and (Test-Path -LiteralPath $backup -PathType Leaf)) {
         $keepStage = $true
