@@ -228,10 +228,7 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
           case 'chat.status': return {configured:false,hasKey:false,baseUrl:'',model:'',running:false};
           case 'chat.history': return [];
           case 'hub.config': return {available:true,optIn:!!fixture.settings.serverOptIn,prompted:!!fixture.settings.serverPrompted,telemetryOptIn:!!fixture.settings.telemetryOptIn,baseUrl:'https://example.invalid',region:'海外节点 · Tokyo (JP)',currentVersion:'1.0.0',recommendedAssetKey:'macos-arm64',cryptoSummary:'HTTPS TLS 1.3 + X25519/AES-256-GCM 端到端加密 + Ed25519 签名校验'};
-          case 'hub.setOptIn': fixture.settings.serverOptIn=!!p.optIn;fixture.settings.serverPrompted=true;if(!p.optIn)fixture.settings.telemetryOptIn=false;return {available:true,optIn:fixture.settings.serverOptIn,prompted:true,telemetryOptIn:!!fixture.settings.telemetryOptIn,baseUrl:'https://example.invalid',region:'海外节点 · Tokyo (JP)',currentVersion:'1.0.0',recommendedAssetKey:'macos-arm64',cryptoSummary:'HTTPS TLS 1.3 + X25519/AES-256-GCM 端到端加密 + Ed25519 签名校验'};
-          case 'hub.setTelemetryOptIn':
-            fixture.settings.telemetryOptIn=!!p.optIn;
-            return {optIn:fixture.settings.serverOptIn,telemetryOptIn:fixture.settings.telemetryOptIn};
+          case 'hub.setOptIn': fixture.settings.serverOptIn=!!p.optIn;fixture.settings.serverPrompted=true;fixture.settings.telemetryOptIn=!!p.optIn&&(p.includeTelemetry===true||fixture.settings.telemetryOptIn===true);return {available:true,optIn:fixture.settings.serverOptIn,prompted:true,telemetryOptIn:!!fixture.settings.telemetryOptIn,baseUrl:'https://example.invalid',region:'海外节点 · Tokyo (JP)',currentVersion:'1.0.0',recommendedAssetKey:'macos-arm64',cryptoSummary:'HTTPS TLS 1.3 + X25519/AES-256-GCM 端到端加密 + Ed25519 签名校验'};
           case 'hub.checkUpdate': {
             if (!fixture.settings.serverOptIn) throw {code:'OPT_IN_REQUIRED',message:'未开启连接'};
             return snapshot(fixture.hubLatest);
@@ -922,14 +919,15 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
     // 开启后检查更新并展示 Ed25519 验签通过的更新日志与直链下载按钮
     await click('#set-hub-optin [data-hub-optin="on"]');
     await until('!document.getElementById("hub-update-panel").hidden', 'update manifest loaded after opt-in');
-    assert.equal(await evaluate('document.getElementById("hub-telemetry-optin").checked'), false);
-    assert.equal(await evaluate('__fixtureCalls.some(c=>c.method==="hub.sendTelemetry")'), false);
-    await click('#hub-telemetry-optin');
-    await until('__fixtureCalls.some(c=>c.method==="hub.sendTelemetry") && !document.getElementById("hub-telemetry-optin").disabled', 'telemetry explicitly enabled');
-    await click('#hub-telemetry-optin');
-    await until('__fixture.settings.telemetryOptIn===false && !document.getElementById("hub-telemetry-optin").disabled', 'telemetry revoked');
-    assert.equal(await evaluate('__fixture.settings.serverOptIn'), true);
+    assert.equal(await evaluate('document.getElementById("hub-telemetry-optin")'), null);
+    await until('__fixtureCalls.some(c=>c.method==="hub.sendTelemetry")', 'the connection switch enables telemetry');
+    assert.equal(await evaluate('__fixture.settings.serverOptIn && __fixture.settings.telemetryOptIn'), true);
+    assert.ok(await evaluate('document.getElementById("hub-privacy-note").textContent.includes("自动上报")'));
+    await click('#set-hub-optin [data-hub-optin="off"]');
+    await until('__fixture.settings.serverOptIn===false && __fixture.settings.telemetryOptIn===false && !document.querySelector("#set-hub-optin [data-hub-optin=on]").disabled', 'closing the connection stops reporting');
     assert.equal(await evaluate('__fixtureCalls.filter(c=>c.method==="hub.sendTelemetry").length'), 1);
+    await click('#set-hub-optin [data-hub-optin="on"]');
+    await until('__fixtureCalls.filter(c=>c.method==="hub.sendTelemetry").length===2 && !QKUI.state.hub.checking', 'the same switch enables reporting again');
     assert.ok((await evaluate('document.getElementById("hub-update-title").textContent')).includes('1.0.1'));
     assert.equal(await evaluate('document.getElementById("btn-hub-download").hidden'), false, 'direct download button visible');
     await evaluate(`document.getElementById('btn-hub-download').scrollIntoView = () => { window.__updateAnchor = 'download'; };

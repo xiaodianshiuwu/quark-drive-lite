@@ -199,19 +199,19 @@ interface Settings { downloadDir: string; uploadConcurrency: number; downloadCon
 
 错误形状沿用 `qk_call` 统一错误（`code`/`message`，Agent 的操作提示合并进 `message`）。
 
-## 可选作者服务器（`window.qk.hub`，默认关闭）
+## 作者服务器（`window.qk.hub`）
 
 | 命令 | 参数 | 说明 |
 |---|---|---|
-| `hub.config` | `{}` | 返回当前开关、加密方式与海外节点说明（纯本地读取，零网络请求） |
-| `hub.setOptIn` | `{ optIn: boolean }` | 持久化 `serverOptIn` / `serverPrompted`（纯本地写入，零网络请求） |
+| `hub.config` | `{}` | 本地读取当前连接状态、是否强制开启统计（`telemetryRequired`）、加密方式与节点说明 |
+| `hub.setOptIn` | `{ optIn: boolean, includeTelemetry?: boolean }` | 新界面的单一连接开关同时确认统计上报。关闭连接会清除待发送统计并取消进行中的上报。此调用只修改本地授权状态 |
 | `hub.checkUpdate` | `{}` | 需 `serverOptIn=true`；拉取并经 Ed25519 验签最新更新清单与公告 |
 | `hub.downloadUpdate` | `{ assetKey?, localDir? }` | 需 `serverOptIn=true`；从已验证直链下载安装包并校验 SHA-256，进度经 `qk:update-progress` 推送 |
-| `hub.sendTelemetry` | 脱敏指标对象 | 需 `serverOptIn=true`；经 X25519+AES-256-GCM 加密上报脱敏性能/错误摘要 |
+| `hub.sendTelemetry` | 脱敏指标对象 | 需开启连接并确认统计上报。经 X25519+AES-256-GCM 加密上报脱敏性能和错误摘要 |
 | `hub.submitFeedback` | `{ category, message, contact?, includeLogs }` | 需 `serverOptIn=true`；端到端加密提交用户反馈（可选附带脱敏诊断日志） |
 | `hub.logPreview` | `{}` | 返回内存环形缓冲区中的脱敏日志供用户发送前预览（纯本地读取） |
 
-当 `serverOptIn === false` 时，上述全部网络命令均在 Rust 后端直接返回 `OPT_IN_REQUIRED`，零外部网络请求。
+正式版关闭连接时，上述网络命令均在 Rust 后端返回 `OPT_IN_REQUIRED`。官方 Beta 的连接和脱敏遥测固定开启，关闭请求返回 `BETA_TELEMETRY_REQUIRED`，正式版中保存的选择继续适用。
 
 ### Agent 写操作结果语义
 

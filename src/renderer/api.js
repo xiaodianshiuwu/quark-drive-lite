@@ -382,7 +382,6 @@
     hub: {
       config: expose('hub', 'config', { silent: true, fallback: null }),
       setOptIn: expose('hub', 'setOptIn'),
-      setTelemetryOptIn: expose('hub', 'setTelemetryOptIn'),
       checkUpdate: expose('hub', 'checkUpdate'),
       downloadUpdate: expose('hub', 'downloadUpdate'),
       installUpdate: expose('hub', 'installUpdate'),
@@ -537,7 +536,6 @@
     api.hub = {
       config: expose('hub', 'config', { silent: true, fallback: null }),
       setOptIn: expose('hub', 'setOptIn'),
-      setTelemetryOptIn: expose('hub', 'setTelemetryOptIn'),
       checkUpdate: expose('hub', 'checkUpdate'),
       downloadUpdate: expose('hub', 'downloadUpdate'),
       installUpdate: expose('hub', 'installUpdate'),

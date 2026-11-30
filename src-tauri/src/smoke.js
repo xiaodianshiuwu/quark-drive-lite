@@ -32,7 +32,8 @@
     if (tutSkip) { tutSkip.click(); }
     const hubCfgInitial = await window.qk.hub.config();
     const hubAvailable = !!(hubCfgInitial && hubCfgInitial.available !== false);
-    if (hubAvailable) {
+    const requiredTelemetry = hubCfgInitial?.telemetryRequired === true;
+    if (hubAvailable && !requiredTelemetry) {
       const optDecline = await waitFor(() => document.getElementById('optin-btn-decline'), 5000);
       check('first-launch server opt-in modal shown after tutorial', !!optDecline);
       if (optDecline) {
@@ -42,7 +43,7 @@
           return cfg && cfg.prompted === true;
         }, 4000);
       }
-    } else {
+    } else if (!hubAvailable) {
       const fbHidden = await waitFor(() => document.getElementById('nav-feedback')?.hidden === true, 3000);
       check('Public AGPL offline build hides server opt-in modal and feedback nav', !document.getElementById('optin-btn-decline') && fbHidden === true);
     }
@@ -53,9 +54,15 @@
       if (window.qk.platform === 'linux') {
         check('Linux update asset', hubCfg.recommendedAssetKey === 'linux-x64-deb' || hubCfg.recommendedAssetKey === 'linux-arm64-deb');
       }
-      check('hub opt-in defaults off and prompted after decline', hubCfg && hubCfg.optIn === false && hubCfg.prompted === true);
-      let hubBlocked; try { await window.qk.hub.checkUpdate(); } catch (e) { hubBlocked = e.code; }
-      check('hub hard-blocks network when opted out', hubBlocked === 'OPT_IN_REQUIRED');
+      if (requiredTelemetry) {
+        check('Beta disables the opt-out control', (await waitFor(() => document.querySelector('#set-hub-optin [data-hub-optin=off]')?.disabled)) === true);
+        let hubBlocked; try { await window.qk.hub.setOptIn({optIn:false}); } catch (e) { hubBlocked = e.code; }
+        check('Beta backend rejects opt-out', hubBlocked === 'BETA_TELEMETRY_REQUIRED');
+      } else {
+        check('hub opt-in defaults off and prompted after decline', hubCfg && hubCfg.optIn === false && hubCfg.prompted === true);
+        let hubBlocked; try { await window.qk.hub.checkUpdate(); } catch (e) { hubBlocked = e.code; }
+        check('hub hard-blocks network when opted out', hubBlocked === 'OPT_IN_REQUIRED');
+      }
       document.querySelector('[data-view="feedback"]').click();
       check('feedback view', !document.getElementById('view-feedback').hidden);
       document.querySelector('[data-view="files"]').click();
@@ -72,10 +79,10 @@
     }
     const profile = await window.qk.app.profileInfo();
     check('isolated profile shows actual and default paths', !!profile.active && !!profile.default && !profile.pending);
-    check('cloud telemetry defaults off', settings.telemetryOptIn === false && hubCfg.telemetryOptIn === false);
+    check('cloud telemetry matches build policy', settings.telemetryOptIn === false && hubCfg.telemetryOptIn === requiredTelemetry);
     let consentError;
     try { await window.qk.settings.set({telemetryOptIn:true}); } catch (error) { consentError = error.code; }
-    check('generic settings cannot bypass the telemetry toggle', !!consentError && (await window.qk.settings.get()).telemetryOptIn === false);
+    check('generic settings cannot bypass the author server consent', !!consentError && (await window.qk.settings.get()).telemetryOptIn === false);
     const changed = await window.qk.settings.set({theme: 'dark', downloadParallel: 48, askDownloadDir: true});
     check('Rust settings persist relaxed limits', changed.theme === 'dark' && changed.downloadParallel === 48 && changed.askDownloadDir === true && (await window.qk.settings.get()).downloadParallel === 48);
     await window.qk.settings.set({theme: settings.theme, downloadParallel: settings.downloadParallel, askDownloadDir: settings.askDownloadDir});

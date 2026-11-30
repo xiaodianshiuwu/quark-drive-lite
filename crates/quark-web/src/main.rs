@@ -429,7 +429,7 @@ impl State {
             }
             "settings.set" => {
                 if params.get("serverOptIn").is_some() || params.get("telemetryOptIn").is_some() {
-                    return Err(Error::new("INVALID_ARG", "请使用设置中的对应授权开关"));
+                    return Err(Error::new("INVALID_ARG", "请使用「作者服务器连接」设置"));
                 }
                 let saved = self.core.call(method, params).await?;
                 self.transfers.notify_scheduler();
@@ -478,10 +478,11 @@ impl State {
             "hub.config" => Ok(self.hub.config_info(VERSION)),
             "hub.setOptIn" => self
                 .hub
-                .set_opt_in(params["optIn"].as_bool().unwrap_or(false), VERSION),
-            "hub.setTelemetryOptIn" => self
-                .hub
-                .set_telemetry_opt_in(params["optIn"].as_bool().unwrap_or(false), VERSION),
+                .set_opt_in(
+                    params["optIn"].as_bool().unwrap_or(false),
+                    params["includeTelemetry"] == true,
+                    VERSION,
+                ),
             "hub.checkUpdate" => {
                 let mut result = self.hub.check_update(VERSION).await?;
                 result["recommendedAsset"] = Value::Null;

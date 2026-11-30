@@ -625,29 +625,19 @@
         <div class="setrow">
           <div class="setlabel">
             <div class="setname setname-badge">
-              <span>作者服务器连接（可选）</span>
+              <span id="hub-connection-label">作者服务器连接（可选）</span>
               <span class="hub-badge" id="hub-status-badge">已关闭 · 零外传</span>
             </div>
-            <div class="sethint" id="hub-privacy-note">连接开启后可检查更新、收取公告和提交反馈。自动遥测另行授权。</div>
+            <div class="sethint" id="hub-privacy-note">开启后可检查更新、接收公告、提交反馈，并自动上报脱敏的运行、错误和传输性能统计。关闭连接将同时停止上报。</div>
+            <div class="sethint" id="hub-consent-note" role="status" hidden>当前仅启用了旧版连接。点击「确认开启」即可启用包含统计上报的作者服务。</div>
             <div class="sethint hub-overseas-note">提示：服务器部署于海外节点（日本东京），国内直连可能出现连接失败或较慢，有代理/梯子开启后即可顺畅连接；没有也没关系，完全不影响网盘本地核心使用。</div>
             <div class="sethint hub-crypto-note" id="hub-crypto-text">链路安全：HTTPS TLS 1.3 + X25519/AES-256-GCM 端到端加密 + Ed25519 更新清单签名校验</div>
           </div>
           <div class="setcontrol">
-            <div class="segmented" id="set-hub-optin" role="radiogroup" aria-label="作者服务器连接开关">
+            <div class="segmented" id="set-hub-optin" role="radiogroup" aria-label="作者服务器连接开关" aria-describedby="hub-privacy-note hub-consent-note">
               <button type="button" class="seg active" data-hub-optin="off" role="radio" aria-checked="true">关闭（零外传）</button>
               <button type="button" class="seg" data-hub-optin="on" role="radio" aria-checked="false">开启连接</button>
             </div>
-          </div>
-        </div>
-
-        <div class="setrow" id="hub-telemetry-row" hidden>
-          <div class="setlabel">
-            <div class="setname">云端遥测</div>
-            <div class="sethint">默认关闭。开启后上传脱敏的运行、错误和传输性能摘要。关闭会停止自动上报并清空待发送样本。已送达的记录保留。</div>
-            <div class="sethint" id="hub-telemetry-status" role="status"></div>
-          </div>
-          <div class="setcontrol">
-            <label><input type="checkbox" id="hub-telemetry-optin"> 允许自动上报</label>
           </div>
         </div>
 

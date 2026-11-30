@@ -6703,7 +6703,7 @@
    * 可选作者服务器（在线更新直链 / 脱敏性能日志 / 应用内反馈）
    *
    * 隐私硬约定：
-   *  - serverOptIn 默认关闭；未开启时绝不向作者服务器发送任何请求或数据；
+   *  - 正式版默认关闭作者服务器连接，官方 Beta 固定启用脱敏遥测；
    *  - 开启后仅在 X25519+AES-256-GCM 端到端加密下上传经脱敏的非敏感摘要；
    *  - 更新清单经 Ed25519 验签，直链下载包经 SHA-256 校验后才落盘。
    * ================================================================== */
@@ -6726,26 +6726,31 @@
       return;
     }
     var on = !!state.settings.serverOptIn;
+    var required = !!(state.hub.config && state.hub.config.telemetryRequired);
+    var needsConfirmation = on && !required && !state.settings.telemetryOptIn;
+    var connectionLabel = $('hub-connection-label');
+    if (connectionLabel) connectionLabel.textContent = required ? '作者服务器连接' : '作者服务器连接（可选）';
+    var privacyNote = $('hub-privacy-note');
+    if (privacyNote) privacyNote.textContent = required
+      ? '官方 Beta 固定上报脱敏的运行、错误和上传下载性能统计。正式版可自行选择是否上报。'
+      : '开启后可检查更新、接收公告、提交反馈，并自动上报脱敏的运行、错误和传输性能统计。关闭连接将同时停止上报。';
+    if (el.hubConsentNote) el.hubConsentNote.hidden = !needsConfirmation;
     if (el.hubStatusBadge) {
-      el.hubStatusBadge.textContent = on ? '已开启 · 加密连接' : '已关闭 · 零外传';
+      el.hubStatusBadge.textContent = required ? 'Beta · 固定启用脱敏遥测' : !on ? '已关闭 · 零外传'
+        : (needsConfirmation ? '已连接 · 统计未启用' : '已开启 · 加密连接');
       el.hubStatusBadge.classList.toggle('hub-badge-on', on);
     }
     if (el.setHubOptIn) {
+      el.setHubOptIn.hidden = required;
       Array.prototype.forEach.call(el.setHubOptIn.querySelectorAll('.seg'), function (b) {
         var active = (b.dataset.hubOptin === 'on') === on;
         b.classList.toggle('active', active);
         b.setAttribute('aria-checked', active ? 'true' : 'false');
-        b.disabled = !hubBridgeReady();
+        b.disabled = required || !hubBridgeReady() || !!state.hub.connectionChanging;
+        if (b.dataset.hubOptin === 'on') {
+          b.textContent = needsConfirmation ? '确认开启' : '开启连接';
+        }
       });
-    }
-    var telemetry = $('hub-telemetry-optin');
-    if (telemetry) {
-      var available = API.has('hub', 'setTelemetryOptIn');
-      $('hub-telemetry-row').hidden = !available;
-      telemetry.checked = on && state.settings.telemetryOptIn;
-      telemetry.disabled = !available || !on || !!state.hub.telemetryChanging;
-      $('hub-telemetry-status').textContent = !on ? '开启作者服务器连接后可选择授权。'
-        : (telemetry.checked ? '已授权 · 可随时取消' : '未授权');
     }
     var channel = $('hub-update-channel');
     if (channel) {
@@ -7046,18 +7051,26 @@
       toast('warn', '当前环境未接入服务器模块');
       return false;
     }
+    if (state.hub.connectionChanging) return false;
+    if (state.hub.config && state.hub.config.telemetryRequired) return on;
+    var wasReporting = state.settings.telemetryOptIn;
+    if (on && state.settings.serverOptIn && wasReporting) return true;
+    state.hub.connectionChanging = true;
+    renderHubSettings();
     try {
-      var cfg = await API.hub.setOptIn({ optIn: on });
+      var cfg = await API.hub.setOptIn({ optIn: on, includeTelemetry: on });
       state.settings.serverOptIn = on;
       state.settings.telemetryOptIn = !!(cfg && cfg.telemetryOptIn);
+      if (wasReporting !== state.settings.telemetryOptIn) state.hub.telemetrySent = false;
+      if (on && !wasReporting && state.settings.telemetryOptIn) sendHubTelemetry('opt_in');
       state.settings.serverPrompted = true;
       if (cfg && typeof cfg === 'object') state.hub.config = cfg;
       renderHubSettings();
       renderFeedbackView();
       if (!o.silent) {
         toast(on ? 'ok' : 'info', on
-          ? '已开启作者服务器连接（端到端加密 · 仅传脱敏数据），非常感谢支持！'
-          : '已关闭作者服务器连接：应用承诺绝不外传任何数据');
+          ? '已开启作者服务器连接，运行与传输统计将自动脱敏上报'
+          : '已关闭作者服务器连接并停止自动上报');
       }
       if (on && !o.skipProbe) {
         startHubPollLoop();
@@ -7070,9 +7083,11 @@
       return true;
     } catch (err) {
       reportError(err, '更新连接设置失败');
-      renderHubSettings();
       renderFeedbackView();
       return false;
+    } finally {
+      state.hub.connectionChanging = false;
+      renderHubSettings();
     }
   }
 
@@ -7796,7 +7811,7 @@
         });
         var head = h('div', 'dlg-head');
         head.appendChild(icon('shield', 'dlg-ic'));
-        head.appendChild(h('h3', 'dlg-title', '可选：连接作者服务器（更新与反馈）'));
+        head.appendChild(h('h3', 'dlg-title', '连接作者服务器（可选）'));
         ui.panel.appendChild(head);
 
         var body = h('div', 'dlg-body');
@@ -7805,7 +7820,7 @@
         var ul = h('ul', 'optin-list');
         ul.appendChild(h('li', null, '不开启承诺：选择「暂不开启」后，客户端底层严格拦截，绝对不会向作者服务器发送任何请求或数据。'));
         ul.appendChild(h('li', null, '开启后作用：① 接收作者最新更新日志、公告通知并直链下载经签名与 SHA-256 校验的安装包；② 在侧边栏「反馈」直接向作者反馈问题（可自选是否附带脱敏日志）。'));
-        ul.appendChild(h('li', null, '自动遥测默认关闭。你可以在设置中单独授权，也可以随时撤销。'));
+        ul.appendChild(h('li', null, '连接还会自动上报脱敏的运行、错误和传输性能统计，用于定位问题。关闭连接可停止上报并丢弃待发送的样本。'));
         body.appendChild(ul);
 
         var note = h('div', 'optin-callout');
@@ -7819,7 +7834,7 @@
         declineBtn.type = 'button';
         declineBtn.id = 'optin-btn-decline';
         declineBtn.addEventListener('click', function () { ui.close(false); });
-        var acceptBtn = h('button', 'btn btn-primary', '开启连接（支持更新与反馈）');
+        var acceptBtn = h('button', 'btn btn-primary', '开启连接并允许统计上报');
         acceptBtn.type = 'button';
         acceptBtn.id = 'optin-btn-accept';
         acceptBtn.addEventListener('click', function () { ui.close(true); });
@@ -7857,7 +7872,14 @@
       await showServerOptInModal();
       return;
     }
-    // 服务器连接授权用于更新与反馈，自动心跳还有单独的授权。
+    if (state.hub.config && state.hub.config.telemetryRequired) {
+      try {
+        if (!localStorage.getItem('qk-beta-telemetry-notice')) {
+          toast('info', '当前是官方 Beta，已启用必需的脱敏运行与传输统计。正式版可自行选择是否上报。', 11000);
+          localStorage.setItem('qk-beta-telemetry-notice', 'shown');
+        }
+      } catch (_) { /* 设置页仍会显示说明 */ }
+    }
     if (state.settings.serverOptIn) {
       startHubPollLoop();
       checkHubUpdate({ silent: true });
@@ -8532,24 +8554,6 @@
       if (!await saveSettings({ announcementTargeting: targeted.checked })) return;
       await initHubOnBoot();
     });
-    var telemetry = $('hub-telemetry-optin');
-    if (telemetry) telemetry.addEventListener('change', async function () {
-      var optIn = telemetry.checked;
-      state.hub.telemetryChanging = true;
-      renderHubSettings();
-      try {
-        var cfg = await API.hub.setTelemetryOptIn({ optIn: optIn });
-        state.hub.config = cfg;
-        state.settings.telemetryOptIn = cfg.telemetryOptIn === true;
-        state.hub.telemetrySent = false;
-        if (state.settings.telemetryOptIn) sendHubTelemetry('opt_in');
-      } catch (err) {
-        reportError(err, '更改遥测授权失败');
-      } finally {
-        state.hub.telemetryChanging = false;
-        renderHubSettings();
-      }
-    });
     var openProfile = $('btn-profile-open');
     if (openProfile) openProfile.addEventListener('click', function () {
       if (profileLocation) API.dialog.openPath(profileLocation.active).catch(function (err) { reportError(err, '打开资料目录失败'); });
@@ -9015,7 +9019,7 @@
     // 作者服务器与反馈
     el.hubCard = $('hub-card');
     el.hubStatusBadge = $('hub-status-badge');
-    el.hubPrivacyNote = $('hub-privacy-note');
+    el.hubConsentNote = $('hub-consent-note');
     el.hubCryptoText = $('hub-crypto-text');
     el.setHubOptIn = $('set-hub-optin');
     el.hubUpdateSummary = $('hub-update-summary');

@@ -374,7 +374,7 @@ async fn qk_call_inner(
         .map_err(shell_error)?;
     }
     if method == "settings.set" && (params.get("telemetryOptIn").is_some() || params.get("serverOptIn").is_some()) {
-        return Err(Error::new("INVALID_ARG", "请使用独立的在线服务与遥测授权入口"));
+        return Err(Error::new("INVALID_ARG", "请使用「作者服务器连接」设置"));
     }
     if method == "auth.login" {
         let res = login(app.clone(), state.inner().clone()).await;
@@ -405,7 +405,7 @@ async fn qk_call_inner(
             "hub.config" => Ok(state.hub.config_info(ver)),
             "hub.setOptIn" => {
                 let opt_in = params["optIn"].as_bool().unwrap_or(false);
-                state.hub.set_opt_in(opt_in, ver)
+                state.hub.set_opt_in(opt_in, params["includeTelemetry"] == true, ver)
             }
             "hub.setTelemetryOptIn" => {
                 let opt_in = params["optIn"].as_bool().ok_or_else(|| Error::new("INVALID_ARG", "请选择是否授权遥测"))?;

@@ -196,7 +196,7 @@ impl HubClient {
         Ok(self.config_info(app_version))
     }
 
-    pub fn set_opt_in(&self, _opt_in: bool, app_version: &str) -> Result<Value> {
+    pub fn set_opt_in(&self, _opt_in: bool, _include_telemetry: bool, app_version: &str) -> Result<Value> {
         Ok(self.config_info(app_version))
     }
 
