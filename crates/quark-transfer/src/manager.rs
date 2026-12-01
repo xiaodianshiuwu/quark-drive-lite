@@ -103,6 +103,8 @@ pub(crate) struct RunTelemetry {
     pub peak_bps: AtomicU64,
     pub link_ms: AtomicU64,
     pub probe_ms: AtomicU64,
+    download_probe_attempts: AtomicU64,
+    download_probe_response_us: AtomicU64,
     pub transfer_ms: AtomicU64,
     download_protocols: AtomicU64,
     download_read_wait_us: AtomicU64,
@@ -152,6 +154,7 @@ pub(crate) struct RunTelemetry {
     pub cdn_host_class: Mutex<Option<String>>,
     pub io_kind: Mutex<Option<String>>,
     pub os_errno: Mutex<Option<i32>>,
+    upstream_biz_code: Mutex<Option<i64>>,
 }
 
 pub(crate) struct ActiveDownloadResponse<'a> {
@@ -176,6 +179,8 @@ impl RunTelemetry {
             peak_bps: AtomicU64::new(0),
             link_ms: AtomicU64::new(0),
             probe_ms: AtomicU64::new(0),
+            download_probe_attempts: AtomicU64::new(0),
+            download_probe_response_us: AtomicU64::new(0),
             transfer_ms: AtomicU64::new(0),
             download_protocols: AtomicU64::new(0),
             download_read_wait_us: AtomicU64::new(0),
@@ -225,6 +230,7 @@ impl RunTelemetry {
             cdn_host_class: Mutex::new(None),
             io_kind: Mutex::new(None),
             os_errno: Mutex::new(None),
+            upstream_biz_code: Mutex::new(None),
         })
     }
     pub(crate) fn set_member_tier(&self, tier: &str) {
@@ -272,6 +278,13 @@ impl RunTelemetry {
     }
     pub(crate) fn add_probe_ms(&self, ms: u64) {
         self.probe_ms.fetch_add(ms, Ordering::Relaxed);
+    }
+    #[cfg(feature = "proprietary-engine")]
+    pub(crate) fn record_download_probe_request(&self, elapsed: std::time::Duration) {
+        self.download_probe_attempts.fetch_add(1, Ordering::Relaxed);
+        self.download_probe_response_us
+            .fetch_add(elapsed.as_micros() as u64, Ordering::Relaxed);
+        self.add_probe_ms(elapsed.as_millis() as u64);
     }
     pub(crate) fn add_transfer_ms(&self, ms: u64) {
         self.transfer_ms.fetch_add(ms, Ordering::Relaxed);
@@ -431,6 +444,7 @@ impl RunTelemetry {
         let (strategy, stage) = self.meta.lock().map(|m| *m).unwrap_or(("unknown", "unknown"));
         let io_kind = self.io_kind.lock().ok().and_then(|g| g.clone());
         let os_errno = self.os_errno.lock().ok().and_then(|g| *g);
+        let biz_code = self.upstream_biz_code.lock().ok().and_then(|g| *g);
         let http = self.http_status.load(Ordering::Relaxed);
         let init_parallel = self.parallel.load(Ordering::Relaxed);
         let min_p = self.min_parallel.load(Ordering::Relaxed);
@@ -466,6 +480,7 @@ impl RunTelemetry {
             "cdnNodeSwitches": (kind == "download").then(|| self.cdn_node_switches.load(Ordering::Relaxed)),
         });
         let first_byte = self.download_first_byte_us.load(Ordering::Relaxed);
+        let probe_attempts = self.download_probe_attempts.load(Ordering::Relaxed);
         let resume_verify_ms = self.download_resume_verify_ms.load(Ordering::Relaxed);
         let persisted = self.queue_persisted.load(Ordering::Relaxed);
         let upload_baseline_ms = self.upload_baseline_ms.load(Ordering::Relaxed);
@@ -478,6 +493,9 @@ impl RunTelemetry {
             "downloadResponseWorkerMs": download_protocol.map(|_| self.download_response_us.load(Ordering::Relaxed) / 1000),
             "downloadRequests": (requests > 0).then_some(requests),
             "downloadHeaderWaitMs": (requests > 0).then(|| self.download_header_wait_us.load(Ordering::Relaxed) / 1000),
+            "downloadProbeRetries": (probe_attempts > 0).then(|| probe_attempts - 1),
+            "downloadProbeResponseMs": (probe_attempts > 0)
+                .then(|| self.download_probe_response_us.load(Ordering::Relaxed) / 1000),
             "downloadCheckpointMs": download_protocol.map(|_| self.download_checkpoint_us.load(Ordering::Relaxed) / 1000),
             "downloadResumeVerifyMs": (resume_verify_ms != u64::MAX).then_some(resume_verify_ms),
             "downloadResumeVerifiedBytes": (resume_verify_ms != u64::MAX)
@@ -523,6 +541,7 @@ impl RunTelemetry {
             "resumed": self.resumed.load(Ordering::Relaxed),
             "rateLimited": self.rate_limited,
             "errorCode": error_code,
+            "bizCode": biz_code,
             "httpStatus": if (100..=599).contains(&http) { Some(http) } else { None },
             "stage": stage,
             "ioKind": io_kind,
@@ -1172,6 +1191,11 @@ impl TransferManager {
                                     }
                                     if let Some(eno) = e.os_errno {
                                         tel.set_os_errno(eno);
+                                    }
+                                    if let Some(code) = e.biz_code.filter(|&code| (-1_000_000_000..=1_000_000_000).contains(&code)) {
+                                        if let Ok(mut value) = tel.upstream_biz_code.lock() {
+                                            *value = Some(code);
+                                        }
                                     }
                                     if t.status == "running" {
                                         t.status = "error".into();

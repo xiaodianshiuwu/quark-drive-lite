@@ -24,6 +24,7 @@
   var QUOTA_REFRESH_MS = 90000; // 账号状态与剩余空间每 90 秒（1~2 分钟）后台同步一次
   var BULK_REFRESH_MS = 15000;  // 传输任务 >= 10 个时按 15 秒节流刷新
   var HUB_POLL_MS = 15 * 60 * 1000; // 开启作者服务器后每 15 分钟静默检测更新与作者新回复
+  var HUB_POLL_TICK_MS = 30 * 1000;
   var DEFAULT_SORT = 'file_type:asc,updated_at:desc';
 
   var STATUS_TEXT = {
@@ -91,7 +92,6 @@
       feedbackError: '',
       replyingId: null,
       unreadReplies: 0,
-      lastUpdateCheckAt: 0,
       dismissedUpdateVersion: '',
       dismissedNotice: ''
     },
@@ -169,6 +169,8 @@
   var autoRefreshTimer = null;
   var quotaRefreshTimer = null;
   var hubPollTimer = null;
+  var hubUpdatePoll = { nextAt: 0, failures: 0 };
+  var hubFeedbackPoll = { nextAt: 0, failures: 0 };
   var lastQuotaAttemptAt = 0;
   var quotaRefresh = null;
   var profileRefresh = null;
@@ -2084,12 +2086,20 @@
   function startHubPollLoop() {
     stopHubPollLoop();
     if (!hubBridgeReady() || !state.settings.serverOptIn) return;
-    hubPollTimer = setInterval(function () {
-      if (!state.settings.serverOptIn) { stopHubPollLoop(); return; }
-      if (typeof document !== 'undefined' && document.hidden) return;
-      checkHubUpdate({ silent: true });
-      loadMyFeedback({ silent: true, background: true });
-    }, HUB_POLL_MS);
+    hubPollTimer = setInterval(pollHubInBackground, HUB_POLL_TICK_MS);
+  }
+
+  function pollHubInBackground() {
+    if (!state.settings.serverOptIn) { stopHubPollLoop(); return; }
+    if (document.hidden) return;
+    var now = Date.now();
+    if (now >= hubUpdatePoll.nextAt) checkHubUpdate({ silent: true });
+    if (now >= hubFeedbackPoll.nextAt) loadMyFeedback({ silent: true, background: true });
+  }
+
+  function finishHubPollAttempt(poll, startedAt, succeeded) {
+    poll.failures = succeeded ? 0 : Math.min(poll.failures + 1, 2);
+    poll.nextAt = startedAt + HUB_POLL_MS * Math.pow(2, poll.failures);
   }
 
   function stopHubPollLoop() {
@@ -7176,10 +7186,14 @@
     }
     if (state.hub.feedbackLoading) return;
     state.hub.feedbackLoading = true;
+    var startedAt = Date.now();
+    hubFeedbackPoll.nextAt = startedAt + HUB_POLL_MS;
+    var succeeded = false;
     state.hub.feedbackError = '';
     if (!o.background) renderFeedbackView();
     try {
       var res = await API.hub.listFeedback({ background: !!o.background });
+      succeeded = true;
       state.hub.feedbackItems = (res && Array.isArray(res.items)) ? res.items : [];
       state.hub.feedbackLoaded = true;
       state.hub.feedbackError = '';
@@ -7190,6 +7204,7 @@
       state.hub.feedbackError = emsg;
       if (!o.silent) toast('warn', emsg);
     } finally {
+      finishHubPollAttempt(hubFeedbackPoll, startedAt, succeeded);
       state.hub.feedbackLoading = false;
       if (!o.background || state.view === 'feedback') renderFeedbackView();
     }
@@ -7388,11 +7403,14 @@
       return null;
     }
     state.hub.checking = true;
-    state.hub.lastUpdateCheckAt = Date.now();
+    var startedAt = Date.now();
+    hubUpdatePoll.nextAt = startedAt + HUB_POLL_MS;
+    var succeeded = false;
     renderHubSettings();
     if (!o.silent && el.hubUpdateSummary) el.hubUpdateSummary.textContent = '正在连接海外更新服务器并校验 Ed25519 数字签名…';
     try {
       var res = await API.hub.checkUpdate({ background: !!o.silent });
+      succeeded = !!res;
       state.hub.latest = res;
       if (res && res.tuning) applyRuntimeTuning(res.tuning);
       if (state.hub.downloadedPath && state.hub.downloadedVersion && res && res.latestVersion && String(res.latestVersion) !== String(state.hub.downloadedVersion)) {
@@ -7524,6 +7542,7 @@
       }
       return null;
     } finally {
+      finishHubPollAttempt(hubUpdatePoll, startedAt, succeeded);
       state.hub.checking = false;
       renderHubSettings();
     }
@@ -8918,10 +8937,7 @@
       if (Date.now() - lastQuotaAttemptAt >= QUOTA_REFRESH_MS) {
         silentRefreshAccountAndQuota({ force: true });
       }
-      if (state.settings.serverOptIn && (Date.now() - (state.hub.lastUpdateCheckAt || 0) >= HUB_POLL_MS)) {
-        checkHubUpdate({ silent: true });
-        loadMyFeedback({ silent: true, background: state.view !== 'feedback' });
-      }
+      if (hubPollTimer) pollHubInBackground();
     });
 
     // 全局未捕获异常自动记录到脱敏诊断缓冲（含脚本基名与行号，不含本机路径或文件名），便于定位程序本身的问题

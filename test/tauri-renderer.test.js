@@ -189,11 +189,14 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
     const hubBeforeAuth = new URLSearchParams(location.search).has('hubBeforeAuth');
     if (hubBeforeAuth) {
       window.__hubPollIntervals = new Map();
+      const now = Date.now.bind(Date);
+      window.__hubTestElapsed = 0;
+      Date.now = () => now() + window.__hubTestElapsed;
       const startInterval = window.setInterval.bind(window);
       const clearInterval = window.clearInterval.bind(window);
       window.setInterval = (callback, delay, ...args) => {
         const id = startInterval(callback, delay, ...args);
-        if (delay === 15 * 60 * 1000) __hubPollIntervals.set(id, callback);
+        if (delay === 30 * 1000) __hubPollIntervals.set(id, callback);
         return id;
       };
       window.clearInterval = id => { __hubPollIntervals.delete(id); clearInterval(id); };
@@ -248,6 +251,7 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
           case 'hub.setOptIn': fixture.settings.serverOptIn=!!p.optIn;fixture.settings.serverPrompted=true;fixture.settings.telemetryOptIn=!!p.optIn&&(p.includeTelemetry===true||fixture.settings.telemetryOptIn===true);return {available:true,optIn:fixture.settings.serverOptIn,prompted:true,telemetryOptIn:!!fixture.settings.telemetryOptIn,baseUrl:'https://example.invalid',region:'海外节点 · Tokyo (JP)',currentVersion:'1.0.0',recommendedAssetKey:'macos-arm64',cryptoSummary:'HTTPS TLS 1.3 + X25519/AES-256-GCM 端到端加密 + Ed25519 签名校验'};
           case 'hub.checkUpdate': {
             if (!fixture.settings.serverOptIn) throw {code:'OPT_IN_REQUIRED',message:'未开启连接'};
+            if (fixture.failUpdateCheck) throw {code:'NETWORK',message:'fixture network unavailable'};
             if (fixture.delayUpdateCheck) await new Promise(resolve => fixture.releaseUpdateCheck=resolve);
             return snapshot(fixture.hubLatest);
           }
@@ -284,6 +288,7 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
           }
           case 'hub.listFeedback': {
             if (!fixture.settings.serverOptIn) throw {code:'OPT_IN_REQUIRED',message:'未开启连接'};
+            if (fixture.failFeedbackHistory) throw {code:'NETWORK',message:'fixture network unavailable'};
             return {ok:true,items:snapshot(fixture.feedbackItems || [])};
           }
           case 'hub.replyFeedback': {
@@ -1455,7 +1460,27 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
     await evaluate('window.__completeBootAuth()');
     await until('performance.getEntriesByName("qdl-ui-ready").length > 0 && !QKUI.state.hub.checking && !QKUI.state.hub.feedbackLoading', 'startup finished');
     assert.equal(await evaluate('window.__hubPollIntervals.size'), 1, 'completing startup keeps the background Hub poll');
-    await evaluate('__fixtureCalls.length=0;window.__hubPollIntervals.values().next().value()');
+    await evaluate('__fixtureCalls.length=0; window.__hubTestElapsed += 16 * 60 * 1000; window.__hubPollIntervals.values().next().value()');
     await until('__fixtureCalls.some(c=>c.method==="hub.checkUpdate") && __fixtureCalls.some(c=>c.method==="hub.listFeedback")', 'background poll checks both updates and feedback');
+    await until('!QKUI.state.hub.checking && !QKUI.state.hub.feedbackLoading', 'first background poll settled');
+    await evaluate('__fixture.failFeedbackHistory=true; __fixture.feedbackItems=[{id:88,status:"open",message:"fixture"}]');
+    await evaluate('__fixtureCalls.length=0; window.__hubTestElapsed += 16 * 60 * 1000; window.__hubPollIntervals.values().next().value()');
+    await until('QKUI.state.hub.feedbackError.includes("fixture network unavailable") && !QKUI.state.hub.checking', 'transient feedback error reached renderer');
+    const savedUpdate = await evaluate('QKUI.state.hub.latest.latestVersion');
+    await evaluate('__fixtureCalls.length=0; window.__hubTestElapsed += 16 * 60 * 1000; window.__hubPollIntervals.values().next().value()');
+    await until('__fixtureCalls.some(c=>c.method==="hub.checkUpdate") && !QKUI.state.hub.checking', 'working update poll continues');
+    assert.equal(await evaluate('__fixtureCalls.some(c=>c.method==="hub.listFeedback")'), false, 'failed feedback poll backs off independently');
+    assert.equal(await evaluate('QKUI.state.hub.latest.latestVersion'), savedUpdate);
+    await evaluate('__fixture.failFeedbackHistory=false; QKUI.setView("feedback")');
+    await until('QKUI.state.hub.feedbackItems.some(item=>item.id===88)', 'opening feedback refreshes during background backoff');
+    await evaluate('__fixtureCalls.length=0; window.__hubTestElapsed += 16 * 60 * 1000; window.__hubPollIntervals.values().next().value()');
+    await until('__fixtureCalls.some(c=>c.method==="hub.listFeedback")', 'successful refresh restores the normal feedback poll interval');
+    await until('!QKUI.state.hub.checking && !QKUI.state.hub.feedbackLoading', 'restored polling settled');
+    await evaluate('__fixture.failUpdateCheck=true; __fixtureCalls.length=0; window.__hubTestElapsed += 16 * 60 * 1000; window.__hubPollIntervals.values().next().value()');
+    await until('__fixtureCalls.some(c=>c.method==="hub.checkUpdate") && !QKUI.state.hub.checking', 'update check transient failure settled');
+    assert.equal(await evaluate('QKUI.state.hub.latest.latestVersion'), savedUpdate, 'keeps the last verified update result');
+    await evaluate('__fixtureCalls.length=0; window.__hubTestElapsed += 16 * 60 * 1000; window.__hubPollIntervals.values().next().value()');
+    await until('__fixtureCalls.some(c=>c.method==="hub.listFeedback")', 'feedback still polls while the update check backs off');
+    assert.equal(await evaluate('__fixtureCalls.some(c=>c.method==="hub.checkUpdate")'), false);
   });
 });

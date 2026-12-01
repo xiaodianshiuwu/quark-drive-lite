@@ -25,6 +25,10 @@ on:
 permissions:
   contents: read
 
+env:
+  QDL_SMOKE_PROXY: 'http://127.0.0.1:9'
+  QDL_SMOKE_NO_PROXY: 'localhost,127.0.0.1,::1'
+
 concurrency:
   group: qdl-release-${{ inputs.tag || github.ref_name }}
   cancel-in-progress: false
@@ -201,6 +205,11 @@ jobs:
           $binary = Join-Path $install 'quark-drive-lite-tauri.exe'
           python scripts/verify-windows-package.py "$($portable[0].FullName)" "$binary"
           if ($LASTEXITCODE -ne 0) { throw 'Unexpected Windows package payload difference' }
+          # Keep the packaged app's smoke-test diagnostics on the runner.
+          $env:HTTP_PROXY = $env:QDL_SMOKE_PROXY
+          $env:HTTPS_PROXY = $env:QDL_SMOKE_PROXY
+          $env:ALL_PROXY = $env:QDL_SMOKE_PROXY
+          $env:NO_PROXY = $env:QDL_SMOKE_NO_PROXY
           function Set-TestProfile($profile) {
             New-Item -ItemType Directory -Path $profile -Force | Out-Null
             $env:QK_PROFILE_DIR = $profile
@@ -376,11 +385,13 @@ jobs:
           sudo apt-get install -y "$deb"
           desktop=$(dpkg -L "$package" | awk '/[.]desktop$/')
           desktop-file-validate "$desktop"
-          dbus-run-session -- xvfb-run -a bash scripts/linux-package-smoke.sh /usr/bin/quark-drive-lite-tauri "$RUNNER_TEMP/official-deb.png"
+          smoke_env=(HTTP_PROXY="$QDL_SMOKE_PROXY" HTTPS_PROXY="$QDL_SMOKE_PROXY"
+            ALL_PROXY="$QDL_SMOKE_PROXY" NO_PROXY="$QDL_SMOKE_NO_PROXY")
+          env "${smoke_env[@]}" dbus-run-session -- xvfb-run -a bash scripts/linux-package-smoke.sh /usr/bin/quark-drive-lite-tauri "$RUNNER_TEMP/official-deb.png"
           sudo apt-get remove -y "$package"
           test ! -e /usr/bin/quark-drive-lite-tauri
           test ! -e "$desktop"
-          dbus-run-session -- xvfb-run -a bash scripts/linux-package-smoke.sh "$image" "$RUNNER_TEMP/official-appimage.png"
+          env "${smoke_env[@]}" dbus-run-session -- xvfb-run -a bash scripts/linux-package-smoke.sh "$image" "$RUNNER_TEMP/official-appimage.png"
       - name: Scrub private source tree from runner workspace
         if: always()
         run: |
@@ -476,6 +487,8 @@ jobs:
           EXPECTED_BINARY_ARCH: ${{ matrix.binary_arch }}
           MAC_BUNDLES: ${{ matrix.bundles }}
         run: |
+          export HTTP_PROXY="$QDL_SMOKE_PROXY" HTTPS_PROXY="$QDL_SMOKE_PROXY"
+          export ALL_PROXY="$QDL_SMOKE_PROXY" NO_PROXY="$QDL_SMOKE_NO_PROXY"
           qa=$(mktemp -d)
           mounted=
           pid=
@@ -602,7 +615,9 @@ jobs:
           tar -C "$work" -czf "$asset" quark-web README.txt
           unpacked=$(mktemp -d)
           tar -xzf "$asset" -C "$unpacked"
-          QDL_WEB_BIN="$unpacked/quark-web" node --test test/web-headless.test.js
+          env HTTP_PROXY="$QDL_SMOKE_PROXY" HTTPS_PROXY="$QDL_SMOKE_PROXY" \
+            ALL_PROXY="$QDL_SMOKE_PROXY" NO_PROXY="$QDL_SMOKE_NO_PROXY" \
+            QDL_WEB_BIN="$unpacked/quark-web" node --test test/web-headless.test.js
       - name: Scrub private source tree from runner workspace
         if: always()
         run: |
