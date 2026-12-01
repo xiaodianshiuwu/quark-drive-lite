@@ -64,16 +64,18 @@
     return (await request('/api/rpc', json({ method: method, params: params }))).result;
   }
 
-  function uploadToHost(file, progress) {
+  function uploadToHost(file, progress, batchId, relPath) {
     return new Promise(function (resolve, reject) {
       var upload = new XMLHttpRequest();
       upload.open('POST', '/api/upload');
       upload.setRequestHeader('X-QDL-Filename', encodeURIComponent(file.name));
+      if (batchId) upload.setRequestHeader('X-QDL-Batch', batchId);
+      if (relPath) upload.setRequestHeader('X-QDL-Relpath', encodeURIComponent(relPath));
       upload.responseType = 'json';
       upload.upload.onprogress = function (event) { progress(event.loaded); };
       upload.onload = function () {
         var data = upload.response || {};
-        if (data.path) resolve(data.path);
+        if (data.path) resolve(data);
         else reject(data.error || { message: 'Linux 主机未接收文件' });
       };
       upload.onerror = function () { reject({ message: '浏览器到 Linux 主机的上传已中断' }); };
@@ -81,7 +83,17 @@
     });
   }
 
-  async function stage(files) {
+  function newBatchId() {
+    if (window.crypto && typeof window.crypto.randomUUID === 'function') {
+      return window.crypto.randomUUID();
+    }
+    return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, function (c) {
+      var r = Math.random() * 16 | 0;
+      return (c === 'x' ? r : (r & 0x3 | 0x8)).toString(16);
+    });
+  }
+
+  async function stage(files, asDirectories) {
     var status = document.createElement('span');
     status.className = 'statusbar-right';
     status.setAttribute('role', 'status');
@@ -95,11 +107,21 @@
     var bar = document.getElementById('file-statusbar');
     if (bar) bar.appendChild(status);
     var paths = [];
+    var seenRoots = new Set();
+    var batchId = asDirectories ? newBatchId() : '';
     var sent = 0;
     try {
       for (var file of files) {
-        var path = await uploadToHost(file, function (loaded) { progress.value = sent + loaded; });
-        paths.push(path);
+        var relPath = asDirectories && file.webkitRelativePath ? file.webkitRelativePath : '';
+        var data = await uploadToHost(file, function (loaded) { progress.value = sent + loaded; }, batchId, relPath);
+        if (asDirectories && data.rootDir) {
+          if (!seenRoots.has(data.rootDir)) {
+            seenRoots.add(data.rootDir);
+            paths.push(data.rootDir);
+          }
+        } else {
+          paths.push(data.path);
+        }
         sent += file.size;
       }
       return paths;
@@ -118,7 +140,25 @@
       input.onchange = function () {
         var files = Array.from(input.files);
         input.remove();
-        stage(files).then(resolve, reject);
+        stage(files, false).then(resolve, reject);
+      };
+      document.body.appendChild(input);
+      input.click();
+    });
+  }
+
+  function pickUploadDirs() {
+    return new Promise(function (resolve, reject) {
+      var input = document.createElement('input');
+      input.type = 'file';
+      input.multiple = true;
+      input.webkitdirectory = true;
+      input.hidden = true;
+      input.oncancel = function () { input.remove(); resolve([]); };
+      input.onchange = function () {
+        var files = Array.from(input.files);
+        input.remove();
+        stage(files, true).then(resolve, reject);
       };
       document.body.appendChild(input);
       input.click();
@@ -141,9 +181,13 @@
       }) || { loginPending: true };
     }
     if (method === 'dialog.pickFiles') return pickFiles();
-    if (method === 'dialog.pickDirs' || method === 'dialog.saveDir') {
-      var typed = window.prompt('服务器上的目录（绝对路径）', params.defaultPath || '');
-      return method === 'dialog.pickDirs' ? (typed ? [typed] : []) : typed;
+    if (method === 'dialog.pickDirs') {
+      if (params.purpose === 'upload') return pickUploadDirs();
+      var picked = window.prompt('服务器上的目录（绝对路径）', params.defaultPath || '');
+      return picked ? [picked] : [];
+    }
+    if (method === 'dialog.saveDir') {
+      return window.prompt('服务器上的目录（绝对路径）', params.defaultPath || '');
     }
     if (method === 'dialog.confirm') return window.confirm([params.message, params.detail].filter(Boolean).join('\n'));
     if (method === 'dialog.showInFolder' || method === 'dialog.openPath') {

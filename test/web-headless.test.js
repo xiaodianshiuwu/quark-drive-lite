@@ -101,6 +101,16 @@ test('Web server serves the desktop renderer and protects its headless RPC', { t
   assert.equal((await fetch(base + '/api/upload', {
     method: 'POST', headers: { Cookie, Origin: base, 'x-qdl-filename': 'fixture.bin' }, body: 'fixture'
   })).status, 400);
+  assert.equal((await fetch(base + '/api/upload', {
+    method: 'POST',
+    headers: {
+      Cookie,
+      Origin: base,
+      'x-qdl-batch': '11111111-1111-4111-8111-111111111111',
+      'x-qdl-relpath': encodeURIComponent('../escape.bin')
+    },
+    body: 'fixture'
+  })).status, 400);
   assert.equal((await fetch(base + '/api/file?task=missing', { headers: { Cookie } })).status, 404);
   assert.ok(!stdout.includes(key), 'startup output must not include Web access key');
 

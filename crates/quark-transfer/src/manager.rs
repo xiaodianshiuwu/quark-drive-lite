@@ -4,7 +4,8 @@ use quark_core::{Core, Error};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
+    future::Future,
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -701,6 +702,305 @@ pub(crate) fn atomic_json(path: &Path, value: &impl Serialize) -> Result<()> {
     write
 }
 
+const MAX_UPLOAD_TASKS: usize = 10_000;
+const MAX_UPLOAD_DIRS: usize = 5_000;
+const MAX_UPLOAD_DIR_DEPTH: usize = 64;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct UploadItem {
+    local_path: String,
+    rel_dir: Vec<String>,
+}
+
+#[derive(Debug, Default)]
+struct ExpandedUploadPlan {
+    files: Vec<UploadItem>,
+    dirs_to_ensure: Vec<Vec<String>>,
+    skipped_count: usize,
+}
+
+#[derive(Debug, Default)]
+struct CloudDirResolution {
+    resolved: HashMap<Vec<String>, String>,
+    created_dirs: usize,
+}
+
+fn expand_upload_sources(raw_paths: &[String]) -> Result<ExpandedUploadPlan> {
+    let mut plan = ExpandedUploadPlan::default();
+    let mut seen_dirs: HashSet<Vec<String>> = HashSet::new();
+    let mut queue: VecDeque<(PathBuf, Vec<String>, usize)> = VecDeque::new();
+
+    for raw in raw_paths {
+        let path = Path::new(raw);
+        let Some(os_name) = path.file_name() else {
+            return Err(err("UPLOAD_SOURCE_PATH", "请选择需要上传的本地文件或文件夹"));
+        };
+        if !path.is_absolute() {
+            return Err(err("UPLOAD_SOURCE_PATH", "请选择需要上传的本地文件或文件夹"));
+        }
+        match std::fs::symlink_metadata(path) {
+            Err(_) => {
+                if plan.files.len() >= MAX_UPLOAD_TASKS {
+                    return Err(err("INVALID_ARG", "一次最多上传 10000 个文件"));
+                }
+                plan.files.push(UploadItem {
+                    local_path: raw.clone(),
+                    rel_dir: Vec::new(),
+                });
+            }
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(err(
+                        "UPLOAD_SOURCE_TYPE",
+                        "暂不支持直接上传符号链接，请选择普通文件或文件夹",
+                    ));
+                }
+                if meta.is_file() {
+                    if plan.files.len() >= MAX_UPLOAD_TASKS {
+                        return Err(err("INVALID_ARG", "一次最多上传 10000 个文件"));
+                    }
+                    plan.files.push(UploadItem {
+                        local_path: raw.clone(),
+                        rel_dir: Vec::new(),
+                    });
+                } else if meta.is_dir() {
+                    let dir_name = crate::protocol::safe_name(&os_name.to_string_lossy());
+                    if dir_name.is_empty() {
+                        return Err(err("UPLOAD_SOURCE_PATH", "文件夹名称无效"));
+                    }
+                    queue.push_back((path.to_path_buf(), vec![dir_name], 1));
+                } else {
+                    return Err(err(
+                        "UPLOAD_SOURCE_TYPE",
+                        "请选择普通文件或文件夹上传，当前路径类型不支持",
+                    ));
+                }
+            }
+        }
+    }
+
+    while let Some((dir_path, rel_segments, depth)) = queue.pop_front() {
+        if seen_dirs.insert(rel_segments.clone()) {
+            if plan.dirs_to_ensure.len() >= MAX_UPLOAD_DIRS {
+                return Err(err("INVALID_ARG", "一次最多创建 5000 个文件夹"));
+            }
+            plan.dirs_to_ensure.push(rel_segments.clone());
+        }
+
+        let entries = std::fs::read_dir(&dir_path)
+            .map_err(|e| err("LOCAL_IO", format!("无法读取文件夹 {}: {e}", dir_path.display())))?;
+        let mut sorted: Vec<(String, PathBuf)> = Vec::new();
+        for entry in entries {
+            let entry = entry.map_err(|e| {
+                err("LOCAL_IO", format!("无法遍历文件夹 {}: {e}", dir_path.display()))
+            })?;
+            let child_name = entry.file_name().to_string_lossy().into_owned();
+            sorted.push((child_name, entry.path()));
+        }
+        sorted.sort_by(|a, b| a.0.cmp(&b.0));
+
+        for (raw_child_name, child_path) in sorted {
+            let Ok(child_meta) = std::fs::symlink_metadata(&child_path) else {
+                plan.skipped_count += 1;
+                continue;
+            };
+            if child_meta.file_type().is_symlink() {
+                plan.skipped_count += 1;
+                continue;
+            }
+            if child_meta.is_file() {
+                if plan.files.len() >= MAX_UPLOAD_TASKS {
+                    return Err(err("INVALID_ARG", "一次最多上传 10000 个文件"));
+                }
+                plan.files.push(UploadItem {
+                    local_path: child_path.to_string_lossy().into_owned(),
+                    rel_dir: rel_segments.clone(),
+                });
+            } else if child_meta.is_dir() {
+                if depth >= MAX_UPLOAD_DIR_DEPTH {
+                    return Err(err(
+                        "INVALID_ARG",
+                        format!("文件夹层级超过 {MAX_UPLOAD_DIR_DEPTH} 层限制"),
+                    ));
+                }
+                let child_name = crate::protocol::safe_name(&raw_child_name);
+                if child_name.is_empty() {
+                    plan.skipped_count += 1;
+                    continue;
+                }
+                let mut child_segments = rel_segments.clone();
+                child_segments.push(child_name);
+                queue.push_back((child_path, child_segments, depth + 1));
+            } else {
+                plan.skipped_count += 1;
+            }
+        }
+    }
+
+    Ok(plan)
+}
+
+async fn list_child_dirs<F, Fut>(parent_fid: &str, core_call: &mut F) -> Result<HashMap<String, String>>
+where
+    F: FnMut(&'static str, Value) -> Fut,
+    Fut: Future<Output = Result<Value>>,
+{
+    let mut dirs = HashMap::new();
+    let mut page = 1_u64;
+    loop {
+        let res = core_call(
+            "fs.list",
+            json!({
+                "pdirFid": parent_fid,
+                "page": page,
+                "size": 100,
+                "sort": "file_name:asc"
+            }),
+        )
+        .await?;
+        let Some(items) = res["items"].as_array() else {
+            break;
+        };
+        for item in items {
+            if item["dir"].as_bool() == Some(true) {
+                let fid = item["fid"].as_str().unwrap_or("");
+                let name = item["name"].as_str().unwrap_or("");
+                if !fid.is_empty() && !name.is_empty() {
+                    dirs.entry(name.to_owned()).or_insert_with(|| fid.to_owned());
+                }
+            }
+        }
+        let known_total = res["total"].as_u64().unwrap_or(0);
+        if items.is_empty() || (known_total > 0 && (page * 100) >= known_total) || items.len() < 100 {
+            break;
+        }
+        page += 1;
+    }
+    Ok(dirs)
+}
+
+async fn find_child_dir_fid<F, Fut>(
+    parent_fid: &str,
+    dir_name: &str,
+    attempts: usize,
+    core_call: &mut F,
+) -> Result<(Option<String>, HashMap<String, String>)>
+where
+    F: FnMut(&'static str, Value) -> Fut,
+    Fut: Future<Output = Result<Value>>,
+{
+    let mut last_map = HashMap::new();
+    let mut delay_ms = 150_u64;
+    for attempt in 0..attempts.max(1) {
+        if attempt > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+            delay_ms = (delay_ms * 2).min(600);
+        }
+        let map = list_child_dirs(parent_fid, core_call).await?;
+        if let Some(fid) = map.get(dir_name) {
+            return Ok((Some(fid.clone()), map));
+        }
+        last_map = map;
+    }
+    Ok((None, last_map))
+}
+
+async fn ensure_cloud_upload_dirs<F, Fut, C>(
+    base_pdir_fid: &str,
+    dirs_to_ensure: &[Vec<String>],
+    mut check_session: C,
+    mut core_call: F,
+) -> Result<CloudDirResolution>
+where
+    F: FnMut(&'static str, Value) -> Fut,
+    Fut: Future<Output = Result<Value>>,
+    C: FnMut() -> Result<()>,
+{
+    let mut out = CloudDirResolution::default();
+    out.resolved.insert(Vec::new(), base_pdir_fid.to_owned());
+    if dirs_to_ensure.is_empty() {
+        return Ok(out);
+    }
+
+    let mut existing_children: HashMap<String, HashMap<String, String>> = HashMap::new();
+    for rel_segments in dirs_to_ensure {
+        check_session()?;
+        let parent_segments = &rel_segments[..rel_segments.len() - 1];
+        let dir_name = rel_segments.last().expect("non-empty dir segments");
+        let parent_fid = out
+            .resolved
+            .get(parent_segments)
+            .cloned()
+            .ok_or_else(|| err("STORAGE", "云端父目录解析失败"))?;
+
+        if !existing_children.contains_key(&parent_fid) {
+            let children = list_child_dirs(&parent_fid, &mut core_call).await?;
+            existing_children.insert(parent_fid.clone(), children);
+        }
+
+        if let Some(existing_fid) = existing_children
+            .get(&parent_fid)
+            .and_then(|children| children.get(dir_name))
+            .cloned()
+        {
+            out.resolved.insert(rel_segments.clone(), existing_fid);
+            continue;
+        }
+
+        let mkdir_res = core_call(
+            "fs.mkdir",
+            json!({ "pdirFid": parent_fid, "name": dir_name }),
+        )
+        .await;
+
+        let child_fid = match mkdir_res {
+            Ok(res) => {
+                if let Some(fid) = res["fid"].as_str().filter(|s| !s.is_empty()) {
+                    fid.to_owned()
+                } else {
+                    if res["done"].as_bool() != Some(true) {
+                        if let Some(task_id) = res["taskId"].as_str().filter(|s| !s.is_empty()) {
+                            let _ = core_call(
+                                "fs.waitTask",
+                                json!({ "taskIds": [task_id], "timeout": 30000, "interval": 400 }),
+                            )
+                            .await;
+                        }
+                    }
+                    let (found, refreshed) =
+                        find_child_dir_fid(&parent_fid, dir_name, 4, &mut core_call).await?;
+                    existing_children.insert(parent_fid.clone(), refreshed);
+                    found.ok_or_else(|| {
+                        err("STORAGE", format!("已在云端提交创建「{dir_name}」，但暂未获取到目录标识，请稍后重试"))
+                    })?
+                }
+            }
+            Err(e) => {
+                if matches!(e.code.as_str(), "NEED_LOGIN" | "ABORTED") {
+                    return Err(e);
+                }
+                let (found, refreshed) =
+                    find_child_dir_fid(&parent_fid, dir_name, 2, &mut core_call).await?;
+                existing_children.insert(parent_fid.clone(), refreshed);
+                match found {
+                    Some(fid) => fid,
+                    None => return Err(e),
+                }
+            }
+        };
+
+        out.created_dirs += 1;
+        existing_children
+            .entry(parent_fid)
+            .or_default()
+            .insert(dir_name.clone(), child_fid.clone());
+        existing_children.entry(child_fid.clone()).or_default();
+        out.resolved.insert(rel_segments.clone(), child_fid);
+    }
+
+    Ok(out)
+}
+
 impl TransferManager {
     pub fn open(core: Core) -> Result<Self> {
         let path = core.profile_dir().join("transfer-tasks.json");
@@ -1277,7 +1577,7 @@ impl TransferManager {
                 let items = params[key]
                     .as_array()
                     .ok_or_else(|| err("INVALID_ARG", "缺少传输文件列表"))?;
-                if items.len() > 10000 {
+                if items.len() > MAX_UPLOAD_TASKS {
                     return Err(err("INVALID_ARG", "一次最多创建 10000 个任务"));
                 }
                 let settings = self.inner.core.settings();
@@ -1286,97 +1586,161 @@ impl TransferManager {
                     .as_u64()
                     .map(|v| if v == 0 { 0 } else { v.clamp(16 * 1024, 1_099_511_627_776) })
                     .unwrap_or(0);
+                let detailed = params["detailed"].as_bool() == Some(true);
+                let expected_gen = params["_expectedSessionGeneration"].as_u64();
+
                 let mut additions = Vec::new();
-                for (index, item) in items.iter().enumerate() {
-                    let value = item
+                let mut created_dirs = 0_usize;
+                let mut total_dirs = 0_usize;
+                let mut skipped_count = 0_usize;
+
+                if upload {
+                    let mut raw_paths = Vec::with_capacity(items.len());
+                    for item in items {
+                        let value = item
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                            .ok_or_else(|| err("INVALID_ARG", "文件参数无效"))?;
+                        raw_paths.push(value.to_owned());
+                    }
+                    let plan = tokio::task::spawn_blocking(move || expand_upload_sources(&raw_paths))
+                        .await
+                        .map_err(|e| err("LOCAL_IO", format!("扫描本地上传目录失败：{e}")))??;
+                    total_dirs = plan.dirs_to_ensure.len();
+                    skipped_count = plan.skipped_count;
+
+                    let base_pdir_fid = params["pdirFid"]
                         .as_str()
                         .filter(|s| !s.is_empty())
-                        .ok_or_else(|| err("INVALID_ARG", "文件参数无效"))?;
-                    if upload {
-                        let path = Path::new(value);
-                        if !path.is_absolute() || path.file_name().is_none() {
-                            return Err(err("UPLOAD_SOURCE_PATH", "请选择需要上传的本地文件"));
-                        }
-                        if std::fs::metadata(path).is_ok_and(|meta| !meta.is_file()) {
-                            return Err(err("UPLOAD_SOURCE_TYPE", "请选择普通文件上传，当前路径不是普通文件"));
-                        }
-                    }
-                    let ts = now();
-                    let id = Uuid::new_v4().to_string();
-                    let base_local_dir = params["localDir"]
-                        .as_str()
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or(default_dl_dir.as_str())
-                        .to_string();
-                    if !upload && !Path::new(&base_local_dir).is_absolute() {
-                        return Err(err("INVALID_ARG", "请选择下载目录"));
-                    }
-                    let local_dir = if upload {
-                        String::new()
-                    } else {
-                        let rel_entry = &params["relDirs"][index];
-                        let segments: Vec<String> = if let Some(arr) = rel_entry.as_array() {
-                            arr.iter()
-                                .filter_map(|v| v.as_str())
-                                .map(|s| s.to_owned())
-                                .collect()
-                        } else if let Some(s) = rel_entry.as_str() {
-                            s.split(['/', '\\'])
-                                .filter(|part| !part.trim().is_empty())
-                                .map(|part| part.to_owned())
-                                .collect()
-                        } else {
-                            Vec::new()
-                        };
-                        if segments.is_empty() {
-                            base_local_dir
-                        } else {
-                            crate::protocol::join_safe_rel_dir(
-                                Path::new(&base_local_dir),
-                                &segments,
-                            )?
-                            .to_string_lossy()
-                            .into_owned()
-                        }
-                    };
-                    let name = if upload {
-                        Path::new(value)
+                        .unwrap_or("0")
+                        .to_owned();
+                    let core = self.inner.core.clone();
+                    let dir_resolution = ensure_cloud_upload_dirs(
+                        &base_pdir_fid,
+                        &plan.dirs_to_ensure,
+                        || {
+                            if let Some(g) = expected_gen {
+                                core.ensure_session(g)?;
+                            }
+                            Ok(())
+                        },
+                        |m, p| {
+                            let core = core.clone();
+                            async move { core.call(m, p).await }
+                        },
+                    )
+                    .await?;
+                    created_dirs = dir_resolution.created_dirs;
+
+                    for entry in plan.files {
+                        let target_fid = dir_resolution
+                            .resolved
+                            .get(&entry.rel_dir)
+                            .cloned()
+                            .unwrap_or_else(|| base_pdir_fid.clone());
+                        let ts = now();
+                        let id = Uuid::new_v4().to_string();
+                        let name = Path::new(&entry.local_path)
                             .file_name()
                             .unwrap_or_default()
                             .to_string_lossy()
-                            .into_owned()
-                    } else {
-                        crate::protocol::safe_name(params["names"][index].as_str().unwrap_or(value))
-                    };
-                    additions.push(Task {
-                        id,
-                        kind: if upload { "upload" } else { "download" }.into(),
-                        name,
-                        size: 0,
-                        transferred: 0,
-                        status: "pending".into(),
-                        attempts: 0,
-                        created_at: ts,
-                        updated_at: ts,
-                        local_path: if upload { Some(value.into()) } else { None },
-                        local_dir: if upload { None } else { Some(local_dir) },
-                        fid: if upload { None } else { Some(value.into()) },
-                        pdir_fid: if upload {
-                            Some(params["pdirFid"].as_str().unwrap_or("0").into())
-                        } else {
-                            None
-                        },
-                        error: None,
-                        error_code: None,
-                        speed: 0,
-                        eta: -1,
-                        checkpoint: json!({}),
-                        account_key: Some(account_key.clone()),
-                        rate_limit_bps: rate_limit,
-                        sample: None,
-                        view_revision: 0,
-                        persistence_warning: false,
-                    });
+                            .into_owned();
+                        additions.push(Task {
+                            id,
+                            kind: "upload".into(),
+                            name,
+                            size: 0,
+                            transferred: 0,
+                            status: "pending".into(),
+                            attempts: 0,
+                            created_at: ts,
+                            updated_at: ts,
+                            local_path: Some(entry.local_path),
+                            local_dir: None,
+                            fid: None,
+                            pdir_fid: Some(target_fid),
+                            error: None,
+                            error_code: None,
+                            speed: 0,
+                            eta: -1,
+                            checkpoint: json!({}),
+                            account_key: Some(account_key.clone()),
+                            rate_limit_bps: rate_limit,
+                            sample: None,
+                            view_revision: 0,
+                            persistence_warning: false,
+                        });
+                    }
+                } else {
+                    for (index, item) in items.iter().enumerate() {
+                        let value = item
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                            .ok_or_else(|| err("INVALID_ARG", "文件参数无效"))?;
+                        let ts = now();
+                        let id = Uuid::new_v4().to_string();
+                        let base_local_dir = params["localDir"]
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(default_dl_dir.as_str())
+                            .to_string();
+                        if !Path::new(&base_local_dir).is_absolute() {
+                            return Err(err("INVALID_ARG", "请选择下载目录"));
+                        }
+                        let local_dir = {
+                            let rel_entry = &params["relDirs"][index];
+                            let segments: Vec<String> = if let Some(arr) = rel_entry.as_array() {
+                                arr.iter()
+                                    .filter_map(|v| v.as_str())
+                                    .map(|s| s.to_owned())
+                                    .collect()
+                            } else if let Some(s) = rel_entry.as_str() {
+                                s.split(['/', '\\'])
+                                    .filter(|part| !part.trim().is_empty())
+                                    .map(|part| part.to_owned())
+                                    .collect()
+                            } else {
+                                Vec::new()
+                            };
+                            if segments.is_empty() {
+                                base_local_dir
+                            } else {
+                                crate::protocol::join_safe_rel_dir(
+                                    Path::new(&base_local_dir),
+                                    &segments,
+                                )?
+                                .to_string_lossy()
+                                .into_owned()
+                            }
+                        };
+                        let name =
+                            crate::protocol::safe_name(params["names"][index].as_str().unwrap_or(value));
+                        additions.push(Task {
+                            id,
+                            kind: "download".into(),
+                            name,
+                            size: 0,
+                            transferred: 0,
+                            status: "pending".into(),
+                            attempts: 0,
+                            created_at: ts,
+                            updated_at: ts,
+                            local_path: None,
+                            local_dir: Some(local_dir),
+                            fid: Some(value.into()),
+                            pdir_fid: None,
+                            error: None,
+                            error_code: None,
+                            speed: 0,
+                            eta: -1,
+                            checkpoint: json!({}),
+                            account_key: Some(account_key.clone()),
+                            rate_limit_bps: rate_limit,
+                            sample: None,
+                            view_revision: 0,
+                            persistence_warning: false,
+                        });
+                    }
                 }
                 let ids: Vec<_> = additions.iter().map(|t| t.id.clone()).collect();
                 if !additions.is_empty() {
@@ -1395,7 +1759,17 @@ impl TransferManager {
                     self.inner.changed.notify_waiters();
                     self.notify_scheduler();
                 }
-                Ok(json!(ids))
+                if upload && detailed {
+                    Ok(json!({
+                        "taskIds": ids,
+                        "createdDirs": created_dirs,
+                        "totalDirs": total_dirs,
+                        "fileCount": ids.len(),
+                        "skippedCount": skipped_count
+                    }))
+                } else {
+                    Ok(json!(ids))
+                }
             }
             "transfer.pause" | "transfer.cancel" => {
                 let id = param_id(&params)?;
@@ -2164,5 +2538,115 @@ mod tests {
 
         // wait_change returns immediately when seen revision is behind current revision
         assert_eq!(manager.wait_change(rev0).await, manager.revision());
+    }
+
+    #[test]
+    fn expand_upload_sources_walks_nested_and_empty_dirs_and_skips_symlinks() {
+        let temp = tempfile::tempdir().unwrap();
+        let top_file = temp.path().join("loose.txt");
+        let folder = temp.path().join("Photos");
+        let sub = folder.join("2026");
+        let empty = folder.join("EmptySub");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(&empty).unwrap();
+        std::fs::write(&top_file, b"top").unwrap();
+        std::fs::write(folder.join("cover.jpg"), b"cover").unwrap();
+        std::fs::write(sub.join("trip.png"), b"trip").unwrap();
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&top_file, folder.join("link-inside.txt")).unwrap();
+        }
+
+        let plan = expand_upload_sources(&[
+            top_file.to_string_lossy().into_owned(),
+            folder.to_string_lossy().into_owned(),
+        ])
+        .unwrap();
+
+        assert_eq!(
+            plan.dirs_to_ensure,
+            vec![
+                vec!["Photos".to_string()],
+                vec!["Photos".to_string(), "2026".to_string()],
+                vec!["Photos".to_string(), "EmptySub".to_string()],
+            ]
+        );
+        assert_eq!(plan.files.len(), 3);
+        assert_eq!(plan.files[0].rel_dir, Vec::<String>::new());
+        assert_eq!(plan.files[1].rel_dir, vec!["Photos".to_string()]);
+        assert_eq!(
+            plan.files[2].rel_dir,
+            vec!["Photos".to_string(), "2026".to_string()]
+        );
+        #[cfg(unix)]
+        {
+            assert_eq!(plan.skipped_count, 1);
+            let sym_root = temp.path().join("sym-root");
+            std::os::unix::fs::symlink(&folder, &sym_root).unwrap();
+            let err = expand_upload_sources(&[sym_root.to_string_lossy().into_owned()]).unwrap_err();
+            assert_eq!(err.code, "UPLOAD_SOURCE_TYPE");
+        }
+    }
+
+    #[tokio::test]
+    async fn ensure_cloud_upload_dirs_merges_existing_and_creates_missing_tree() {
+        let calls: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
+        let dirs = vec![
+            vec!["Photos".to_string()],
+            vec!["Photos".to_string(), "2026".to_string()],
+            vec!["Photos".to_string(), "EmptySub".to_string()],
+        ];
+        let resolution = ensure_cloud_upload_dirs(
+            "root-0",
+            &dirs,
+            || Ok(()),
+            |method, params| {
+                let calls = calls.clone();
+                async move {
+                    calls.lock().unwrap().push((method.to_string(), params.clone()));
+                    match method {
+                        "fs.list" => {
+                            let pdir = params["pdirFid"].as_str().unwrap_or("");
+                            let items = match pdir {
+                                "root-0" => vec![json!({"fid":"fid-photos","name":"Photos","dir":true})],
+                                "fid-photos" => vec![json!({"fid":"fid-other","name":"Other","dir":true})],
+                                _ => vec![],
+                            };
+                            Ok(json!({ "items": items, "total": items.len() }))
+                        }
+                        "fs.mkdir" => {
+                            let name = params["name"].as_str().unwrap();
+                            Ok(json!({ "done": true, "fid": format!("fid-{name}") }))
+                        }
+                        _ => unreachable!("unexpected core call {method}"),
+                    }
+                }
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(resolution.created_dirs, 2);
+        assert_eq!(resolution.resolved.get(&vec!["Photos".to_string()]).unwrap(), "fid-photos");
+        assert_eq!(
+            resolution.resolved.get(&vec!["Photos".to_string(), "2026".to_string()]).unwrap(),
+            "fid-2026"
+        );
+        assert_eq!(
+            resolution.resolved.get(&vec!["Photos".to_string(), "EmptySub".to_string()]).unwrap(),
+            "fid-EmptySub"
+        );
+        let recorded = calls.lock().unwrap();
+        assert_eq!(
+            recorded.iter().filter(|(m, _)| m == "fs.mkdir").count(),
+            2,
+            "existing Photos dir must be merged, only missing subdirs created"
+        );
+        assert_eq!(
+            recorded.iter().filter(|(m, _)| m == "fs.list").count(),
+            2,
+            "newly created subdirs must not trigger redundant fs.list calls"
+        );
     }
 }

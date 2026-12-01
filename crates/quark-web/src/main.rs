@@ -363,7 +363,14 @@ async fn route(state: Arc<State>, request: Request<Incoming>) -> Reply {
             }
         }
         (&Method::POST, "/api/upload") => match upload(&state, request).await {
-            Ok(path) => reply(StatusCode::OK, json!({"path":path})),
+            Ok((path, root_dir)) => reply(
+                StatusCode::OK,
+                if let Some(root_dir) = root_dir {
+                    json!({ "path": path, "rootDir": root_dir })
+                } else {
+                    json!({ "path": path })
+                },
+            ),
             Err(error) => reply(StatusCode::BAD_REQUEST, json!({"error":error})),
         },
         (&Method::GET, "/api/events") => {
@@ -469,16 +476,45 @@ impl State {
                 let mut result = self.transfers.remove_records(&params, method == "transfer.remove").await?;
                 for source in std::mem::take(&mut result.unreferenced_uploads) {
                     let path = Path::new(&source);
-                    let Some(dir) = path.parent().filter(|dir| {
-                        dir.parent() == Some(&self.uploads)
-                            && dir.file_name().and_then(|name| name.to_str())
-                                .is_some_and(|name| uuid::Uuid::parse_str(name).is_ok())
-                    }) else { continue; };
-                    if !tokio::fs::symlink_metadata(dir).await.is_ok_and(|meta| meta.is_dir()) {
+                    let Ok(rel) = path.strip_prefix(&self.uploads) else {
+                        continue;
+                    };
+                    let mut comps = rel.components();
+                    let Some(std::path::Component::Normal(batch_os)) = comps.next() else {
+                        continue;
+                    };
+                    let Some(batch_name) = batch_os.to_str() else {
+                        continue;
+                    };
+                    if uuid::Uuid::parse_str(batch_name).is_err() || comps.clone().next().is_none() {
+                        continue;
+                    }
+                    if !comps.all(|c| matches!(c, std::path::Component::Normal(_))) {
+                        continue;
+                    }
+                    let batch_dir = self.uploads.join(batch_name);
+                    if !tokio::fs::symlink_metadata(&batch_dir)
+                        .await
+                        .is_ok_and(|meta| meta.is_dir())
+                    {
                         continue;
                     }
                     match tokio::fs::remove_file(path).await {
-                        Ok(()) => { let _ = tokio::fs::remove_dir(dir).await; }
+                        Ok(()) => {
+                            let mut cur = path.parent();
+                            while let Some(dir) = cur {
+                                if !dir.starts_with(&batch_dir) {
+                                    break;
+                                }
+                                if tokio::fs::remove_dir(dir).await.is_err() {
+                                    break;
+                                }
+                                if dir == batch_dir {
+                                    break;
+                                }
+                                cur = dir.parent();
+                            }
+                        }
                         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                         Err(_) => result.cleanup_failed += 1,
                     }
@@ -548,26 +584,82 @@ impl State {
     }
 }
 
-async fn upload(state: &State, request: Request<Incoming>) -> quark_core::Result<PathBuf> {
+fn valid_upload_segment(segment: &str) -> bool {
+    !segment.is_empty()
+        && segment != "."
+        && segment != ".."
+        && !segment
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '/' | '\\'))
+}
+
+async fn upload(
+    state: &State,
+    request: Request<Incoming>,
+) -> quark_core::Result<(PathBuf, Option<PathBuf>)> {
     let error = |e: io::Error| Error::new("LOCAL_IO", e.to_string());
-    let name = request
+    let batch_id = match request.headers().get("x-qdl-batch") {
+        Some(raw) => {
+            let text = raw
+                .to_str()
+                .ok()
+                .map(str::trim)
+                .filter(|s| uuid::Uuid::parse_str(s).is_ok())
+                .ok_or_else(|| Error::new("INVALID_ARG", "上传批次标识无效"))?;
+            text.to_owned()
+        }
+        None => uuid::Uuid::new_v4().to_string(),
+    };
+    let rel_segments: Option<Vec<String>> = match request.headers().get("x-qdl-relpath") {
+        Some(raw) => {
+            let decoded = raw
+                .to_str()
+                .ok()
+                .and_then(|v| percent_encoding::percent_decode_str(v).decode_utf8().ok())
+                .ok_or_else(|| Error::new("INVALID_ARG", "相对路径无效"))?;
+            if decoded.contains('\\') || decoded.starts_with('/') || decoded.ends_with('/') {
+                return Err(Error::new("INVALID_ARG", "相对路径无效"));
+            }
+            let parts: Vec<String> = decoded.split('/').map(|s| s.to_owned()).collect();
+            if parts.len() < 2
+                || parts.len() > 64
+                || parts.iter().any(|part| !valid_upload_segment(part))
+            {
+                return Err(Error::new("INVALID_ARG", "相对路径无效"));
+            }
+            Some(parts)
+        }
+        None => None,
+    };
+    let fallback_name = request
         .headers()
         .get("x-qdl-filename")
         .and_then(|v| v.to_str().ok())
         .and_then(|v| percent_encoding::percent_decode_str(v).decode_utf8().ok())
-        .filter(|v| {
-            !v.is_empty()
-                && v != "."
-                && v != ".."
-                && !v.chars().any(|c| c.is_control() || matches!(c, '/' | '\\'))
-        })
-        .ok_or_else(|| Error::new("INVALID_ARG", "文件名无效"))?;
+        .map(|v| v.into_owned())
+        .filter(|v| valid_upload_segment(v));
+    if rel_segments.is_none() && fallback_name.is_none() {
+        return Err(Error::new("INVALID_ARG", "文件名无效"));
+    }
     if state.core.account_key().is_none() {
         return Err(Error::new("NEED_LOGIN", "请先登录夸克"));
     }
-    let dir = state.uploads.join(uuid::Uuid::new_v4().to_string());
-    tokio::fs::create_dir(&dir).await.map_err(error)?;
-    let path = dir.join(name.as_ref());
+    let dir = state.uploads.join(&batch_id);
+    tokio::fs::create_dir_all(&dir).await.map_err(error)?;
+    let (path, root_dir) = if let Some(parts) = rel_segments {
+        let root_dir = dir.join(&parts[0]);
+        let mut target = dir.clone();
+        for seg in &parts[..parts.len() - 1] {
+            target.push(seg);
+        }
+        tokio::fs::create_dir_all(&target).await.map_err(error)?;
+        (target.join(&parts[parts.len() - 1]), Some(root_dir))
+    } else {
+        (
+            dir.join(fallback_name.as_deref().expect("checked above")),
+            None,
+        )
+    };
     let result = async {
         let output = private_options()
             .write(true)
@@ -587,10 +679,19 @@ async fn upload(state: &State, request: Request<Incoming>) -> quark_core::Result
     .await;
     if let Err(e) = result {
         let _ = tokio::fs::remove_file(&path).await;
-        let _ = tokio::fs::remove_dir(&dir).await;
+        let mut cur = path.parent();
+        while let Some(parent) = cur {
+            if !parent.starts_with(&dir) || tokio::fs::remove_dir(parent).await.is_err() {
+                break;
+            }
+            if parent == dir {
+                break;
+            }
+            cur = parent.parent();
+        }
         return Err(e);
     }
-    Ok(path)
+    Ok((path, root_dir))
 }
 
 async fn download(state: &State, query: &str) -> Reply {

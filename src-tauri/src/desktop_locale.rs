@@ -88,6 +88,15 @@ mod tests {
     }
 }
 
+pub fn pick_dirs_title(params: &serde_json::Value) -> &'static str {
+    let key = if params["purpose"].as_str() == Some("upload") {
+        "pick_upload_dirs"
+    } else {
+        "pick_dirs"
+    };
+    text(key)
+}
+
 pub fn directory_picker_title(params: &serde_json::Value) -> &'static str {
     let key = if params["purpose"].as_str() == Some("profile") {
         "pick_dirs"

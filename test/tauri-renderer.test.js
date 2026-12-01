@@ -492,13 +492,20 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
           }
           case 'transfer.upload': case 'transfer.download': {
             const upload=request.method==='transfer.upload';
+            if (upload && typeof fixture.onUpload === 'function') {
+              return fixture.onUpload(p, emitTasks);
+            }
             const paths=upload?p.localPaths:p.fids;
             const ids=paths.map((value,i) => {
               const id='task-'+(++fixture.serial);
               fixture.tasks.push({id,kind:upload?'upload':'download',name:upload?value.split('/').pop():p.names[i],status:'running',size:100,transferred:25,speed:1,eta:75,localPath:upload?value:'/fixture/'+p.names[i],localDir:'/fixture'});
               return id;
             });
-            emitTasks();return ids;
+            emitTasks();
+            if (upload && p.detailed) {
+              return { taskIds: ids, createdDirs: 0, totalDirs: 0, fileCount: ids.length, skippedCount: 0 };
+            }
+            return ids;
           }
           case 'transfer.pause': case 'transfer.resume': case 'transfer.retry': case 'transfer.cancel': {
             fixture.tasks.find(task=>task.id===p.id).status=({'transfer.pause':'paused','transfer.resume':'running','transfer.retry':'running','transfer.cancel':'canceled'})[request.method];
@@ -771,10 +778,20 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
     await until('QKUI.state.loadedOnce && !QKUI.state.loading', 'upload target loaded');
     await click('#btn-upload');
     await until('QKUI.state.transfers.length===1 && QKUI.state.view==="transfers"', 'picker upload task');
-    assert.deepEqual(await evaluate('__fixtureCalls.find(call=>call.method==="transfer.upload").params'), { localPaths: ['/fixture/local-upload.bin'], pdirFid: '0' });
+    assert.deepEqual(await evaluate('__fixtureCalls.find(call=>call.method==="transfer.upload").params'), { localPaths: ['/fixture/local-upload.bin'], pdirFid: '0', detailed: true });
     await evaluate('QKUI.setView("files");__fixtureEmit("tauri://drag-drop",{paths:["/fixture/dropped.bin"]})');
     await until('QKUI.state.transfers.length===2', 'native drop upload task');
-    assert.deepEqual(await evaluate('__fixtureCalls.filter(call=>call.method==="transfer.upload")[1].params'), { localPaths: ['/fixture/dropped.bin'], pdirFid: '0' });
+    assert.deepEqual(await evaluate('__fixtureCalls.filter(call=>call.method==="transfer.upload")[1].params'), { localPaths: ['/fixture/dropped.bin'], pdirFid: '0', detailed: true });
+
+    await evaluate('QKUI.setView("files");__fixture.onUpload=(p)=>({taskIds:["dir-task-1"],createdDirs:2,totalDirs:2,fileCount:1,skippedCount:0})');
+    await click('#btn-upload-dir');
+    await until('__fixtureCalls.some(call=>call.method==="dialog.pickDirs" && call.params?.purpose==="upload")', 'folder picker dialog');
+    assert.deepEqual(await evaluate('__fixtureCalls.filter(call=>call.method==="transfer.upload")[2].params'), { localPaths: ['/fixture/local-backup'], pdirFid: '0', detailed: true });
+
+    await evaluate('QKUI.setView("files");__fixture.onUpload=()=>({taskIds:[],createdDirs:1,totalDirs:1,fileCount:0,skippedCount:0});__fixtureEmit("tauri://drag-drop",{paths:["/fixture/empty-folder"]})');
+    await until('Array.from(document.querySelectorAll(".toast-msg")).some(n=>n.textContent.includes("空文件夹"))', 'empty folder upload toast');
+    assert.equal(await evaluate('QKUI.state.view'), 'files');
+    await evaluate('delete __fixture.onUpload');
   });
 
   await t.test('a pushed task snapshot wins over an older in-flight task listing', async () => {

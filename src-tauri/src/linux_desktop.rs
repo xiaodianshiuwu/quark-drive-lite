@@ -78,7 +78,7 @@ async fn show_dialog(
             true,
         ),
         "dialog.pickDirs" => (
-            desktop_locale::text("pick_dirs"),
+            desktop_locale::pick_dirs_title(&params),
             gtk::FileChooserAction::SelectFolder,
             true,
         ),

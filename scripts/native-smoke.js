@@ -22,6 +22,9 @@ child.on('exit', (code) => {
     const result = JSON.parse(fs.readFileSync(report, 'utf8'));
     const passed = result.checks.filter(c => c.ok).length;
     console.log(`Native WebView: ${passed}/${result.checks.length}. Report: ${report}`);
+    if (passed < result.checks.length) {
+      console.error('Failed checks:', JSON.stringify(result.checks.filter(c => !c.ok)));
+    }
     process.exitCode = code === 0 && result.passed && result.checks.length >= 12 ? 0 : 1;
   } catch (error) { process.stderr.write(error.message + '\n'); process.exitCode = 1; }
   fs.rmSync(profile, { recursive: true, force: true });

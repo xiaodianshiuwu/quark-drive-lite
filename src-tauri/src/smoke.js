@@ -2,22 +2,6 @@
   const checks = [], check = (name, ok) => checks.push({name, ok: !!ok});
   let linuxRuntime;
   try {
-    const readyBy = Date.now() + 25000;
-    while (!window.qk || !document.getElementById('tut-btn-skip')) {
-      if (Date.now() >= readyBy) throw new Error('初次启动界面未就绪');
-      await new Promise(resolve => setTimeout(resolve, 50));
-    }
-    check('bundled interface', document.querySelector('.brand-text')?.textContent.includes('夸克网盘'));
-    check('native bridge', !!window.qk && !!window.__TAURI__);
-    check('cold startup timing available', performance.getEntriesByName('qdl-ui-ready', 'mark').length === 1);
-    check('quit action available', !!document.getElementById('btn-quit') && typeof window.qk.app.quit === 'function');
-    check('visible interface', document.querySelector('.sidebar')?.getBoundingClientRect().width > 100 && document.querySelector('.topbar')?.getBoundingClientRect().height > 0);
-    const settings = await window.qk.settings.get();
-    check('Rust settings command', typeof settings.downloadDir === 'string');
-    check('AI Beta defaults off', settings.aiBetaEnabled === false);
-    check('askDownloadDir defaults off', settings.askDownloadDir === false);
-    check('AI entries hidden when Beta off', document.getElementById('nav-chat')?.hidden === true && document.getElementById('agent-card')?.hidden === true);
-    check('backup view removed', !document.querySelector('[data-view="backup"]') && !document.getElementById('view-backup'));
     const waitFor = async (fn, ms = 5000) => {
       const end = Date.now() + ms;
       while (Date.now() < end) {
@@ -27,6 +11,22 @@
       }
       return await fn();
     };
+    const readyBy = Date.now() + 25000;
+    while (!window.qk || !document.getElementById('tut-btn-skip')) {
+      if (Date.now() >= readyBy) throw new Error('初次启动界面未就绪');
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
+    check('bundled interface', document.querySelector('.brand-text')?.textContent.includes('夸克网盘'));
+    check('native bridge', !!window.qk && !!window.__TAURI__);
+    check('cold startup timing available', (await waitFor(() => performance.getEntriesByName('qdl-ui-ready', 'mark').length === 1, 5000)) === true);
+    check('quit action available', !!document.getElementById('btn-quit') && typeof window.qk.app.quit === 'function');
+    check('visible interface', document.querySelector('.sidebar')?.getBoundingClientRect().width > 100 && document.querySelector('.topbar')?.getBoundingClientRect().height > 0);
+    const settings = await window.qk.settings.get();
+    check('Rust settings command', typeof settings.downloadDir === 'string');
+    check('AI Beta defaults off', settings.aiBetaEnabled === false);
+    check('askDownloadDir defaults off', settings.askDownloadDir === false);
+    check('AI entries hidden when Beta off', document.getElementById('nav-chat')?.hidden === true && document.getElementById('agent-card')?.hidden === true);
+    check('backup view removed', !document.querySelector('[data-view="backup"]') && !document.getElementById('view-backup'));
     const tutSkip = document.getElementById('tut-btn-skip');
     check('first-launch onboarding tutorial shown with skip action', !!tutSkip);
     if (tutSkip) { tutSkip.click(); }
@@ -47,8 +47,8 @@
       const fbHidden = await waitFor(() => document.getElementById('nav-feedback')?.hidden === true, 3000);
       check('Public AGPL offline build hides server opt-in modal and feedback nav', !document.getElementById('optin-btn-decline') && fbHidden === true);
     }
-    const afterSettings = await window.qk.settings.get();
-    check('tutorialSeen persisted after skip', afterSettings && afterSettings.tutorialSeen === true);
+    const tutorialPersisted = await waitFor(async () => (await window.qk.settings.get())?.tutorialSeen === true, 5000);
+    check('tutorialSeen persisted after skip', tutorialPersisted === true);
     const hubCfg = await window.qk.hub.config();
     if (hubAvailable) {
       if (window.qk.platform === 'linux') {

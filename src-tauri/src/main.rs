@@ -1341,7 +1341,7 @@ async fn platform_dialog(
             .iter()
             .map(|h| h.path().to_string_lossy().to_string())
             .collect::<Vec<_>>())),
-        "dialog.pickDirs" => Ok(json!(picker(native_text("pick_dirs"))
+        "dialog.pickDirs" => Ok(json!(picker(desktop_locale::pick_dirs_title(&params))
             .pick_folders()
             .await
             .unwrap_or_default()

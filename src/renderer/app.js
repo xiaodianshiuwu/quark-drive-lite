@@ -1642,7 +1642,7 @@
 
   function setTopbarForView() {
     var filesView = state.view === 'files';
-    [el.directoryNav, el.searchBox, el.btnMkdir, el.btnUpload, el.btnRefresh].forEach(function (n) {
+    [el.directoryNav, el.searchBox, el.btnMkdir, el.btnUpload, el.btnUploadDir, el.btnRefresh].forEach(function (n) {
       if (n) n.hidden = !filesView;
     });
   }
@@ -2447,7 +2447,7 @@
     } else {
       box.appendChild(h('div', 'empty-sub', state.mode === 'search'
         ? '换个关键词试试，或点击「返回目录」恢复浏览。'
-        : '把文件拖拽到窗口，或点击下方快捷操作开始使用。'));
+        : '把文件或文件夹拖拽到窗口，或点击下方快捷操作开始使用。'));
       if (state.mode === 'browse') {
         var emptyBtns = h('div', 'empty-actions');
         emptyBtns.style.display = 'inline-flex';
@@ -2456,10 +2456,14 @@
         var upBtn = h('button', 'btn btn-sm btn-primary', '上传文件');
         upBtn.type = 'button';
         upBtn.addEventListener('click', onUploadClick);
+        var upDirBtn = h('button', 'btn btn-sm', '上传文件夹');
+        upDirBtn.type = 'button';
+        upDirBtn.addEventListener('click', onUploadDirClick);
         var mkBtn = h('button', 'btn btn-sm', '新建文件夹');
         mkBtn.type = 'button';
         mkBtn.addEventListener('click', onMkdirClick);
         emptyBtns.appendChild(upBtn);
+        emptyBtns.appendChild(upDirBtn);
         emptyBtns.appendChild(mkBtn);
         box.appendChild(emptyBtns);
       }
@@ -4441,13 +4445,34 @@
       toast('warn', '搜索状态下请先返回浏览目录再上传');
       return;
     }
+    var originFid = state.fid;
     try {
-      var ids = await API.transfer.upload({ localPaths: paths, pdirFid: state.fid });
-      invalidateDirCache(state.fid);
-      var n = Array.isArray(ids) ? ids.length : paths.length;
-      toast('ok', '已加入上传队列：' + n + ' 个文件，上传到「' + currentDirName() + '」');
-      refreshTransfers();
-      setView('transfers');
+      var res = await API.transfer.upload({ localPaths: paths, pdirFid: originFid, detailed: true });
+      invalidateDirCache(originFid);
+      var isObj = res && !Array.isArray(res) && typeof res === 'object';
+      var taskIds = Array.isArray(res) ? res : (Array.isArray(res && res.taskIds) ? res.taskIds : []);
+      var fileCount = isObj && typeof res.fileCount === 'number' ? res.fileCount : (Array.isArray(res) ? taskIds.length : paths.length);
+      var totalDirs = isObj && typeof res.totalDirs === 'number' ? res.totalDirs : 0;
+      var skippedCount = isObj && typeof res.skippedCount === 'number' ? res.skippedCount : 0;
+      if (fileCount > 0) {
+        var msg = totalDirs > 0
+          ? ('已加入上传队列：' + fileCount + ' 个文件（' + totalDirs + ' 个文件夹），上传到「' + currentDirName() + '」')
+          : ('已加入上传队列：' + fileCount + ' 个文件，上传到「' + currentDirName() + '」');
+        toast('ok', msg);
+        if (skippedCount > 0) {
+          toast('warn', '已跳过 ' + skippedCount + ' 个符号链接或特殊项目');
+        }
+        refreshTransfers();
+        setView('transfers');
+      } else if (totalDirs > 0) {
+        toast('ok', '已在「' + currentDirName() + '」创建 ' + totalDirs + ' 个空文件夹');
+        if (skippedCount > 0) {
+          toast('warn', '已跳过 ' + skippedCount + ' 个符号链接或特殊项目');
+        }
+        if (state.view === 'files' && state.fid === originFid) reloadCurrent();
+      } else if (skippedCount > 0) {
+        toast('warn', '所选项目均为空或不受支持，已跳过 ' + skippedCount + ' 项');
+      }
     } catch (err) {
       reportError(err, '上传失败');
     }
@@ -4461,6 +4486,17 @@
       await doUploadPaths(paths);
     } catch (err) {
       reportError(err, '选择文件失败');
+    }
+  }
+
+  async function onUploadDirClick() {
+    if (!ensureLoggedInForWrite('上传')) return;
+    try {
+      var paths = await API.dialog.pickDirs({ purpose: 'upload' });
+      if (!paths || !paths.length) return;
+      await doUploadPaths(paths);
+    } catch (err) {
+      reportError(err, '选择文件夹失败');
     }
   }
 
@@ -8416,6 +8452,7 @@
 
     // 顶部按钮
     el.btnUpload.addEventListener('click', onUploadClick);
+    if (el.btnUploadDir) el.btnUploadDir.addEventListener('click', onUploadDirClick);
     el.btnMkdir.addEventListener('click', onMkdirClick);
     el.btnRefresh.addEventListener('click', function () {
       if (state.mode === 'search') runSearch(state.keyword, { fromHistory: true }); else reloadCurrent();
@@ -8558,6 +8595,7 @@
           bgEntries.push({ sep: true });
           bgEntries.push({ label: '新建文件夹', icon: 'folder-plus', run: onMkdirClick });
           bgEntries.push({ label: '上传文件…', icon: 'upload', run: onUploadClick });
+          bgEntries.push({ label: '上传文件夹…', icon: 'folder-plus', run: onUploadDirClick });
         }
         if (displayItems().length) {
           bgEntries.push({ sep: true });
@@ -9188,6 +9226,7 @@
     el.btnRefresh = $('btn-refresh');
     el.btnMkdir = $('btn-mkdir');
     el.btnUpload = $('btn-upload');
+    el.btnUploadDir = $('btn-upload-dir');
     el.account = $('account');
     el.viewFiles = $('view-files');
     el.viewRecycle = $('view-recycle');
@@ -9596,6 +9635,6 @@
     openStorageDetailModal: openStorageDetailModal,
     loadRecycle: loadRecycle,
     getRowCount: function () { return rowMap.size; },
-    version: '1.3.7'
+    version: '1.3.8-beta.16'
   };
 })();

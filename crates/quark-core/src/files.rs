@@ -109,6 +109,9 @@ fn accepted(env: &Value) -> Value {
         .map(task_id)
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| task_id(env));
+    let created_fid = rec
+        .map(|r| text(first_non_null(r, &["fid", "file_id"])))
+        .filter(|s| !s.is_empty());
     let already_done = rec.is_some_and(|r| {
         let st_num = r["status"]
             .as_i64()
@@ -126,13 +129,17 @@ fn accepted(env: &Value) -> Value {
                 || st_num == Some(2)
                 || st_str == "finish")
     });
-    if id.is_empty() {
+    let mut out = if id.is_empty() {
         json!({"done":true})
     } else if already_done {
         json!({"done":true,"taskId":id})
     } else {
         json!({"done":false,"taskId":id})
+    };
+    if let Some(fid) = created_fid {
+        out["fid"] = json!(fid);
     }
+    out
 }
 fn accepted_checked(env: &Value) -> Result<Value> {
     if let Some(r) = record(env) {
@@ -1273,5 +1280,23 @@ mod tests {
         assert_eq!(rich["duration"], 125);
         assert_eq!(rich["fps"], 29.97);
         assert_eq!(rich["source"], "save_share");
+    }
+
+    #[test]
+    fn accepted_checked_preserves_created_fid_and_rejects_failures() {
+        let created = accepted_checked(&json!({
+            "code": 0,
+            "data": { "fid": "dir-fid-42", "finish": true }
+        }))
+        .unwrap();
+        assert_eq!(created["done"], true);
+        assert_eq!(created["fid"], "dir-fid-42");
+
+        let failed = accepted_checked(&json!({
+            "code": 0,
+            "data": { "fid": "bad", "status": 3, "failed": true }
+        }))
+        .unwrap_err();
+        assert_eq!(failed.code, "TASK_FAILED");
     }
 }
