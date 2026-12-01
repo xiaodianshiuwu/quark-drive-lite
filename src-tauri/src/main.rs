@@ -20,6 +20,7 @@ use tauri::{Emitter, Manager};
 
 mod desktop_locale;
 mod profile_location;
+mod update_receipt;
 use desktop_locale::text as native_text;
 
 #[cfg(target_os = "linux")]
@@ -134,6 +135,7 @@ fn trusted_floating(window: &tauri::WebviewWindow, method: &str) -> bool {
                 | "float.unarchiveState"
                 | "settings.get"
                 | "transfer.list"
+                | "transfer.activity"
         )
 }
 
@@ -204,60 +206,9 @@ async fn qk_call(
         return Err(Error::new("FORBIDDEN", "只允许应用主界面调用"));
     }
     let started = std::time::Instant::now();
+    let background = params["background"] == true;
     let result = qk_call_inner(&window, &app, &state, &method, params).await;
-    let dur_ms = started.elapsed().as_millis() as u64;
-    match &result {
-        Err(err) if err.code != "ABORTED" && err.code != "OPT_IN_REQUIRED" => {
-            let level = if method == "auth.login" && err.code == "TIMEOUT" {
-                "warn"
-            } else {
-                "error"
-            };
-            let mut meta_obj = serde_json::Map::new();
-            meta_obj.insert("method".into(), json!(method));
-            if let Some(ref k) = err.io_kind {
-                meta_obj.insert("ioKind".into(), json!(k));
-            }
-            if let Some(eno) = err.os_errno {
-                meta_obj.insert("osErrno".into(), json!(eno));
-            }
-            state.hub.record_event_rich(
-                level,
-                method.split('.').next().unwrap_or("ipc"),
-                Some(&err.code),
-                &format!("{} failed ({})", method, err.code),
-                err.http_status,
-                err.biz_code,
-                Some(dur_ms),
-                Some(Value::Object(meta_obj)),
-            );
-        }
-        Ok(_)
-            if dur_ms >= 3000
-                && !method.starts_with("dialog.")
-                && !matches!(
-                    method.as_str(),
-                    "auth.login"
-                        | "hub.downloadUpdate"
-                        | "hub.installUpdate"
-                        | "chat.send"
-                        | "fs.taskStatus"
-                        | "archive.unarchive"
-                ) =>
-        {
-            state.hub.record_event_rich(
-                "warn",
-                "slow_api",
-                Some("SLOW_CALL"),
-                &format!("{} slow ({}ms)", method, dur_ms),
-                None,
-                None,
-                Some(dur_ms),
-                Some(json!({ "method": method })),
-            );
-        }
-        _ => {}
-    }
+    quark_core::diagnostics::record_rpc(&state.hub, &method, background, started.elapsed(), &result);
     result
 }
 
@@ -344,7 +295,12 @@ async fn qk_call_inner(
         let linux_runtime = &state.linux_runtime;
         #[cfg(not(target_os = "linux"))]
         let linux_runtime = &Value::Null;
-        let update_status = take_update_status(&state.core.profile_dir());
+        let profile = state.core.profile_dir();
+        let update_status = take_update_status(&profile);
+        if let Some(status) = update_status {
+            update_receipt::clear(&profile);
+            record_update_phase(&state.hub, if status == "restored" { "rollback" } else { "failed" }, None);
+        }
         return Ok(json!({
             "version": env!("CARGO_PKG_VERSION"),
             "updateRestored": update_status == Some("restored"),
@@ -411,7 +367,14 @@ async fn qk_call_inner(
                 let opt_in = params["optIn"].as_bool().ok_or_else(|| Error::new("INVALID_ARG", "请选择是否授权遥测"))?;
                 state.hub.set_telemetry_opt_in(opt_in, ver)
             }
-            "hub.checkUpdate" => state.hub.check_update(ver).await,
+            "hub.checkUpdate" => {
+                let started = std::time::Instant::now();
+                let result = state.hub.check_update(ver).await;
+                if result.is_ok() {
+                    record_update_phase(&state.hub, "check", Some(started.elapsed()));
+                }
+                result
+            }
             "hub.downloadUpdate" => {
                 let asset_key = params["assetKey"].as_str();
                 let mut managed_package = state.managed_update_package.lock().await;
@@ -430,15 +393,39 @@ async fn qk_call_inner(
                     None => params["localDir"].as_str(),
                 };
                 let ev_handle = app.clone();
+                let started = std::time::Instant::now();
                 let result = state.hub.download_update(ver, asset_key, local_dir, move |prog| {
                     let _ = ev_handle.emit_to("main", "qk:update-progress", prog);
                 }).await;
                 if result.is_ok() {
                     *managed_package = cache;
+                    record_update_phase(&state.hub, "verified", Some(started.elapsed()));
                 }
                 result
             }
-            "hub.installUpdate" => install_verified_update(app, state, params).await,
+            "hub.installUpdate" => {
+                let requested_path = params["path"].as_str().filter(|path| !path.is_empty());
+                let update = state.hub.verified_update_for_install(requested_path)?;
+                let target = update.version().to_owned();
+                let started = std::time::Instant::now();
+                let silent = params["silent"] == true;
+                let result = install_verified_update(state, update, silent).await;
+                if let Ok(status) = &result {
+                    let restarting = status["restarting"] == true;
+                    let installer_opened = status["mode"] == "installer_opened";
+                    if restarting || installer_opened {
+                        if !target.is_empty() && target != ver {
+                            let _ = update_receipt::write(&state.core.profile_dir(), ver, &target);
+                        }
+                        record_update_phase(&state.hub, if restarting { "install_started" } else { "installer_opened" },
+                            Some(started.elapsed()));
+                    }
+                    if restarting {
+                        exit_for_update(app);
+                    }
+                }
+                result
+            }
             "hub.openReleasePage" => {
                 open::that(quark_core::hub::GITHUB_RELEASES_URL).map_err(|e| file_action_error(native_text("browser"), &e))?;
                 Ok(json!({ "ok": true, "url": quark_core::hub::GITHUB_RELEASES_URL }))
@@ -477,7 +464,11 @@ async fn qk_call_inner(
             }
             "hub.uiReady" => {
                 if window.label() == "main" {
-                    report_update_ready();
+                    let helper_confirmed = report_update_ready();
+                    let version_confirmed = update_receipt::confirm(&state.core.profile_dir(), ver);
+                    if helper_confirmed || version_confirmed {
+                        record_update_phase(&state.hub, "restart_ready", None);
+                    }
                 }
                 state.hot_ui_confirmed.store(true, Ordering::SeqCst);
                 let st = quark_core::hot_ui::mark_boot_ready(&state.core.profile_dir(), ver);
@@ -530,16 +521,7 @@ async fn qk_call_inner(
             "hub.replyFeedback" => state.hub.reply_feedback(params).await,
             "hub.logPreview" => Ok(json!({ "logs": state.hub.log_preview() })),
             "hub.recordEvent" => {
-                state.hub.record_event_rich(
-                    params["level"].as_str().unwrap_or("info"),
-                    params["category"].as_str().unwrap_or("ui"),
-                    params["code"].as_str(),
-                    params["msg"].as_str().unwrap_or(""),
-                    params["httpStatus"].as_u64().and_then(|n| u16::try_from(n).ok()),
-                    params["bizCode"].as_i64(),
-                    params["durationMs"].as_u64(),
-                    params.get("meta").cloned(),
-                );
+                quark_core::diagnostics::record_renderer_event(&state.hub, &params);
                 Ok(json!({ "ok": true }))
             }
             _ => Err(Error::new("INVALID_ARG", "未知服务接口")),
@@ -886,44 +868,50 @@ fn take_update_status(profile: &std::path::Path) -> Option<&'static str> {
     Some(status)
 }
 
-fn report_update_ready() {
+fn report_update_ready() -> bool {
     use std::io::Write;
     let Some(stage) = std::env::var_os("QDL_REPLACEMENT_STAGE")
         .or_else(|| std::env::var_os("QDL_MAC_UPDATE_STAGE"))
         .map(PathBuf::from)
     else {
-        return;
+        return false;
     };
     if !stage.is_absolute()
         || !stage
             .file_name()
             .is_some_and(|name| name.to_string_lossy().starts_with("qdl-update-"))
     {
-        return;
+        return false;
     }
     let Ok(meta) = std::fs::symlink_metadata(&stage) else {
-        return;
+        return false;
     };
     if !meta.is_dir() {
-        return;
+        return false;
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
         if meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o077 != 0 {
-            return;
+            return false;
         }
     }
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::fs::MetadataExt;
         if meta.file_attributes() & 0x400 != 0 {
-            return;
+            return false;
         }
     }
-    if let Ok(mut marker) = std::fs::File::create_new(stage.join("ready")) {
-        let _ = writeln!(marker, "{}", std::process::id());
-    }
+    std::fs::File::create_new(stage.join("ready"))
+        .and_then(|mut marker| writeln!(marker, "{}", std::process::id()))
+        .is_ok()
+}
+
+fn record_update_phase(hub: &HubClient, phase: &str, elapsed: Option<Duration>) {
+    let level = if matches!(phase, "rollback" | "failed") { "warn" } else { "info" };
+    hub.record_event_rich(level, "hub", Some("UPDATE_FLOW"), "", None, None,
+        elapsed.map(|duration| duration.as_millis() as u64), Some(json!({"phase":phase})));
 }
 
 fn exit_for_update(app: &tauri::AppHandle) {
@@ -945,12 +933,12 @@ async fn discard_managed_update(state: &State, path: &std::path::Path) {
 }
 
 async fn install_verified_update(
-    app: &tauri::AppHandle,
     state: &tauri::State<'_, State>,
-    params: Value,
+    update: quark_core::hub::VerifiedUpdate,
+    silent_install: bool,
 ) -> Result<Value> {
-    let requested_path = params["path"].as_str().filter(|path| !path.is_empty());
-    let update = state.hub.verified_update_for_install(requested_path)?;
+    #[cfg(target_os = "macos")]
+    let _ = silent_install;
     let filename = update
         .path()
         .file_name()
@@ -966,7 +954,7 @@ async fn install_verified_update(
         const CREATE_NO_WINDOW: u32 = 0x08000000;
         let profile = state.core.profile_dir();
         let target = std::env::current_exe().map_err(shell_error)?;
-        let silent = params["silent"].as_bool() == Some(true);
+        let silent = silent_install;
         let portable = silent
             && filename.ends_with("-windows-x64-portable.zip")
             && state.hub.config_info(env!("CARGO_PKG_VERSION"))["recommendedAssetKey"]
@@ -1018,7 +1006,6 @@ async fn install_verified_update(
                 .map_err(|e| Error::new("SYSTEM", format!("无法启动 Windows 更新：{e}")))?;
             let _ = staging.keep();
             discard_managed_update(state, update.path()).await;
-            exit_for_update(app);
             return Ok(json!({
                 "ok": true,
                 "mode": if portable { "inplace_swap" } else { "installer_launched" },
@@ -1065,7 +1052,6 @@ async fn install_verified_update(
                             })?;
                         let _ = staging.keep();
                         discard_managed_update(state, update.path()).await;
-                        exit_for_update(app);
                         return Ok(json!({
                             "ok": true,
                             "mode": "inplace_swap",
@@ -1112,7 +1098,6 @@ async fn install_verified_update(
                         })?;
                     let _ = staging.keep();
                     discard_managed_update(state, update.path()).await;
-                    exit_for_update(app);
                     return Ok(json!({
                         "ok": true,
                         "mode": "inplace_swap",
@@ -1129,7 +1114,7 @@ async fn install_verified_update(
     #[cfg(target_os = "linux")]
     if filename.ends_with(".deb") {
         let target = std::env::current_exe().map_err(shell_error)?;
-        if params["silent"].as_bool() == Some(true)
+        if silent_install
             && target == std::path::Path::new("/usr/bin/quark-drive-lite-tauri")
             && std::path::Path::new("/usr/bin/pkcon").is_file()
         {
@@ -1169,7 +1154,6 @@ async fn install_verified_update(
                 .map_err(|e| {
                     Error::new("SYSTEM", format!("系统安装已完成，请重新打开应用：{e}"))
                 })?;
-            exit_for_update(app);
             return Ok(json!({
                 "ok": true, "mode": "installer_launched", "restarting": true,
                 "message": "系统安装已完成，正在打开新版本…"
@@ -1466,6 +1450,7 @@ fn exit_startup_gracefully(app: &tauri::App, already_running: bool, message: &st
 }
 
 fn main() {
+    let begun = std::time::Instant::now();
     #[cfg(target_os = "linux")]
     linux_desktop::configure_rendering();
     let context=tauri::generate_context!();
@@ -1547,6 +1532,7 @@ fn main() {
             if install_menu().is_err() {
                 exit_startup_gracefully(app, false, native_text("desktop_init"));
             }
+            let profile_start = std::time::Instant::now();
             let override_path = std::env::var_os("QK_PROFILE_DIR").map(PathBuf::from);
             let default = app.path().app_data_dir().unwrap_or_else(|_| {
                 exit_startup_gracefully(app, false, native_text("profile_path"));
@@ -1587,33 +1573,18 @@ fn main() {
             });
             let profile_lock = profile_location.apply_pending(profile_lock);
             let profile = profile_location.path().to_owned();
-            {
-                let crash_profile = profile.clone();
-                let prev_hook = std::panic::take_hook();
-                std::panic::set_hook(Box::new(move |info| {
-                    let loc = info
-                        .location()
-                        .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
-                        .unwrap_or_else(|| "unknown".into());
-                    let msg = if let Some(s) = info.payload().downcast_ref::<&str>() {
-                        (*s).to_string()
-                    } else if let Some(s) = info.payload().downcast_ref::<String>() {
-                        s.clone()
-                    } else {
-                        "non-string panic payload".into()
-                    };
-                    quark_core::hub::record_panic_breadcrumb(&crash_profile, &loc, &msg);
-                    prev_hook(info);
-                }));
-            }
+            quark_core::diagnostics::install_panic_breadcrumb(profile.clone());
+            let core_start = std::time::Instant::now();
             let core = match Core::open(profile.clone()) {
                 Ok(c) => c,
                 Err(e) => exit_startup_gracefully(app, false, &format!("{} ({})", native_text("core_init"), e.code)),
             };
+            let queue_start = std::time::Instant::now();
             let transfers = match TransferManager::open(core.clone()) {
                 Ok(t) => t,
                 Err(e) => exit_startup_gracefully(app, false, &format!("{} ({})", native_text("transfer_init"), e.code)),
             };
+            let hub_start = std::time::Instant::now();
             let hub = match HubClient::new(core.clone(), HubConfig::from_env_or_default()) {
                 Ok(h) => h,
                 Err(e) => exit_startup_gracefully(app, false, &format!("{} ({})", native_text("hub_init"), e.code)),
@@ -1630,6 +1601,7 @@ fn main() {
                         .await;
                 });
             }
+            let agent_start = std::time::Instant::now();
             // Agent 子系统：工具宿主 = 真实 Core/TransferManager；generation 供会话绑定。
             let host = ToolHost::new(core.clone(), transfers.clone());
             let generation_core = core.clone();
@@ -1641,6 +1613,17 @@ fn main() {
                 Ok(a) => a,
                 Err(e) => exit_startup_gracefully(app, false, &e.message),
             };
+            let init_ms = begun.elapsed().as_millis() as u64;
+            hub.record_event_rich(if init_ms >= 4000 { "warn" } else { "info" },
+                "startup", Some("NATIVE_INIT"), "", None, None, Some(init_ms), Some(json!({
+                    "surface": "desktop",
+                    "nativeInitMs": init_ms,
+                    "profileMs": core_start.duration_since(profile_start).as_millis() as u64,
+                    "coreMs": queue_start.duration_since(core_start).as_millis() as u64,
+                    "queueOpenMs": hub_start.duration_since(queue_start).as_millis() as u64,
+                    "hubInitMs": agent_start.duration_since(hub_start).as_millis() as u64,
+                    "agentInitMs": agent_start.elapsed().as_millis() as u64,
+                })));
             let state = State {
                 core,
                 transfers: transfers.clone(),
@@ -1700,6 +1683,7 @@ fn main() {
                     agent.boot().await;
                 });
             }
+            let hot_ui_active = state.hot_ui_active.clone();
             #[cfg(debug_assertions)]
             if std::env::var_os("QK_LOGIN_ON_START").is_some() {
                 let login_handle = app.handle().clone();
@@ -1727,10 +1711,13 @@ fn main() {
                         tokio::time::sleep(Duration::from_millis(150) - elapsed).await;
                     }
                     last_rev = transfers.revision().max(next_rev);
-                    let tasks = transfers.snapshot();
-                    let _ = handle.emit_to("main", "qk:transfer-update", &tasks);
+                    let _ = handle.emit_to("main", "qk:transfer-revision", last_rev);
+                    if hot_ui_active.load(Ordering::SeqCst) {
+                        // Previously signed UI bundles may still consume the legacy array.
+                        let _ = handle.emit_to("main", "qk:transfer-update", transfers.snapshot());
+                    }
                     if handle.get_webview_window("float-ball").is_some() {
-                        let _ = handle.emit_to("float-ball", "qk:transfer-update", &tasks);
+                        let _ = handle.emit_to("float-ball", "qk:transfer-activity", transfers.activity());
                     }
                     last_emit = tokio::time::Instant::now();
                 }

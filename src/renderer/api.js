@@ -300,6 +300,10 @@
       retry: expose('transfer', 'retry'),
       cancel: expose('transfer', 'cancel'),
       clear: expose('transfer', 'clear'),
+      remove: expose('transfer', 'remove'),
+      sync: expose('transfer', 'sync'),
+      onRevision: function (cb) { return subscribe([['transfer', 'onRevision']], cb); },
+      onAccessReset: function (cb) { return subscribe([['transfer', 'onAccessReset']], cb); },
       pauseAll: expose('transfer', 'pauseAll', { silent: true, fallback: null }),
       resumeAll: expose('transfer', 'resumeAll', { silent: true, fallback: null }),
       retryFailed: expose('transfer', 'retryFailed', { silent: true, fallback: null }),
@@ -487,6 +491,10 @@
       retry: expose('transfer', 'retry'),
       cancel: expose('transfer', 'cancel'),
       clear: expose('transfer', 'clear'),
+      remove: expose('transfer', 'remove'),
+      sync: expose('transfer', 'sync'),
+      onRevision: function (cb) { return subscribe([['transfer', 'onRevision']], cb); },
+      onAccessReset: function (cb) { return subscribe([['transfer', 'onAccessReset']], cb); },
       pauseAll: expose('transfer', 'pauseAll', { silent: true, fallback: null }),
       resumeAll: expose('transfer', 'resumeAll', { silent: true, fallback: null }),
       retryFailed: expose('transfer', 'retryFailed', { silent: true, fallback: null }),
@@ -1042,6 +1050,17 @@
           transfers = transfers.filter(function (t) { return (ids || []).indexOf(t.id) < 0; });
           emitTransfers();
           return Promise.resolve();
+        },
+        remove: function (ids) {
+          var requested = new Set(ids || []);
+          var removed = 0;
+          transfers = transfers.filter(function (task) {
+            if (!requested.has(task.id) || !['paused', 'error', 'canceled', 'done'].includes(task.status)) return true;
+            removed += 1;
+            return false;
+          });
+          emitTransfers();
+          return Promise.resolve({ removed: removed, skipped: requested.size - removed, cleanupFailed: 0 });
         },
         pauseAll: function () {
           var count = 0;

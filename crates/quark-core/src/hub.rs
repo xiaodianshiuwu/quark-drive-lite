@@ -51,9 +51,14 @@ impl HubConfig {
 #[derive(Clone)]
 pub struct VerifiedUpdate {
     path: PathBuf,
+    version: String,
 }
 
 impl VerifiedUpdate {
+    pub fn version(&self) -> &str {
+        &self.version
+    }
+
     pub fn path(&self) -> &Path {
         &self.path
     }
@@ -101,6 +106,10 @@ impl HubClient {
                 diag: Mutex::new(diag),
             }),
         })
+    }
+
+    pub fn new_for_surface(core: Core, config: HubConfig, _surface: crate::diagnostics::Surface) -> Result<Self> {
+        Self::new(core, config)
     }
 
     pub fn is_opted_in(&self) -> bool {

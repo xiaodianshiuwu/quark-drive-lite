@@ -326,7 +326,16 @@
         </div>
       </div>
 
+      <div class="transfer-bar" id="transfer-selection" hidden>
+        <label class="transfer-select"><input type="checkbox" id="transfer-select-all"> 选择筛选结果中的可移除任务</label>
+        <button type="button" class="btn btn-sm btn-ghost" id="btn-transfer-remove" disabled>移除选中任务</button>
+      </div>
       <div class="tlist" id="tlist"></div>
+      <div class="transfer-pages" id="transfer-pages" hidden>
+        <button type="button" class="btn btn-sm btn-ghost" id="btn-transfer-prev">上一页</button>
+        <span class="muted" id="transfer-page-number"></span>
+        <button type="button" class="btn btn-sm btn-ghost" id="btn-transfer-next">下一页</button>
+      </div>
     </section>
 
     <!-- ======================= 视图：设置 ======================= -->

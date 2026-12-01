@@ -265,7 +265,7 @@ pub(crate) fn file_item(raw: &Value) -> Value {
     }
     // Preserve confirmed digest fields for the transfer core; the renderer may
     // ignore them. Reject malformed values instead of weakening verification.
-    for (key, len) in [("md5", 32), ("sha1", 40)] {
+    for (key, len) in [("md5", 32), ("sha1", 40), ("sha256", 64)] {
         if let Some(hash) = raw[key]
             .as_str()
             .filter(|s| s.len() == len && s.bytes().all(|b| b.is_ascii_hexdigit()))
@@ -340,14 +340,10 @@ fn storage_source_label(key: &str) -> &'static str {
 
 fn parse_dir_detail(fid: &str, env: &Value) -> Value {
     let data = &env["data"];
-    let size = number(
-        data.get("include_items_size")
-            .or_else(|| data.get("total_size"))
-            .or_else(|| data.get("size"))
-            .unwrap_or(&Value::Null),
-        0,
-    )
-    .max(0);
+    let size = ["include_items_size", "total_size", "size"].into_iter()
+        .filter_map(|key| data.get(key))
+        .map(|value| number(value, -1))
+        .find(|&value| value >= 0);
     let items = number(
         data.get("include_items")
             .or_else(|| data.get("file_count"))
@@ -816,7 +812,11 @@ impl Core {
                         self.metadata_timeout(&params),
                     )
                     .await?;
-                Ok(parse_dir_detail(&fid, &env))
+                let detail = parse_dir_detail(&fid, &env);
+                if detail["finished"] == true && detail["size"].is_null() {
+                    return Err(Error::new("PARSE", "云端暂未返回文件夹大小，请稍后重试"));
+                }
+                Ok(detail)
             }
             "fs.revisions" => {
                 let fid = required(
@@ -1039,7 +1039,8 @@ mod tests {
     #[test]
     fn normalized_directory_primary_field_wins() {
         let item = file_item(
-            &json!({"fid":"1","dir":false,"file_type":0,"file_name":"A&amp;B.TXT","size":"99","md5":"00000000000000000000000000000000","sha1":"malformed"}),
+            &json!({"fid":"1","dir":false,"file_type":0,"file_name":"A&amp;B.TXT","size":"99",
+                "md5":"00000000000000000000000000000000","sha1":"malformed","sha256":"AB".repeat(32)}),
         );
         assert_eq!(item["dir"], false);
         assert_eq!(item["name"], "A&B.TXT");
@@ -1047,6 +1048,7 @@ mod tests {
         assert_eq!(item["size"], 99);
         assert_eq!(item["md5"], "00000000000000000000000000000000");
         assert!(item.get("sha1").is_none());
+        assert_eq!(item["sha256"], "ab".repeat(32));
     }
     #[test]
     fn paging_uses_metadata_and_preserves_unknown() {

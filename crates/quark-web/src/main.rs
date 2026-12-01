@@ -94,6 +94,7 @@ fn read_or_create_key(path: &Path) -> HostResult<String> {
 
 #[tokio::main]
 async fn main() -> HostResult<()> {
+    let begun = std::time::Instant::now();
     let profile = std::env::var_os("QK_PROFILE_DIR")
         .map(PathBuf::from)
         .or_else(|| {
@@ -124,11 +125,14 @@ async fn main() -> HostResult<()> {
         .truncate(false)
         .open(profile.join("app.lock"))?;
     fs2::FileExt::try_lock_exclusive(&lock).map_err(|_| "资料目录正在使用")?;
+    quark_core::diagnostics::install_panic_breadcrumb(profile.clone());
     let key_path = profile.join("web-access.key");
     let key = read_or_create_key(&key_path)?;
     let core = Core::open(&profile)?;
     let transfers = TransferManager::open(core.clone())?;
-    let hub = HubClient::new(core.clone(), HubConfig::from_env_or_default())?;
+    let hub = HubClient::new_for_surface(
+        core.clone(), HubConfig::from_env_or_default(), quark_core::diagnostics::Surface::Web,
+    )?;
     let observer = hub.clone();
     transfers.set_observer(Arc::new(move |sample| {
         observer.record_transfer_sample(sample)
@@ -156,6 +160,10 @@ async fn main() -> HostResult<()> {
     });
     let socket = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await?;
     let addr = socket.local_addr()?;
+    let init_ms = begun.elapsed().as_millis() as u64;
+    state.hub.record_event_rich(if init_ms >= 4000 { "warn" } else { "info" },
+        "startup", Some("NATIVE_INIT"), "", None, None, Some(init_ms),
+        Some(json!({"surface":"web","nativeInitMs":init_ms})));
     println!("Quark Drive Lite Web http://{addr}/");
     println!("访问密钥文件 {}", key_path.display());
     let stop = async {
@@ -359,21 +367,22 @@ async fn route(state: Arc<State>, request: Request<Incoming>) -> Reply {
             Err(error) => reply(StatusCode::BAD_REQUEST, json!({"error":error})),
         },
         (&Method::GET, "/api/events") => {
-            let after = request
-                .uri()
-                .query()
-                .and_then(|s| s.strip_prefix("after="))
-                .and_then(|s| s.parse::<u64>().ok())
-                .unwrap_or(0);
-            let events = state.events.lock().unwrap();
-            reply(
-                StatusCode::OK,
+            let query = request.uri().query().unwrap_or("");
+            let after = query.split('&').find_map(|part| part.strip_prefix("after="))
+                .and_then(|value| value.parse::<u64>().ok()).unwrap_or(0);
+            let mut result = {
+                let events = state.events.lock().unwrap();
                 json!({
                     "after": events.0, "chat": events.1.iter().filter(|(index, _)| *index > after)
                         .map(|(_, event)| event).collect::<Vec<_>>(),
-                    "transfers": state.transfers.snapshot(),
-                }),
-            )
+                })
+            };
+            if query.split('&').any(|part| part == "transfers=revision") {
+                result["transferRevision"] = json!(state.transfers.revision());
+            } else {
+                result["transfers"] = state.transfers.snapshot();
+            }
+            reply(StatusCode::OK, result)
         }
         (&Method::GET, "/api/file")
             if request
@@ -389,6 +398,14 @@ async fn route(state: Arc<State>, request: Request<Incoming>) -> Reply {
 
 impl State {
     async fn call(self: Arc<Self>, method: &str, params: Value) -> quark_core::Result<Value> {
+        let started = std::time::Instant::now();
+        let background = params["background"] == true;
+        let result = self.clone().call_inner(method, params).await;
+        quark_core::diagnostics::record_rpc(&self.hub, method, background, started.elapsed(), &result);
+        result
+    }
+
+    async fn call_inner(self: Arc<Self>, method: &str, params: Value) -> quark_core::Result<Value> {
         match method {
             "app.info" => Ok(json!({
                 "version": VERSION, "runtime": "Web + Rust", "platform": "linux",
@@ -444,36 +461,29 @@ impl State {
                 let _guard = self.account.read().await;
                 self.transfers.call(method, params).await
             }
-            "transfer.list" | "transfer.pause" | "transfer.pauseAll" | "transfer.cancel" => {
+            "transfer.list" | "transfer.sync" | "transfer.pause" | "transfer.pauseAll" | "transfer.cancel" => {
                 self.transfers.call(method, params).await
             }
-            "transfer.clear" => {
-                let prior = self.transfers.snapshot();
-                let result = self.transfers.call(method, params).await?;
-                let retained = self.transfers.snapshot();
-                for task in prior.as_array().into_iter().flatten() {
-                    let Some(path) = task["localPath"].as_str().map(Path::new) else {
-                        continue;
-                    };
-                    if let Some(dir) = path.parent().filter(|dir| {
+            "transfer.clear" | "transfer.remove" => {
+                let _guard = self.account.write().await;
+                let mut result = self.transfers.remove_records(&params, method == "transfer.remove").await?;
+                for source in std::mem::take(&mut result.unreferenced_uploads) {
+                    let path = Path::new(&source);
+                    let Some(dir) = path.parent().filter(|dir| {
                         dir.parent() == Some(&self.uploads)
-                            && dir
-                                .file_name()
-                                .and_then(|part| part.to_str())
+                            && dir.file_name().and_then(|name| name.to_str())
                                 .is_some_and(|name| uuid::Uuid::parse_str(name).is_ok())
-                    }) {
-                        if !retained
-                            .as_array()
-                            .into_iter()
-                            .flatten()
-                            .any(|t| t["localPath"] == task["localPath"])
-                        {
-                            let _ = tokio::fs::remove_file(path).await;
-                            let _ = tokio::fs::remove_dir(dir).await;
-                        }
+                    }) else { continue; };
+                    if !tokio::fs::symlink_metadata(dir).await.is_ok_and(|meta| meta.is_dir()) {
+                        continue;
+                    }
+                    match tokio::fs::remove_file(path).await {
+                        Ok(()) => { let _ = tokio::fs::remove_dir(dir).await; }
+                        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                        Err(_) => result.cleanup_failed += 1,
                     }
                 }
-                Ok(result)
+                Ok(if method == "transfer.remove" { result.report() } else { Value::Null })
             }
             "hub.config" => Ok(self.hub.config_info(VERSION)),
             "hub.setOptIn" => self
@@ -496,6 +506,10 @@ impl State {
             "hub.listFeedback" => self.hub.list_feedback().await,
             "hub.replyFeedback" => self.hub.reply_feedback(params).await,
             "hub.logPreview" => Ok(json!({"logs":self.hub.log_preview()})),
+            "hub.recordEvent" => {
+                quark_core::diagnostics::record_renderer_event(&self.hub, &params);
+                Ok(json!({"ok":true}))
+            }
             _ if method.starts_with("agent.") || method.starts_with("chat.") => {
                 let state = self.clone();
                 let record = Arc::new(move |event| {

@@ -4,7 +4,7 @@ const assert = require('node:assert/strict');
 const { spawn } = require('node:child_process');
 const { once } = require('node:events');
 const http = require('node:http');
-const { mkdtemp, readFile, rm } = require('node:fs/promises');
+const { mkdtemp, readFile, writeFile, rm } = require('node:fs/promises');
 const { tmpdir } = require('node:os');
 const { join } = require('node:path');
 const { target } = require('../scripts/build-env');
@@ -20,6 +20,12 @@ const wait = async (ready) => {
 
 test('Web server serves the desktop renderer and protects its headless RPC', { timeout: 30000 }, async (t) => {
   const profile = await mkdtemp(join(tmpdir(), 'qdl-web-test-'));
+  const uploadSource = join(profile, 'source.bin');
+  await writeFile(uploadSource, 'source fixture');
+  await writeFile(join(profile, 'transfer-tasks.json'), JSON.stringify([{
+    id:'paused-fixture', kind:'upload', name:'source.bin', status:'paused', size:14, transferred:0,
+    createdAt:1, updatedAt:1, attempts:0, localPath:uploadSource, checkpoint:{}
+  }]));
   const executable = process.env.QDL_WEB_BIN || join(target, 'debug', 'quark-web');
   const env = { ...process.env, DISPLAY: '', WAYLAND_DISPLAY: '', QK_PROFILE_DIR: profile, QDL_WEB_PORT: '0' };
   const web = spawn(executable, [], { env, stdio: ['ignore', 'pipe', 'pipe'] });
@@ -70,6 +76,22 @@ test('Web server serves the desktop renderer and protects its headless RPC', { t
   assert.equal((await rpc('app.info')).result.runtime, 'Web + Rust');
   assert.equal((await rpc('auth.status')).result.loggedIn, false);
   assert.equal((await rpc('auth.login', { cookie: '[]' })).error.code, 'INVALID_ARG');
+  const initial = (await rpc('transfer.sync')).result;
+  assert.equal(initial.full, true);
+  assert.equal(initial.tasks[0].status, 'paused');
+  assert.deepEqual((await rpc('transfer.sync', {after:initial.revision})).result, {revision:initial.revision});
+  const eventPoll = await fetch(base+'/api/events?after=0&transfers=revision',{headers:{Cookie}}).then(r => r.json());
+  assert.equal(eventPoll.transferRevision, initial.revision);
+  assert.ok(!Object.hasOwn(eventPoll, 'transfers'), 'idle browser polls do not serialize the queue');
+  assert.deepEqual((await rpc('transfer.remove', {ids:['paused-fixture']})).result,
+    {removed:1,skipped:0,cleanupFailed:0});
+  const changed = (await rpc('transfer.sync', {after:initial.revision})).result;
+  assert.deepEqual(changed, {revision:changed.revision,full:true,tasks:[]});
+  assert.notEqual(changed.revision, initial.revision);
+  assert.equal(await readFile(uploadSource, 'utf8'), 'source fixture');
+  assert.equal((await rpc('hub.recordEvent',{level:'warn',category:'performance',code:'BOOT_TIMING',
+    durationMs:20,meta:{settingsMs:2,loggedIn:false}})).result.ok, true);
+  assert.ok((await rpc('hub.logPreview')).result.logs.some(log => log.code === 'BOOT_TIMING'));
   assert.deepEqual((await rpc('transfer.list')).result, []);
   assert.equal((await rpc('settings.set', { theme: 'dark' })).result.theme, 'dark');
   assert.equal((await rpc('settings.get')).result.theme, 'dark');

@@ -97,9 +97,6 @@ pub fn join_safe_rel_dir(base: &std::path::Path, segments: &[String]) -> Result<
     if !base.is_absolute() {
         return Err(err("INVALID_ARG", "下载根目录必须是绝对路径"));
     }
-    if segments.len() > 32 {
-        return Err(err("INVALID_ARG", "下载目录层级过深（最多支持 32 级子目录）"));
-    }
     let mut out = base.to_path_buf();
     for raw in segments {
         let trimmed = raw.trim();
@@ -170,10 +167,8 @@ mod tests {
             rel,
             vec!["2026_Q1_报表__", "未命名文件夹", "_CON", "trailing"]
         );
-        let too_deep: Vec<String> = (0..33).map(|i| format!("d{i}")).collect();
-        assert_eq!(
-            join_safe_rel_dir(&base, &too_deep).unwrap_err().code,
-            "INVALID_ARG"
-        );
+        let deep: Vec<String> = (0..48).map(|i| format!("d{i}")).collect();
+        let nested = join_safe_rel_dir(&base, &deep).unwrap();
+        assert_eq!(nested.strip_prefix(&base).unwrap().components().count(), deep.len());
     }
 }

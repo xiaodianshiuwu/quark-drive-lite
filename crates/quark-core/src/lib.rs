@@ -1,4 +1,5 @@
 //! Desktop-independent Quark API, encrypted session and settings.
+pub mod diagnostics;
 mod files;
 pub mod hot_ui;
 pub mod hub;
@@ -421,6 +422,7 @@ impl Core {
             if attempt + 1 == tries
                 || result.as_ref().err().is_none_or(|e| {
                     !["NETWORK", "TIMEOUT", "SERVER", "RATE_LIMIT"].contains(&e.code.as_str())
+                        || matches!(e.http_status, Some(400 | 413 | 422))
                 })
             {
                 return result;
@@ -469,6 +471,10 @@ impl Core {
         // POST is never automatically replayed: a timeout may follow a committed write.
         let mut response = req.send().await.map_err(network_error)?;
         let status = response.status().as_u16();
+        let with_status = |mut error: Error| {
+            error.http_status = Some(status);
+            error
+        };
         let set_cookies = response
             .headers()
             .get_all(header::SET_COOKIE)
@@ -485,18 +491,18 @@ impl Core {
             .content_length()
             .is_some_and(|n| n > MAX_METADATA as u64)
         {
-            return Err(Error::new("SERVER", "服务端元数据响应过大"));
+            return Err(with_status(Error::new("SERVER", "服务端元数据响应过大")));
         }
         let mut bytes = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(network_error)? {
+        while let Some(chunk) = response.chunk().await.map_err(|error| with_status(network_error(error)))? {
             if bytes.len().saturating_add(chunk.len()) > MAX_METADATA {
-                return Err(Error::new("SERVER", "服务端元数据响应过大"));
+                return Err(with_status(Error::new("SERVER", "服务端元数据响应过大")));
             }
             bytes.extend_from_slice(&chunk);
         }
         self.ensure_session(generation)?;
         let env: Value = serde_json::from_slice(&bytes)
-            .map_err(|_| Error::new("SERVER", "服务端未返回有效 JSON"))?;
+            .map_err(|_| with_status(Error::new("SERVER", "服务端未返回有效 JSON")))?;
         if let Some(error) = envelope_error(status, &env) {
             if error.code == "NEED_LOGIN" {
                 let _ = self.update_in_session_if_changed(generation, |doc| {
@@ -1008,16 +1014,26 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = Url::parse(&format!("http://{}/1/clouddrive/member", listener.local_addr().unwrap())).unwrap();
         let worker = std::thread::spawn(move || {
-            let (mut socket, _) = listener.accept().unwrap();
-            socket.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-            let mut request = [0; 4096];
-            assert!(socket.read(&mut request).unwrap() > 0);
-            socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 64\r\n\r\n{").unwrap();
-            std::thread::sleep(Duration::from_millis(300));
+            for (response, delay_ms) in [
+                (b"HTTP/1.1 200 OK\r\nContent-Length: 64\r\nConnection: close\r\n\r\n{".as_slice(), 300),
+                (b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 10\r\nConnection: close\r\n\r\n<html>busy".as_slice(), 0),
+            ] {
+                let (mut socket, _) = listener.accept().unwrap();
+                socket.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                let mut request = [0; 4096];
+                assert!(socket.read(&mut request).unwrap() > 0);
+                socket.write_all(response).unwrap();
+                std::thread::sleep(Duration::from_millis(delay_ms));
+            }
         });
-        let error = core.request_once(generation, Method::GET, url, None, Duration::from_millis(100))
+        let error = core.request_once(generation, Method::GET, url.clone(), None, Duration::from_millis(100))
             .await.unwrap_err();
         assert_eq!(error.code, "TIMEOUT");
+        assert_eq!(error.http_status, Some(200));
+        let error = core.request_once(generation, Method::POST, url, None, Duration::from_secs(2))
+            .await.unwrap_err();
+        assert_eq!(error.code, "SERVER");
+        assert_eq!(error.http_status, Some(503));
         worker.join().unwrap();
     }
 

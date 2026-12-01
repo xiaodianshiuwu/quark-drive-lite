@@ -186,10 +186,22 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
   await cdp('Page.addScriptToEvaluateOnNewDocument', { source: `
     window.__fixtureCalls = [];
     window.__fixtureListeners = {};
+    const hubBeforeAuth = new URLSearchParams(location.search).has('hubBeforeAuth');
+    if (hubBeforeAuth) {
+      window.__hubPollIntervals = new Map();
+      const startInterval = window.setInterval.bind(window);
+      const clearInterval = window.clearInterval.bind(window);
+      window.setInterval = (callback, delay, ...args) => {
+        const id = startInterval(callback, delay, ...args);
+        if (delay === 15 * 60 * 1000) __hubPollIntervals.set(id, callback);
+        return id;
+      };
+      window.clearInterval = id => { __hubPollIntervals.delete(id); clearInterval(id); };
+    }
     window.__fixtureEmit = (name, payload) => (window.__fixtureListeners[name] || []).forEach(cb => cb({payload:structuredClone(payload)}));
     window.__fixture = {
       account:{loggedIn:true,expired:false,nickname:'Fixture',userId:'fixture-user'},
-      settings:{downloadDir:'/fixture',askDownloadDir:false,uploadConcurrency:2,downloadConcurrency:2,downloadParallel:16,downloadStrategy:'auto',uploadPartConcurrency:3,theme:'light',aiBetaEnabled:false,serverOptIn:false,serverPrompted:true,tutorialSeen:true},
+      settings:{downloadDir:'/fixture',askDownloadDir:false,uploadConcurrency:2,downloadConcurrency:2,downloadParallel:16,downloadStrategy:'auto',uploadPartConcurrency:3,theme:'light',aiBetaEnabled:false,serverOptIn:hubBeforeAuth,serverPrompted:true,tutorialSeen:true},
       tasks:[], names:{}, serial:0, customSaveDir:null,
       hubLatest:{
         ok:true,hasUpdate:true,currentVersion:'1.0.0',latestVersion:'1.0.1',
@@ -215,10 +227,15 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
         const snapshot = value => structuredClone(value);
         const emitTasks = () => window.__fixtureEmit('qk:transfer-update', fixture.tasks);
         switch (request.method) {
-          case 'auth.status': case 'auth.verify': return snapshot(fixture.account);
+          case 'auth.status':
+            if (hubBeforeAuth) await new Promise(resolve => { window.__completeBootAuth = resolve; });
+            return snapshot(fixture.account);
+          case 'auth.verify': return snapshot(fixture.account);
           case 'auth.login': fixture.account={loggedIn:true,expired:false,nickname:'Fixture',userId:'fixture-user'};window.__fixtureEmit('qk:auth-changed',fixture.account);return snapshot(fixture.account);
           case 'auth.logout': fixture.account={loggedIn:false,expired:false};window.__fixtureEmit('qk:auth-changed',fixture.account);return snapshot(fixture.account);
-          case 'auth.quota': return snapshot(fixture.quota || {total:1000000, used:1, free:999999});
+          case 'auth.quota':
+            if (fixture.rejectQuota) throw new Error('Fixture quota unavailable');
+            return snapshot(fixture.quota || {total:1000000, used:1, free:999999});
           case 'auth.getUserInfo':
             if (fixture.deferUserInfo) await new Promise(resolve => { window.__finishUserInfo = resolve; });
             return snapshot(fixture.account);
@@ -231,6 +248,7 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
           case 'hub.setOptIn': fixture.settings.serverOptIn=!!p.optIn;fixture.settings.serverPrompted=true;fixture.settings.telemetryOptIn=!!p.optIn&&(p.includeTelemetry===true||fixture.settings.telemetryOptIn===true);return {available:true,optIn:fixture.settings.serverOptIn,prompted:true,telemetryOptIn:!!fixture.settings.telemetryOptIn,baseUrl:'https://example.invalid',region:'海外节点 · Tokyo (JP)',currentVersion:'1.0.0',recommendedAssetKey:'macos-arm64',cryptoSummary:'HTTPS TLS 1.3 + X25519/AES-256-GCM 端到端加密 + Ed25519 签名校验'};
           case 'hub.checkUpdate': {
             if (!fixture.settings.serverOptIn) throw {code:'OPT_IN_REQUIRED',message:'未开启连接'};
+            if (fixture.delayUpdateCheck) await new Promise(resolve => fixture.releaseUpdateCheck=resolve);
             return snapshot(fixture.hubLatest);
           }
           case 'hub.downloadUpdate': {
@@ -344,8 +362,17 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
             if (p.pathNo === '1') {
               return { finish: true, totalFileCount: 3, page: 1, size: 100, count: 1, tqGap: 500, list: [{ name: 'inside.md', isFolder: false, path: 'docs/inside.md', pathNo: '1/1', size: 2048, updatedAt: 1763817600000 }] };
             }
+            if (p.page === 2) {
+              await new Promise(resolve => setTimeout(resolve, 100));
+              if (fixture.archivePageFailsOnce) {
+                fixture.archivePageFailsOnce = false;
+                throw { code: 'NETWORK', message: '下一页暂时无法取得' };
+              }
+              return { finish: true, totalFileCount: 3, page: 2, size: 100, count: 3, tqGap: 500,
+                list: [{ name: 'notes.txt', isFolder: false, path: 'notes.txt', pathNo: '3', size: 12 }] };
+            }
             return {
-              finish: true, totalFileCount: 3, page: 1, size: 100, count: 2, tqGap: 500,
+              finish: true, totalFileCount: 3, page: 1, size: 100, count: 3, tqGap: 500,
               list: [
                 { name: 'docs', isFolder: true, path: 'docs', pathNo: '1', size: 0, updatedAt: 1763817600000 },
                 { name: 'readme.txt', isFolder: false, path: 'readme.txt', pathNo: '2', size: 1024, updatedAt: 1763817600000 }
@@ -388,6 +415,12 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
             if (!fixture.account.loggedIn) throw {code:'NEED_LOGIN',message:'请先登录'};
             if (fixture.folderOpsMode) {
               const tree = fixture.folderTree || {};
+              if (fixture.scanProbe && String(p.pdirFid).startsWith('stress-')) {
+                fixture.scanProbe.active++;
+                fixture.scanProbe.peak = Math.max(fixture.scanProbe.active, fixture.scanProbe.peak);
+                await new Promise(resolve => setTimeout(resolve, 4));
+                fixture.scanProbe.active--;
+              }
               const rawList = tree[p.pdirFid] || [];
               const deleted = fixture.deletedFids || new Set();
               const filtered = rawList.filter(it => !deleted.has(it.fid));
@@ -442,6 +475,12 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
             return (p.taskIds || []).map(id => ({taskId:id, status: done ? 2 : 1, done}));
           }
           case 'fs.rename': fixture.names[p.fid]=p.name;return {done:true};
+          case 'transfer.sync': {
+            if (!fixture.deltaTransfers) throw {code:'INVALID_ARG',message:'legacy transfer backend'};
+            const revision = fixture.transferRevision || 1;
+            if (p.after === revision) return {revision};
+            return {revision,full:p.after == null,tasks:snapshot(p.after == null ? fixture.tasks : fixture.changedTasks)};
+          }
           case 'transfer.list': {
             if (fixture.holdTransfers) return new Promise(resolve => fixture.releaseTransfers=resolve);
             return snapshot(fixture.tasks);
@@ -461,6 +500,16 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
             emitTasks();return null;
           }
           case 'transfer.clear': fixture.tasks=fixture.tasks.filter(task=>!p.ids.includes(task.id));emitTasks();return null;
+          case 'transfer.remove': {
+            const requested = new Set(p.ids);
+            let removed = 0;
+            fixture.tasks = fixture.tasks.filter(task => {
+              if (!requested.has(task.id) || ['running','pending'].includes(task.status)) return true;
+              removed++; return false;
+            });
+            emitTasks();
+            return {removed, skipped:requested.size-removed,cleanupFailed:0};
+          }
           case 'transfer.pauseAll': {
             let count=0;fixture.tasks.forEach(t=>{if(t.status==='running'||t.status==='queued'){t.status='paused';t.speed=0;count++;}});
             emitTasks();return {count};
@@ -488,7 +537,8 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
         }
       }}
     };` });
-  const navigation = await cdp('Page.navigate', { url: pathToFileURL(path.join(__dirname, '../src/renderer/index.html')).href });
+  const rendererUrl = pathToFileURL(path.join(__dirname, '../src/renderer/index.html'));
+  const navigation = await cdp('Page.navigate', { url: rendererUrl.href });
   assert.ok(!navigation.errorText, navigation.errorText);
   const fixtureDeadline = Date.now() + 20000;
   while (!(await evaluate('!!(window.QKUI && QKUI.state.loadedOnce && !QKUI.state.loading)'))) {
@@ -730,6 +780,26 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
     assert.equal(await evaluate('QKUI.state.transfers[0].status'), 'paused');
   });
 
+  await t.test('selecting all paused tasks spans pages and preserves running transfers', async () => {
+    await evaluate(`__fixture.olderTasks=__fixture.tasks;__fixture.tasks=Array.from({length:245},(_,i)=>({
+      id:'bulk-'+i,kind:'download',name:'file-'+i,status:'paused',size:100,transferred:25,speed:0,eta:-1
+    }));__fixture.tasks.push({id:'keep-running',kind:'download',name:'Running',status:'running',size:100,transferred:2});
+    __fixtureEmit('qk:transfer-update',__fixture.tasks);QKUI.setView('transfers')`);
+    await click('[data-tfilter="paused"]');
+    assert.equal(await evaluate('document.querySelectorAll(".trow").length'), 120);
+    await click('#transfer-select-all');
+    await click('#btn-transfer-next');
+    assert.equal(await evaluate('document.querySelectorAll(".trow .tselect:checked").length'), 120);
+    await click('#btn-transfer-remove');
+    await until('!!document.querySelector(".overlay:not(.overlay-out) .dlg-confirm")', 'bulk removal confirmation');
+    await click('.overlay:not(.overlay-out) .dlg-foot .btn:last-child');
+    await until('QKUI.state.transfers.length===1', 'queue waits for confirmed removal');
+    assert.equal(await evaluate('QKUI.state.transfers[0].id'), 'keep-running');
+    assert.equal(await evaluate('__fixtureCalls.filter(c=>c.method==="transfer.remove").at(-1).params.ids.length'), 245);
+    await evaluate('__fixture.tasks=__fixture.olderTasks;__fixtureEmit("qk:transfer-update",__fixture.tasks)');
+    await click('[data-tfilter="all"]');
+  });
+
   await t.test('logout clears account files, selection, quota and invalidates an in-flight page; login reloads', async () => {
     await evaluate('QKUI.setView("files");__fixture.holdPage=true;QKUI.reload()');
     await until('typeof __fixture.releasePage==="function"', 'pending page');
@@ -888,6 +958,30 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
     assert.notEqual(await evaluate('getComputedStyle(document.querySelector(".acct-quota-text")).display'), 'none', 'topbar remaining space must stay visible at 1200px');
     assert.ok((await evaluate('document.getElementById("set-account-hint").textContent')).includes('剩余可用 8.00 GB'), 'settings account hint includes remaining quota');
 
+    // Returning to the app repeatedly after a timed-out background request must not retry each time.
+    const quotaCalls = await evaluate(`(async () => {
+      const originalNow = Date.now;
+      const nextPoll = originalNow() + 90001;
+      const requests = () => __fixtureCalls.filter(call => call.method === 'auth.quota');
+      const start = requests().length;
+      try {
+        Date.now = () => nextPoll;
+        __fixture.rejectQuota = true;
+        await QKUI.silentRefreshAccountAndQuota({force:true});
+        for (let i = 0; i < 3; i++) {
+          document.dispatchEvent(new Event('visibilitychange'));
+          await new Promise(resolve => setTimeout(resolve, 0));
+        }
+        await QKUI.silentRefreshAccountAndQuota({force:true,manual:true});
+        return requests().slice(start).map(call => call.params?.background === true);
+      } finally {
+        Date.now = originalNow;
+        __fixture.rejectQuota = false;
+      }
+    })()`);
+    assert.deepEqual(quotaCalls, [true, false], 'background failure is coalesced while explicit refresh still works');
+    assert.ok((await evaluate('document.getElementById("sidebar-quota-free").textContent')).includes('8.00 GB'), 'quota failure preserves the last successful value');
+
     // 5. 下载目录：设置「每次询问目录」后单次下载可指定独立路径，且不覆盖默认目录
     await evaluate('QKUI.setView("settings")');
     await click('#set-ask-dl-dir [data-ask-dl="on"]');
@@ -1028,6 +1122,13 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
     await evaluate('document.getElementById("archive-pwd-input").value="secret123"');
     await click('#archive-pwd-submit');
     await until('document.querySelectorAll(".archive-row").length===2', 'archive root unlocked and listed');
+    await evaluate('__fixture.archivePageFailsOnce=true; const more=document.querySelector(".picker-more"); more.click(); more.click()');
+    await until('document.querySelector(".picker-more")?.textContent==="重试加载更多"', 'failed next page can be retried');
+    assert.equal(await evaluate('document.querySelectorAll(".archive-row").length'), 2, 'existing archive entries survive page failure');
+    assert.equal(await evaluate('__fixtureCalls.filter(c=>c.method==="archive.preview" && c.params.page===2).length'), 1,
+      'repeated next-page clicks share one request');
+    await click('.picker-more');
+    await until('document.querySelectorAll(".archive-row").length===3', 'archive next page appended once');
     await capture('cloud-archive-modal');
     // 钻取子目录 docs
     await click('.archive-row[data-path-no="1"] .picker-enter');
@@ -1083,7 +1184,7 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
     await evaluate('__fixture.cloudToolsMode=false;QKUI.setInspectorOpen(false);QKUI.setView("files")');
   });
 
-  await t.test('folder delete auto-refreshes, recursive folder download preserves subdirs, and feedback history supports two-way replies', async () => {
+  await t.test('folder delete auto-refreshes, recursive folder download preserves subdirs, and feedback history supports two-way replies', async (folderTests) => {
     // 1. 文件夹异步删除：提交后立即乐观移除 + 异步任务完成后自动刷新目录
     await evaluate(`
       __fixture.customSaveDir = '';
@@ -1152,6 +1253,29 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
     await click('.row[data-fid="dir-empty"] .op[data-op="download"]');
     await until('document.getElementById("toasts").textContent.includes("没有可下载的文件")', 'empty folder friendly toast');
     assert.equal(await evaluate('__fixtureCalls.filter(c=>c.method==="transfer.download").length'), dlBeforeEmpty);
+
+    await folderTests.test('one folder scans multiple branches at once, reaches 35 levels and downloads over 5,000 files', async () => {
+      const before = await evaluate('__fixtureCalls.filter(c=>c.method==="transfer.download").length');
+      await evaluate(`(() => {
+        const tree = __fixture.folderTree;
+        const folder = fid => ({fid,name:fid,dir:true,size:0,pdirFid:'0'});
+        tree['0'].push(folder('stress-root'));
+        tree['stress-root'] = [folder('stress-d0'),folder('stress-bulk'),folder('stress-empty1'),folder('stress-empty2')];
+        for (let i=0;i<34;i++) tree['stress-d'+i]=[folder('stress-d'+(i+1))];
+        tree['stress-d34'] = [{fid:'deep-leaf',name:'deep.txt',dir:false}];
+        tree['stress-bulk'] = Array.from({length:5100},(_,i)=>({fid:'stress-file-'+i,name:'file-'+i,dir:false}));
+        __fixture.scanProbe={active:0,peak:0};
+        QKUI.navigate('0','全部文件',undefined,{skipCache:true});
+      })()`);
+      await click('.row[data-fid="stress-root"] .op[data-op="download"]');
+      await until('document.querySelector(".overlay:not(.overlay-out) .dlg-msg")?.textContent.includes("5101")', 'large scan confirmation');
+      await click('.overlay:not(.overlay-out) .dlg-foot .btn:last-child');
+      const calls = '__fixtureCalls.filter(c=>c.method==="transfer.download").slice('+before+')';
+      await until(calls+'.reduce((sum,c)=>sum+c.params.fids.length,0)===5101', 'all 5101 files queued');
+      assert.ok(await evaluate('__fixture.scanProbe.peak >= 3'));
+      assert.equal(await evaluate(calls+'.map(c=>c.params.relDirs[c.params.fids.indexOf("deep-leaf")]).find(Boolean).length'), 36);
+      await evaluate('delete __fixture.scanProbe;__fixture.folderTree["0"] = __fixture.folderTree["0"].filter(x=>x.fid!=="stress-root");__fixture.tasks=[];__fixtureEmit("qk:transfer-update",[])');
+    });
 
     // 3. 我的反馈历史与双向回复 UI
     await evaluate(`
@@ -1229,6 +1353,36 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
       assert.equal(await evaluate('__fixtureCalls.filter(c=>c.method==="hub.downloadUpdate").at(-1).params.assetKey'), key);
     }
 
+    await folderTests.test('an announcement opens the update controls before the server check finishes', async () => {
+      await evaluate(`__fixture.originalHub=__fixture.hubLatest;
+        __fixture.hubLatest={...__fixture.hubLatest,liveBanner:{id:'cta-fixture',enabled:true,
+          text:'可下载新版本',ctaLabel:'定位更新',ctaAction:'update'}};
+        QKUI.setView('settings');`);
+      await click('#btn-hub-check');
+      await until('!!document.querySelector("[data-banner=hub-live-banner] button.btn-primary")', 'update announcement shown');
+      await evaluate(`__fixture.delayUpdateCheck=true;QKUI.state.hub.latest=null;QKUI.setView('files');
+        __fixture.oldScroller=Element.prototype.scrollIntoView;
+        const button=document.getElementById('btn-hub-download');
+        __fixture.oldDownloadScroller=button.scrollIntoView;
+        Element.prototype.scrollIntoView=function(){__fixture.scrolledTo=this.id;};
+        button.scrollIntoView=Element.prototype.scrollIntoView;`);
+      try {
+        await click('[data-banner="hub-live-banner"] button.btn-primary');
+        await until('QKUI.state.view==="settings" && typeof __fixture.releaseUpdateCheck==="function"', 'delayed check in background');
+        await until('["hub-update-summary","btn-hub-check"].includes(__fixture.scrolledTo)', 'settings update entry revealed immediately');
+        await evaluate('__fixture.delayUpdateCheck=false;__fixture.releaseUpdateCheck()');
+        await until('!QKUI.state.hub.checking', 'signed update result processed');
+        await evaluate('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))');
+        const entry = await evaluate('({target:__fixture.scrolledTo,active:document.activeElement.id,hidden:document.getElementById("btn-hub-download").hidden,disabled:document.getElementById("btn-hub-download").disabled,hasAsset:!!QKUI.state.hub.latest?.recommendedAsset,assetKey:QKUI.state.hub.latest?.recommendedAssetKey,setting:QKUI.state.settings.serverOptIn})');
+        assert.equal(entry.target, 'btn-hub-download', JSON.stringify(entry));
+        assert.equal(entry.active, 'btn-hub-download', JSON.stringify(entry));
+        const phases = await evaluate('__fixtureCalls.filter(c=>c.method==="hub.recordEvent" && c.params.code==="UPDATE_FLOW").map(c=>c.params.meta.phase)');
+        assert.ok(phases.includes('notice_click') && phases.includes('settings_open'));
+      } finally {
+        await evaluate('Element.prototype.scrollIntoView=__fixture.oldScroller;document.getElementById("btn-hub-download").scrollIntoView=__fixture.oldDownloadScroller;__fixture.hubLatest=__fixture.originalHub;__fixture.delayUpdateCheck=false;if(__fixture.releaseUpdateCheck)__fixture.releaseUpdateCheck()');
+      }
+    });
+
     // 4b. Linux AppImage 场景（无中转直链）：隐藏直链下载，显示 AppImage 专属中文指引并高亮 GitHub 下载按钮
     await evaluate(`
       __fixture.hubLatest = Object.assign({}, __fixture.hubLatest, {
@@ -1295,4 +1449,13 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
     await evaluate('document.querySelector(".overlay .btn-ghost")?.click();__fixture.cloudToolsMode=false;__fixture.asyncDeleteMode=false;QKUI.setView("files")');
   });
 
+  await t.test('Hub update and feedback polling survives authentication completing after Hub startup', async () => {
+    await cdp('Page.navigate', { url: new URL('?hubBeforeAuth=1', rendererUrl).href });
+    await until('typeof window.__completeBootAuth === "function" && window.__hubPollIntervals.size === 1', 'Hub started while authentication was pending');
+    await evaluate('window.__completeBootAuth()');
+    await until('performance.getEntriesByName("qdl-ui-ready").length > 0 && !QKUI.state.hub.checking && !QKUI.state.hub.feedbackLoading', 'startup finished');
+    assert.equal(await evaluate('window.__hubPollIntervals.size'), 1, 'completing startup keeps the background Hub poll');
+    await evaluate('__fixtureCalls.length=0;window.__hubPollIntervals.values().next().value()');
+    await until('__fixtureCalls.some(c=>c.method==="hub.checkUpdate") && __fixtureCalls.some(c=>c.method==="hub.listFeedback")', 'background poll checks both updates and feedback');
+  });
 });

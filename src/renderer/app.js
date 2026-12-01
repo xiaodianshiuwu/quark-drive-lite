@@ -157,11 +157,19 @@
   var cachedRowHeight = 46;
   var listFrame = null;
   var transferSeq = 0;
+  var transferRevision = null;
+  var transferCache = new Map();
+  var transferRefresh = null;
+  var transferRefreshAgain = false;
+  var transferSyncSupported = true;
+  var transferSelected = new Set();
+  var transferPage = 1;
+  var TRANSFER_PAGE_SIZE = 120;
   var prevTaskStatus = new Map();  // id -> previous status (驱动下载/上传完成自动刷新)
   var autoRefreshTimer = null;
   var quotaRefreshTimer = null;
   var hubPollTimer = null;
-  var lastQuotaRefreshAt = 0;
+  var lastQuotaAttemptAt = 0;
   var quotaRefresh = null;
   var profileRefresh = null;
   var quotaRefreshTicks = 0;
@@ -687,13 +695,14 @@
     prevTaskStatus.clear();
     transferBatchWasBulk = false;
     pendingFilesRefresh = false;
-    state.transfers = [];
-    state.transfersLoaded = false;
-    renderTransfers(true);
+    resetTransferView();
     quotaRefresh = null;
     profileRefresh = null;
+    lastQuotaAttemptAt = 0;
+    quotaRefreshTicks = 0;
     dirDetailCache.clear();
     dirDetailInflight.clear();
+    if (activeFolderScan) activeFolderScan.abort();
     state.recycle.items = [];
     state.recycle.selected.clear();
     state.recycle.page = 0;
@@ -907,10 +916,10 @@
     if (quotaRefresh && sameAccountSession(quotaRefresh.account) && (!manual || quotaRefresh.manual)) return quotaRefresh.promise;
     var request = { account: account, manual: !!manual };
     quotaRefresh = request;
+    lastQuotaAttemptAt = Date.now();
     request.promise = API.auth.quota(manual ? undefined : { background: true }).then(function (q) {
       if (quotaRefresh !== request || !sameAccountSession(account) || !q || typeof q.total !== 'number' || q.total <= 0) return;
       state.quota = q;
-      lastQuotaRefreshAt = Date.now();
       renderAccount();
       if (state.view === 'settings') renderSettings();
     }).catch(function () { /* 容量暂时不可用时保留上一次数据 */ }).finally(function () {
@@ -2002,8 +2011,9 @@
       updateSelectAll();
       renderStatusBar();
       renderInspector();
+      return true;
     } catch (err) {
-      if (seq !== listSeq) return;
+      if (seq !== listSeq) return false;
       clearSkeleton();
       if (silent) return;
       state.loadedOnce = true;
@@ -2011,6 +2021,7 @@
       if (state.items.length === 0) {
         renderEmpty(e.message || '读取目录失败', true, { login: API.isNeedLogin(e) });
       }
+      return false;
     } finally {
       if (seq !== listSeq) return;
       if (!silent) {
@@ -2068,7 +2079,6 @@
       clearTimeout(transferRefreshTimer);
       transferRefreshTimer = null;
     }
-    stopHubPollLoop();
   }
 
   function startHubPollLoop() {
@@ -2239,11 +2249,12 @@
       r.cb.setAttribute('aria-label', '选择 ' + item.name);
     }
     var cachedDir = item.dir ? dirDetailCache.get(fid) : null;
-    var sizeText = item.dir
-      ? (cachedDir ? (cachedDir.size > 0 ? fmtSize(cachedDir.size) : '0 B') : '—')
-      : fmtSize(item.size);
+    var hasDirSize = cachedDir && Number.isFinite(cachedDir.size);
+    var sizeText = item.dir ? (hasDirSize ? fmtSize(cachedDir.size) : '—') : fmtSize(item.size);
     if (r.sizeEl.textContent !== sizeText) r.sizeEl.textContent = sizeText;
-    var sizeTitle = (item.dir && cachedDir) ? ('共 ' + fmtInt(cachedDir.items) + ' 项' + (cachedDir.finished ? '' : '（统计中）')) : '';
+    var sizeTitle = hasDirSize
+      ? ('共 ' + fmtInt(cachedDir.items) + ' 项' + (cachedDir.failed ? '（上次统计）' : cachedDir.finished ? '' : '（统计中）'))
+      : (cachedDir && cachedDir.failed ? '暂未取得文件夹大小' : '');
     if (r.sizeEl.title !== sizeTitle) r.sizeEl.title = sizeTitle;
     var timeText = fmtTime(item.updatedAt || item.createdAt);
     if (r.timeEl.textContent !== timeText) r.timeEl.textContent = timeText;
@@ -2684,27 +2695,28 @@
     if (!key || !API.has('fs', 'dirDetail')) return null;
     var cached = dirDetailCache.get(key);
     var now = Date.now();
-    if (!o.force && cached && cached.failed && (now - cached.ts) < runtimeTuning.dirDetailNegCacheMs) {
+    if (!o.force && !o.manual && cached && cached.failed && (now - cached.ts) < runtimeTuning.dirDetailNegCacheMs) {
       return null;
     }
     if (!o.force && cached && !cached.failed && cached.finished && (now - cached.ts) < 60000) {
       return cached;
     }
-    if (!o.force && dirDetailInflight.has(key)) {
-      return dirDetailInflight.get(key);
-    }
+    var inflight = dirDetailInflight.get(key);
+    if (inflight && (inflight.manual || !o.manual)) return inflight.promise;
     var account = state.account;
-    var p = (async function () {
+    var request = { manual: !!o.manual, promise: null };
+    dirDetailInflight.set(key, request);
+    request.promise = (async function () {
       try {
         var res = await API.fs.dirDetail(key, o.manual ? undefined : { background: true });
-        if (dirDetailInflight.get(key) !== p || !sameAccountSession(account)) return null;
-        if (!res || typeof res !== 'object') {
-          dirDetailCache.set(key, { fid: key, failed: true, ts: Date.now() });
-          return null;
+        if (dirDetailInflight.get(key) !== request || !sameAccountSession(account)) return null;
+        var validSize = res && res.size != null && Number.isFinite(Number(res.size));
+        if (!res || typeof res !== 'object' || (!validSize && res.finished !== false)) {
+          throw new Error('目录详情缺少有效大小');
         }
         var entry = {
           fid: key,
-          size: Math.max(0, Number(res.size) || 0),
+          size: validSize ? Math.max(0, Number(res.size)) : cached && cached.size,
           items: Math.max(0, Number(res.items) || 0),
           finished: res.finished !== false,
           failed: false,
@@ -2719,18 +2731,19 @@
         }
         return entry;
       } catch (_) {
-        if (dirDetailInflight.get(key) === p && sameAccountSession(account)) {
+        if (dirDetailInflight.get(key) === request && sameAccountSession(account)) {
           dirDetailCache.set(key, Object.assign({}, cached, { fid: key, failed: true, ts: Date.now() }));
           var failedItem = findItem(key);
+          var failedRow = rowMap.get(key);
+          if (failedItem && failedRow) updateRow(failedRow, failedItem);
           if (failedItem && state.inspectorOpen && state.inspectorFid === key) renderInspector(failedItem);
         }
         return null;
       } finally {
-        if (dirDetailInflight.get(key) === p) dirDetailInflight.delete(key);
+        if (dirDetailInflight.get(key) === request) dirDetailInflight.delete(key);
       }
     })();
-    dirDetailInflight.set(key, p);
-    return p;
+    return request.promise;
   }
 
   /**
@@ -2810,7 +2823,10 @@
       if (files > 0) addMultiKv('已选文件大小', fmtSize(fileBytes));
 
       if (dirs > 0 && API.has('fs', 'dirDetail')) {
-        var allCached = selDirs.every(function (d) { return dirDetailCache.has(String(d.fid)); });
+        var allCached = selDirs.every(function (d) {
+          var cached = dirDetailCache.get(String(d.fid));
+          return cached && cached.finished && Number.isFinite(cached.size);
+        });
         if (allCached) {
           var dirBytes = 0;
           var dirItems = 0;
@@ -2836,7 +2852,7 @@
             workers.push((async function () {
               while (queue.length) {
                 var next = queue.shift();
-                if (next) await fetchDirDetail(next.fid, { force: true });
+                if (next) await fetchDirDetail(next.fid, { force: true, manual: true });
               }
             })());
           }
@@ -2945,8 +2961,8 @@
           if (state.inspectorOpen && state.inspectorFid === fidStr) renderInspector(item);
         });
       });
-      if (dInfo && dInfo.failed && dInfo.size == null) {
-        addKv('文件夹大小', '暂未取得 · 可点击重试', { actionBtn: refreshDirBtn });
+      if (dInfo && !Number.isFinite(dInfo.size)) {
+        addKv('文件夹大小', dInfo.failed ? '暂未取得 · 可点击重试' : '正在统计…', { actionBtn: refreshDirBtn });
       } else if (dInfo) {
         var sizeStr = (dInfo.size > 0 ? fmtSize(dInfo.size) : '0 B') + '（' + fmtInt(dInfo.size) + ' 字节）';
         addKv('文件夹大小', dInfo.failed ? ('上次统计 · ' + sizeStr) : (dInfo.finished ? sizeStr : ('统计中 · 当前 ' + fmtSize(dInfo.size))), { actionBtn: refreshDirBtn });
@@ -3464,13 +3480,27 @@
         if (hasMore) {
           var moreBtn = h('button', 'btn btn-sm picker-more', '加载更多条目');
           moreBtn.type = 'button';
-          moreBtn.addEventListener('click', function () { loadPreview(currentPathNo, page + 1, true, 0); });
+          moreBtn.addEventListener('click', function () {
+            if (moreBtn.disabled) return;
+            moreBtn.disabled = true;
+            moreBtn.textContent = '正在加载更多条目…';
+            loadPreview(currentPathNo, page + 1, true, 0);
+          });
           listBox.appendChild(moreBtn);
         }
       }
 
+      function retryArchivePage(message) {
+        var moreBtn = listBox.querySelector('.picker-more');
+        if (!moreBtn) return;
+        moreBtn.disabled = false;
+        moreBtn.textContent = '重试加载更多';
+        moreBtn.title = message;
+        moreBtn.setAttribute('aria-label', message + '，重试加载更多');
+      }
+
       async function loadPreview(pathNo, page, append, pollAttempt) {
-        var seq = append ? previewSeq : ++previewSeq;
+        var seq = ++previewSeq;
         renderArchiveCrumbs();
         if (!append) {
           listBox.textContent = '';
@@ -3492,6 +3522,10 @@
               setTimeout(function () {
                 if (alive && seq === previewSeq) loadPreview(pathNo, page, append, pollAttempt + 1);
               }, gap);
+              return;
+            }
+            if (append) {
+              retryArchivePage('云端仍在解析压缩包结构，请稍后重试');
               return;
             }
             listBox.textContent = '';
@@ -3523,6 +3557,10 @@
             listBox.textContent = '';
             listBox.appendChild(h('div', 'picker-empty', '输入正确密码后将展示压缩包内文件目录'));
             setTimeout(function () { try { pwdInput.focus(); } catch (_) {} }, 20);
+            return;
+          }
+          if (append) {
+            retryArchivePage(e.message || '读取压缩包目录失败');
             return;
           }
           listBox.textContent = '';
@@ -4196,163 +4234,193 @@
     return true;
   }
 
-  var MAX_FOLDER_DOWNLOAD_FILES = 5000;
-  var MAX_FOLDER_DOWNLOAD_DEPTH = 24;
   var FOLDER_DOWNLOAD_CONFIRM_THRESHOLD = 200;
+  var folderDownloadScanning = false;
+  var activeFolderScan = null;
 
-  /** 递归收集所选文件与文件夹内的所有可下载子文件，并保留相对目录路径段数组。 */
-  async function collectDownloadEntries(items) {
+  /** Add pages and children as requests finish, including when only one root was selected. */
+  async function collectDownloadEntries(items, signal, account, onProgress) {
     var entries = [];
     var queue = [];
-    var visitedDirs = new Set();
+    var seenDirs = new Set();
+    var seenRootNames = new Set();
     var scannedDirs = 0;
-    var truncated = false;
-    var usedRootNames = new Map();
+    var failedDirs = 0;
 
-    var uniqueRootSegment = function (name) {
-      var base = String(name || '未命名文件夹').trim() || '未命名文件夹';
-      var count = usedRootNames.get(base) || 0;
-      usedRootNames.set(base, count + 1);
-      return count === 0 ? base : (base + ' (' + (count + 1) + ')');
-    };
-
-    (items || []).forEach(function (it) {
-      if (!it || !it.fid) return;
-      if (it.dir) {
-        var fid = String(it.fid);
-        if (!visitedDirs.has(fid)) {
-          visitedDirs.add(fid);
-          queue.push({ fid: fid, relDir: [uniqueRootSegment(it.name)], depth: 1 });
-        }
-      } else {
-        entries.push({ fid: String(it.fid), name: it.name || String(it.fid), relDir: [] });
+    function addFolder(item, parent) {
+      var fid = String(item.fid);
+      if (seenDirs.has(fid)) return;
+      seenDirs.add(fid);
+      var name = String(item.name || '未命名文件夹').trim() || '未命名文件夹';
+      if (!parent.length) {
+        var base = name;
+        var suffix = 2;
+        while (seenRootNames.has(name)) name = base + ' (' + suffix++ + ')';
+        seenRootNames.add(name);
       }
+      queue.push({ fid: fid, relDir: parent.concat(name), page: 1, pages: new Set(), files: new Set() });
+    }
+
+    items.filter(function (item) { return item && item.fid; }).forEach(function (item) {
+      if (item.dir) addFolder(item, []);
+      else entries.push({ fid: String(item.fid), name: item.name || String(item.fid), relDir: [] });
     });
 
-    var concurrency = Math.min(4, Math.max(1, queue.length));
-    var workers = [];
-    for (var w = 0; w < concurrency; w++) {
-      workers.push((async function () {
-        while (queue.length && !truncated) {
-          var node = queue.shift();
-          if (!node) break;
-          scannedDirs += 1;
-          var page = 1;
-          while (!truncated) {
-            var res = await API.fs.list({ pdirFid: node.fid, page: page, size: 100 });
-            var list = (res && Array.isArray(res.list)) ? res.list : [];
-            for (var i = 0; i < list.length; i++) {
-              var child = list[i];
-              if (!child || !child.fid) continue;
-              if (child.dir) {
-                var childFid = String(child.fid);
-                if (!visitedDirs.has(childFid) && node.depth < MAX_FOLDER_DOWNLOAD_DEPTH) {
-                  visitedDirs.add(childFid);
-                  queue.push({
-                    fid: childFid,
-                    relDir: node.relDir.concat([String(child.name || '未命名文件夹')]),
-                    depth: node.depth + 1
-                  });
-                }
-              } else {
-                entries.push({
-                  fid: String(child.fid),
-                  name: child.name || String(child.fid),
-                  relDir: node.relDir
-                });
-                if (entries.length >= MAX_FOLDER_DOWNLOAD_FILES) {
-                  truncated = true;
-                  break;
-                }
-              }
-            }
-            if (!res || !res.hasMore || !list.length || page >= 500) break;
-            page += 1;
+    return new Promise(function (resolve, reject) {
+      var active = 0;
+      var failure = null;
+      var head = 0;
+      var reportedAt = 0;
+      function canceled() { return signal.aborted || !sameAccountSession(account); }
+      function finish() {
+        signal.removeEventListener('abort', finish);
+        if (failure && !canceled()) reject(failure);
+        else resolve({ entries: entries, scannedDirs: scannedDirs, failedDirs: failedDirs, canceled: canceled() });
+      }
+      signal.addEventListener('abort', finish, { once: true });
+      async function readPage(job) {
+        if (job.page === 1) scannedDirs += 1;
+        try {
+          var response = await API.fs.list({ pdirFid: job.fid, page: job.page, size: 100 });
+          if (canceled() || failure) return;
+          var list = response && response.list;
+          if (!Array.isArray(list)) { failedDirs += 1; return; }
+          var fingerprint = JSON.stringify(list.map(function (item) { return item && item.fid; }));
+          if (job.pages.has(fingerprint) || (!list.length && response.hasMore)) {
+            failedDirs += 1;
+            return;
           }
+          if (response.hasMore) job.pages.add(fingerprint);
+          list.forEach(function (item) {
+            if (!item || !item.fid) return;
+            var fid = String(item.fid);
+            if (item.dir) addFolder(item, job.relDir);
+            else if (!job.files.has(fid)) {
+              job.files.add(fid);
+              entries.push({ fid: fid, name: item.name || fid, relDir: job.relDir });
+            }
+          });
+          if (response.hasMore && list.length) {
+            job.page += 1;
+            queue.push(job);
+          }
+          if (Date.now() - reportedAt >= 250) {
+            reportedAt = Date.now();
+            onProgress(scannedDirs, entries.length);
+          }
+        } catch (err) {
+          if (canceled()) return;
+          if (API.isNeedLogin(err)) failure = err;
+          else failedDirs += 1;
         }
-      })());
-    }
-    await Promise.all(workers);
-    return { entries: entries, scannedDirs: scannedDirs, truncated: truncated };
+      }
+      function feed() {
+        while (!failure && !canceled() && active < 4 && head < queue.length) {
+          var job = queue[head];
+          queue[head++] = null;
+          active += 1;
+          readPage(job).finally(function () { active -= 1; feed(); });
+        }
+        if (head >= 1024) {
+          queue = queue.slice(head);
+          head = 0;
+        }
+        if (!active) finish();
+      }
+      feed();
+    });
   }
-
-  var folderDownloadScanning = false;
 
   async function downloadItems(items, opts) {
     var o = opts || {};
     if (!ensureLoggedInForWrite('下载')) return;
     var selected = (items || []).filter(Boolean);
     if (!selected.length) { toast('warn', '请先选择要下载的项目'); return; }
-    var hasDirs = selected.some(function (i) { return !!i.dir; });
+    var account = state.account;
+    var hasDirs = selected.some(function (item) { return !!item.dir; });
     if (hasDirs && folderDownloadScanning) {
-      toast('info', '正在扫描文件夹子文件，请稍候…');
+      toast('info', '正在处理已选文件夹，请稍候');
       return;
     }
-
-    var dir = state.settings.downloadDir;
-    var shouldPick = !!o.pickDir || !!state.settings.askDownloadDir || !dir;
-    if (shouldPick) {
-      var hadDefault = !!dir;
-      try {
-        dir = await API.dialog.saveDir(dir || undefined);
-      } catch (err) { reportError(err, '选择下载目录失败'); return; }
-      if (!dir) { toast('warn', '未选择下载目录，已取消下载'); return; }
-      if (!hadDefault) await saveSettings({ downloadDir: dir });
-    }
-
-    var entries;
-    var scannedDirs = 0;
-    var truncated = false;
-    if (hasDirs) {
-      folderDownloadScanning = true;
-      toast('info', '正在扫描文件夹内的子文件…');
-      try {
-        var collected = await collectDownloadEntries(selected);
-        entries = collected.entries;
-        scannedDirs = collected.scannedDirs;
-        truncated = collected.truncated;
-      } catch (err) {
-        reportError(err, '扫描文件夹内容失败');
-        return;
-      } finally {
-        folderDownloadScanning = false;
-      }
-      if (!entries.length) {
-        toast('warn', '所选文件夹内没有可下载的文件');
-        return;
-      }
-      if (entries.length > FOLDER_DOWNLOAD_CONFIRM_THRESHOLD || truncated) {
-        var confirmed = await confirmDialog({
-          title: '确认批量下载文件夹',
-          message: '共扫描到 ' + entries.length + ' 个子文件（涉及 ' + scannedDirs + ' 个目录），将按原目录结构下载到目标文件夹。',
-          detail: truncated
-            ? ('已达到单次批量下载上限（' + MAX_FOLDER_DOWNLOAD_FILES + ' 个文件），超出部分请分目录下载。')
-            : '确认后将全部加入下载队列并自动创建对应子目录。',
-          confirmText: '开始下载 (' + entries.length + ')'
-        });
-        if (!confirmed) return;
-      }
-    } else {
-      entries = selected.map(function (f) {
-        return { fid: f.fid, name: f.name, relDir: [] };
-      });
-    }
-
+    if (hasDirs) folderDownloadScanning = true;
+    var queued = 0;
     try {
-      var payload = {
-        fids: entries.map(function (f) { return f.fid; }),
-        localDir: dir,
-        names: entries.map(function (f) { return f.name; })
-      };
-      if (entries.some(function (f) { return f.relDir && f.relDir.length > 0; })) {
-        payload.relDirs = entries.map(function (f) { return f.relDir || []; });
+      var dir = state.settings.downloadDir;
+      if (o.pickDir || state.settings.askDownloadDir || !dir) {
+        var hadDefault = !!dir;
+        try { dir = await API.dialog.saveDir(dir || undefined); }
+        catch (err) { reportError(err, '选择下载目录失败'); return; }
+        if (!dir) { toast('warn', '未选择下载目录，已取消下载'); return; }
+        if (!hadDefault) await saveSettings({ downloadDir: dir });
       }
-      var ids = await API.transfer.download(payload);
-      var n = Array.isArray(ids) ? ids.length : entries.length;
-      toast('ok', '已加入下载队列：' + n + ' 个文件' + (hasDirs ? '（已保留目录结构）' : ''));
-      refreshTransfers();
+      if (!sameAccountSession(account)) return;
+
+      var entries;
+      if (hasDirs) {
+        var scan = new AbortController();
+        activeFolderScan = scan;
+        banner('folder-download-scan', 'info', '正在扫描文件夹', [
+          { label: '取消扫描', onClick: function () { scan.abort(); clearBanner('folder-download-scan'); } }
+        ]);
+        var collected;
+        try {
+          collected = await collectDownloadEntries(selected, scan.signal, account, function (dirs, files) {
+            var label = el.banners.querySelector('[data-banner="folder-download-scan"] .banner-text');
+            if (label) label.textContent = '正在扫描 · ' + dirs + ' 个目录 · 已找到 ' + files + ' 个文件';
+          });
+        } catch (err) { reportError(err, '扫描文件夹内容失败'); return; }
+        finally {
+          activeFolderScan = null;
+          clearBanner('folder-download-scan');
+        }
+        if (collected.canceled) { toast('info', '已停止扫描'); return; }
+        entries = collected.entries;
+        if (!entries.length) {
+          toast('warn', collected.failedDirs ? '文件夹读取失败，请重试' : '所选文件夹内没有可下载的文件');
+          return;
+        }
+        if (entries.length > FOLDER_DOWNLOAD_CONFIRM_THRESHOLD || collected.failedDirs) {
+          var confirmed = await confirmDialog({
+            title: collected.failedDirs ? '部分文件夹未能完整读取' : '确认批量下载文件夹',
+            message: '已找到 ' + entries.length + ' 个文件，扫描了 ' + collected.scannedDirs + ' 个目录。',
+            detail: collected.failedDirs
+              ? collected.failedDirs + ' 个目录未能完整读取。可以下载已找到的文件，或取消后重试。'
+              : '确认后将全部加入下载队列并保留目录结构。',
+            confirmText: '下载 ' + entries.length + ' 个文件'
+          });
+          if (!confirmed) return;
+        }
+      } else {
+        entries = selected.map(function (file) { return { fid: file.fid, name: file.name, relDir: [] }; });
+      }
+
+      // Keep IPC requests below the Web request-body budget while allowing any number of files.
+      for (var start = 0; start < entries.length;) {
+        if (!sameAccountSession(account)) break;
+        var payload = { fids: [], localDir: dir, names: [] };
+        var relDirs = [];
+        var estimatedBytes = 0;
+        do {
+          var file = entries[start++];
+          payload.fids.push(file.fid);
+          payload.names.push(file.name);
+          relDirs.push(file.relDir);
+          estimatedBytes += 3 * JSON.stringify(file).length;
+        } while (start < entries.length && payload.fids.length < 2000 && estimatedBytes < 512 * 1024);
+        if (relDirs.some(function (segments) { return segments.length; })) payload.relDirs = relDirs;
+        var ids = await API.transfer.download(payload);
+        queued += Array.isArray(ids) ? ids.length : payload.fids.length;
+      }
+      if (queued) {
+        toast(queued === entries.length ? 'ok' : 'warn', '已将 ' + queued + ' 个文件加入下载队列'
+          + (queued < entries.length ? '，其余文件尚未入队' : ''));
+      }
     } catch (err) {
+      if (queued) toast('warn', '已有 ' + queued + ' 个文件加入下载队列');
       reportError(err, '下载失败');
+    } finally {
+      if (hasDirs) folderDownloadScanning = false;
+      if (queued) refreshTransfers();
     }
   }
 
@@ -4569,6 +4637,10 @@
    * 传输列表
    * ================================================================== */
 
+  function canRemoveTransfer(task) {
+    return ['paused', 'error', 'canceled', 'done'].includes(task.status);
+  }
+
   function transferActions(t) {
     var acts = [];
     if (t.status === 'running' || t.status === 'pending') {
@@ -4603,12 +4675,15 @@
   }
 
   function transferRowSig(t) {
-    return [t.status, t.transferred, t.size, t.speed, t.eta, t.error || '', t.errorCode || '', t.attempts || 0, t.name || '', t.localDir || ''].join('|');
+    return [t.status, t.transferred, t.size, t.speed, t.eta, t.error || '', t.errorCode || '', t.attempts || 0, t.name || '', t.localDir || '', !!t.persistenceWarning].join('|');
   }
 
   function createTransferRow(t) {
     var row = h('div', 'trow');
     row.dataset.id = t.id;
+    var select = h('input', 'tselect');
+    select.type = 'checkbox';
+    row.appendChild(select);
 
     var ic = h('span', 'ticon');
     ic.appendChild(icon(t.kind === 'upload' ? 'upload' : 'download'));
@@ -4653,6 +4728,7 @@
     row.appendChild(ops);
 
     row._refs = {
+      select: select,
       tname: tname,
       tpct: tpct,
       barFill: barFill,
@@ -4695,6 +4771,10 @@
       }
     }
 
+    var selectable = API.has('transfer', 'remove') && canRemoveTransfer(t);
+    row.classList.toggle('has-select', selectable);
+    r.select.hidden = !selectable;
+    r.select.setAttribute('aria-label', '选择任务 ' + t.name);
     var stText = STATUS_TEXT[t.status] || t.status;
     if (r.stateEl.textContent !== stText) r.stateEl.textContent = stText;
     row.dataset.status = t.status;
@@ -4712,6 +4792,7 @@
       ? ('失败：' + (t.error || '未知错误') + (t.errorCode ? '（' + t.errorCode + '）' : '') +
         (t.attempts ? ' · 已重试 ' + t.attempts + ' 次' : ''))
       : '';
+    if (t.persistenceWarning) errText += (errText ? ' · ' : '') + '任务状态尚未保存，请检查应用资料目录和磁盘空间';
     var showErr = !!errText;
     if (r.errEl.hidden === showErr) r.errEl.hidden = !showErr;
     if (r.errEl.textContent !== errText) r.errEl.textContent = errText;
@@ -4839,7 +4920,18 @@
     }
     state.transfersDirty = false;
     var list = state.transfers || [];
-    var visible = list.filter(matchTransferFilter);
+    var matching = list.filter(matchTransferFilter);
+    var pageCount = Math.max(1, Math.ceil(matching.length / TRANSFER_PAGE_SIZE));
+    transferPage = Math.min(transferPage, pageCount);
+    if (el.transferPages) {
+      el.transferPages.hidden = pageCount < 2;
+      el.transferPageNumber.textContent = transferPage + ' / ' + pageCount;
+      el.btnTransferPrev.disabled = transferPage === 1;
+      el.btnTransferNext.disabled = transferPage === pageCount;
+    }
+    syncTransferSelection(list, matching);
+    var offset = (transferPage - 1) * TRANSFER_PAGE_SIZE;
+    var visible = matching.slice(offset, offset + TRANSFER_PAGE_SIZE);
 
     var oldEmpty = el.tlist.querySelector('.empty');
     if (visible.length && oldEmpty && oldEmpty.parentNode) oldEmpty.parentNode.removeChild(oldEmpty);
@@ -4858,6 +4950,7 @@
         updateTransferRow(row, t);
         transferSigs.set(t.id, sig);
       }
+      row._refs.select.checked = transferSelected.has(t.id);
       if (row === cursor) cursor = cursor.nextSibling;
       else el.tlist.insertBefore(row, cursor);
     });
@@ -4917,19 +5010,77 @@
     }
   }
 
-  async function refreshTransfers() {
-    var seq = ++transferSeq;
-    try {
-      var list = await API.transfer.list();
-      if (seq !== transferSeq) return;
-      state.transfers = Array.isArray(list) ? list : [];
-      state.transfersLoaded = true;
-      handleTransferCompletionRefresh(state.transfers);
-      renderTransfers(state.view === 'transfers');
-    } catch (err) {
-      if (!API.injected) return;
-      reportError(err, '读取传输列表失败');
+  function syncTransferSelection(list, matching) {
+    if (!el.transferSelection || !API.has('transfer', 'remove')) return;
+    if (transferSelected.size) {
+      var eligible = new Set(list.filter(canRemoveTransfer).map(function (task) { return task.id; }));
+      transferSelected.forEach(function (id) { if (!eligible.has(id)) transferSelected.delete(id); });
     }
+    var selectable = matching.filter(canRemoveTransfer);
+    var checked = selectable.filter(function (task) { return transferSelected.has(task.id); }).length;
+    el.transferSelection.hidden = !selectable.length && !transferSelected.size;
+    el.transferSelectAll.disabled = !selectable.length;
+    el.transferSelectAll.checked = !!selectable.length && checked === selectable.length;
+    el.transferSelectAll.indeterminate = checked > 0 && checked < selectable.length;
+    el.btnTransferRemove.disabled = !transferSelected.size;
+    el.btnTransferRemove.textContent = transferSelected.size
+      ? '移除选中任务 (' + transferSelected.size + ')' : '移除选中任务';
+  }
+
+  function receiveTransferRows(rows, full) {
+    if (full) transferCache.clear();
+    rows.forEach(function (task) { if (task && task.id) transferCache.set(task.id, task); });
+    state.transfers = Array.from(transferCache.values());
+    state.transfersLoaded = true;
+    handleTransferCompletionRefresh(state.transfers);
+    renderTransfers(state.view === 'transfers');
+  }
+
+  function resetTransferView() {
+    transferSeq += 1;
+    transferRevision = null;
+    transferCache.clear();
+    transferSelected.clear();
+    transferPage = 1;
+    state.transfers = [];
+    state.transfersLoaded = false;
+    renderTransfers(true);
+  }
+
+  async function refreshTransfers() {
+    if (transferRefresh) {
+      transferRefreshAgain = true;
+      return transferRefresh;
+    }
+    transferRefresh = (async function () {
+      do {
+        transferRefreshAgain = false;
+        var seq = transferSeq;
+        try {
+          if (transferSyncSupported && API.has('transfer', 'sync')) {
+            try {
+              var batch = await API.transfer.sync(transferRevision === null ? {} : { after: transferRevision });
+              if (seq !== transferSeq) continue;
+              if (batch && Number.isSafeInteger(batch.revision)) {
+                transferRevision = batch.revision;
+                if (Array.isArray(batch.tasks)) receiveTransferRows(batch.tasks, batch.full === true);
+                continue;
+              }
+              transferSyncSupported = false;
+            } catch (err) {
+              if (!err || !['INVALID_ARG', 'UNAVAILABLE'].includes(err.code)) throw err;
+              transferSyncSupported = false;
+            }
+          }
+          var list = await API.transfer.list();
+          if (seq === transferSeq) receiveTransferRows(Array.isArray(list) ? list : [], true);
+        } catch (err) {
+          if (API.injected && (!err || err.code !== 'WEB_ACCESS')) reportError(err, '读取传输列表失败');
+        }
+      } while (transferRefreshAgain);
+    })();
+    try { await transferRefresh; }
+    finally { transferRefresh = null; }
   }
 
   async function onTransferBatch(kind) {
@@ -4987,6 +5138,43 @@
       refreshTransfers();
     } catch (err) {
       reportError(err, '操作失败');
+    }
+  }
+
+  async function removeSelectedTransfers() {
+    var ids = Array.from(transferSelected);
+    if (!ids.length) return;
+    var ok = await confirmDialog({
+      title: '移除选中的传输任务',
+      message: '从列表移除 ' + ids.length + ' 个任务？',
+      detail: '暂停任务移除后无法从现有进度继续。只清理应用创建的临时文件，保留已下载文件、上传源文件及云端文件。',
+      confirmText: '移除任务'
+    });
+    if (!ok) return;
+    try {
+      var result = { removed: 0, skipped: 0, cleanupFailed: 0 };
+      var chunkSize = window.qk && window.qk.runtime === 'web' ? 5000 : ids.length;
+      for (var offset = 0; offset < ids.length; offset += chunkSize) {
+        var batch = ids.slice(offset, offset + chunkSize);
+        var response = await API.transfer.remove(batch);
+        if (!response || !Number.isInteger(response.removed)) {
+          throw { code: 'UNAVAILABLE', message: '当前版本暂不支持移除选中任务' };
+        }
+        result.removed += response.removed;
+        result.skipped += Number(response.skipped) || 0;
+        result.cleanupFailed += Number(response.cleanupFailed) || 0;
+        batch.forEach(function (id) { transferSelected.delete(id); });
+      }
+      renderTransfers(true);
+      var notices = ['已移除 ' + result.removed + ' 个任务'];
+      if (result.skipped) notices.push('跳过 ' + result.skipped + ' 个已变化的任务');
+      if (result.cleanupFailed) notices.push(result.cleanupFailed + ' 个任务的临时文件未清理');
+      toast(result.skipped || result.cleanupFailed ? 'warn' : 'ok', notices.join('，'));
+      refreshTransfers();
+    } catch (err) {
+      if (result.removed) toast('warn', '已移除 ' + result.removed + ' 个任务，其余可重试');
+      reportError(err, '移除任务失败');
+      refreshTransfers();
     }
   }
 
@@ -6616,7 +6804,7 @@
         applyViewMode(state.settings.viewMode, false);
         updateSortIndicators();
         renderSettings();
-        return;
+        return true;
       }
     } catch (err) {
       if (API.injected && !API.isMock) reportError(err, '读取设置失败');
@@ -6991,7 +7179,7 @@
     state.hub.feedbackError = '';
     if (!o.background) renderFeedbackView();
     try {
-      var res = await API.hub.listFeedback();
+      var res = await API.hub.listFeedback({ background: !!o.background });
       state.hub.feedbackItems = (res && Array.isArray(res.items)) ? res.items : [];
       state.hub.feedbackLoaded = true;
       state.hub.feedbackError = '';
@@ -7204,7 +7392,7 @@
     renderHubSettings();
     if (!o.silent && el.hubUpdateSummary) el.hubUpdateSummary.textContent = '正在连接海外更新服务器并校验 Ed25519 数字签名…';
     try {
-      var res = await API.hub.checkUpdate();
+      var res = await API.hub.checkUpdate({ background: !!o.silent });
       state.hub.latest = res;
       if (res && res.tuning) applyRuntimeTuning(res.tuning);
       if (state.hub.downloadedPath && state.hub.downloadedVersion && res && res.latestVersion && String(res.latestVersion) !== String(state.hub.downloadedVersion)) {
@@ -7707,22 +7895,30 @@
     });
   }
 
+  var updateSettingsVisit = 0;
   async function openUpdateSettings() {
+    var visit = ++updateSettingsVisit;
     setView('settings');
-    if (hubUpdateRequest || (!state.hub.latest && state.settings.serverOptIn)) {
-      await checkHubUpdate({ silent: true });
-    }
-    if (state.view !== 'settings') return;
-    requestAnimationFrame(function () {
-      if (state.view !== 'settings') return;
-      var target = [el.btnHubDownload, el.btnHubGithub, el.hubUpdatePanel, el.btnHubCheck].find(function (element) {
-        return element && !element.hidden && typeof element.scrollIntoView === 'function'
-          && (!element.closest || !element.closest('[hidden]'));
-      });
+    var waitingForCheck = !!(hubUpdateRequest || (!state.hub.latest && state.settings.serverOptIn));
+    function reveal(useResult) {
+      if (state.view !== 'settings' || visit !== updateSettingsVisit) return;
+      var choices = useResult
+        ? [el.btnHubDownload, el.btnHubGithub, el.hubUpdatePanel, el.hubUpdateSummary, el.btnHubCheck]
+        : [el.hubUpdateSummary, el.btnHubCheck];
+      var target = choices.find(function (element) {
+          return element && !element.hidden && typeof element.scrollIntoView === 'function'
+            && (!element.closest || !element.closest('[hidden]'));
+        });
       if (!target) return;
       target.scrollIntoView({ block: 'center' });
       if (target.tagName === 'BUTTON' && !target.disabled) target.focus({ preventScroll: true });
-    });
+    }
+    requestAnimationFrame(function () { reveal(!waitingForCheck); });
+    recordDiag('info', 'hub', 'UPDATE_FLOW', '', { meta: { phase: 'settings_open' } });
+    if (waitingForCheck) {
+      var result = await checkHubUpdate({ silent: true });
+      requestAnimationFrame(function () { reveal(!!result); });
+    }
   }
 
   async function openCurrentRelease() {
@@ -7744,6 +7940,7 @@
   function openAnnouncementLink(url, action) {
     var releases = /^https:\/\/github\.com\/xiaodianshiuwu\/quark-drive-lite\/releases(?:[/?#]|$)/i;
     if (action === 'update' || !url || releases.test(url) || !API.has('hub', 'openExternalUrl')) {
+      recordDiag('info', 'hub', 'UPDATE_FLOW', '', { meta: { phase: 'notice_click' } });
       return openUpdateSettings();
     }
     return API.hub.openExternalUrl({ url: url }).catch(openUpdateSettings);
@@ -8463,6 +8660,8 @@
         var b = e.target.closest ? e.target.closest('.pill') : null;
         if (!b || !b.dataset.tfilter) return;
         state.transferFilter = b.dataset.tfilter;
+        transferPage = 1;
+        el.tlist.scrollTop = 0;
         updateTransferFilterPills();
         renderTransfers(true);
       });
@@ -8477,6 +8676,30 @@
       if (row) onTransferAction(row.dataset.id, b.dataset.tact);
     });
     el.btnClearFinished.addEventListener('click', clearFinished);
+    el.tlist.addEventListener('change', function (e) {
+      if (!e.target.matches('.tselect')) return;
+      var id = e.target.closest('.trow').dataset.id;
+      if (e.target.checked) transferSelected.add(id);
+      else transferSelected.delete(id);
+      syncTransferSelection(state.transfers, state.transfers.filter(matchTransferFilter));
+    });
+    if (el.transferSelectAll) el.transferSelectAll.addEventListener('change', function () {
+      var select = el.transferSelectAll.checked;
+      state.transfers.filter(matchTransferFilter).filter(canRemoveTransfer).forEach(function (task) {
+        if (select) transferSelected.add(task.id);
+        else transferSelected.delete(task.id);
+      });
+      renderTransfers(true);
+    });
+    if (el.btnTransferRemove) el.btnTransferRemove.addEventListener('click', removeSelectedTransfers);
+    [el.btnTransferPrev, el.btnTransferNext].forEach(function (button, index) {
+      if (!button) return;
+      button.addEventListener('click', function () {
+        transferPage += index ? 1 : -1;
+        el.tlist.scrollTop = 0;
+        renderTransfers(true);
+      });
+    });
 
     // 设置
     el.btnPickDir.addEventListener('click', pickDownloadDir);
@@ -8692,7 +8915,7 @@
     document.addEventListener('visibilitychange', function () {
       if (document.hidden) return;
       if (pendingFilesRefresh) silentRefreshFiles();
-      if (Date.now() - lastQuotaRefreshAt >= QUOTA_REFRESH_MS) {
+      if (Date.now() - lastQuotaAttemptAt >= QUOTA_REFRESH_MS) {
         silentRefreshAccountAndQuota({ force: true });
       }
       if (state.settings.serverOptIn && (Date.now() - (state.hub.lastUpdateCheckAt || 0) >= HUB_POLL_MS)) {
@@ -8856,6 +9079,7 @@
       unsubs.forEach(function (f) { try { f(); } catch (e) {} });
       unsubs = [];
       stopAutoRefreshLoop();
+      stopHubPollLoop();
     });
   }
 
@@ -8999,6 +9223,13 @@
     el.btnRetryFailed = $('btn-retry-failed');
     el.transfersSummary = $('transfers-summary');
     el.btnClearFinished = $('btn-clear-finished');
+    el.transferSelection = $('transfer-selection');
+    el.transferSelectAll = $('transfer-select-all');
+    el.btnTransferRemove = $('btn-transfer-remove');
+    el.transferPages = $('transfer-pages');
+    el.transferPageNumber = $('transfer-page-number');
+    el.btnTransferPrev = $('btn-transfer-prev');
+    el.btnTransferNext = $('btn-transfer-next');
     el.dlDir = $('set-download-dir');
     el.setAskDlDir = $('set-ask-dl-dir');
     el.upConc = $('set-up-conc');
@@ -9135,15 +9366,20 @@
       }));
     }
 
-    var onTasks = function (tasks) {
+    unsubs.push(API.transfer.onUpdate(function (tasks) {
       if (!Array.isArray(tasks)) return;
       transferSeq += 1;
-      state.transfers = tasks;
-      state.transfersLoaded = true;
-      handleTransferCompletionRefresh(tasks);
-      renderTransfers(false);
-    };
-    unsubs.push(API.transfer.onUpdate(onTasks));
+      transferRevision = null;
+      receiveTransferRows(tasks, true);
+    }));
+    if (API.has('transfer', 'onRevision')) {
+      unsubs.push(API.transfer.onRevision(function (revision) {
+        if (revision !== transferRevision) refreshTransfers();
+      }));
+    }
+    if (API.has('transfer', 'onAccessReset')) {
+      unsubs.push(API.transfer.onAccessReset(resetTransferView));
+    }
     if (API.hub && typeof API.hub.onUpdateProgress === 'function') {
       unsubs.push(API.hub.onUpdateProgress(handleHubUpdateProgress));
     }
@@ -9245,11 +9481,20 @@
     // 并发初始化：设置、版本信息、登录状态同时拉取，显著缩短冷启动首屏时间
     var bootPhases = { navigationToBootMs: Math.round(bootStartedAt), uiInitMs: Math.round(performance.now() - bootStartedAt) };
     var settingsStartedAt = performance.now();
-    var settingsTask = loadSettings().finally(function () {
+    var hubStarted = false;
+    function startHub() {
+      if (hubStarted) return;
+      hubStarted = true;
+      initHubOnBoot();
+    }
+    var settingsTask = loadSettings().then(function (loaded) {
       bootPhases.settingsMs = Math.round(performance.now() - settingsStartedAt);
+      bootPhases.settingsReady = loaded === true;
+      if (state.settings.tutorialSeen || API.isMock) startHub();
     });
     loadAppInfo();
     loadProfileLocation();
+    refreshTransfers();
 
     var authStartedAt = performance.now();
     var acct = null;
@@ -9274,10 +9519,9 @@
       renderStatusBar();
       bootPhases.firstUsableMs = Math.round(performance.now());
     }
-    refreshTransfers();
-
     await settingsTask;
-    // Confirm the local interface before waiting for the cloud list or the tutorial.
+    // Confirm an installed replacement after the local account and settings have
+    // loaded. First cloud-folder access and onboarding run after this handshake.
     if (API.has('hub', 'uiReady')) {
       API.hub.uiReady().then(function (st) {
         if (st && st.tuning) applyRuntimeTuning(st.tuning);
@@ -9288,20 +9532,23 @@
     if (loggedIn) {
       refreshQuota();
       var listStartedAt = performance.now();
-      await loadPage({ reset: true });
+      bootPhases.firstListOk = (await loadPage({ reset: true })) === true;
       bootPhases.firstListMs = Math.round(performance.now() - listStartedAt);
       bootPhases.firstUsableMs = Math.round(performance.now());
     }
     performance.mark('qdl-ui-ready');
     var bootMs = Math.round(performance.now() - bootStartedAt);
-    recordDiag(bootMs >= 4000 ? 'warn' : 'info', 'perf', 'BOOT_TIMING', 'app boot ready in ' + bootMs + 'ms', {
+    recordDiag(bootMs >= 4000 ? 'warn' : 'info', 'performance', 'BOOT_TIMING', '', {
       durationMs: bootMs,
-      meta: Object.assign(bootPhases, { loggedIn: loggedIn, view: state.view, items: state.items.length })
+      meta: Object.assign(bootPhases, {
+        loggedIn: loggedIn, view: state.view, items: state.items.length,
+        surface: window.qk && window.qk.runtime === 'web' ? 'web' : 'desktop'
+      })
     });
     if (!API.isMock && !state.settings.tutorialSeen) {
       await showOnboardingTutorial();
     }
-    initHubOnBoot();
+    startHub();
   }
 
   if (document.readyState === 'loading') {

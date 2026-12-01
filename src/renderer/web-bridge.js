@@ -5,7 +5,7 @@
   var access = null;
   var unlocked = false;
   var cursor = 0;
-  var transfers = '';
+  var transferRevision = null;
 
   function secret(title, detail, save) {
     return new Promise(function (resolve) {
@@ -177,17 +177,21 @@
   async function poll() {
     try {
       if (unlocked && !document.hidden) {
-        var result = await request('/api/events?after=' + cursor, undefined, false);
+        var result = await request('/api/events?after=' + cursor + '&transfers=revision', undefined, false);
         cursor = result.after;
         result.chat.forEach(function (event) { emit('qk:chat-event', event); });
-        var next = JSON.stringify(result.transfers);
-        if (next !== transfers) {
-          transfers = next;
-          emit('qk:transfer-update', result.transfers);
+        if (result.transferRevision !== transferRevision) {
+          transferRevision = result.transferRevision;
+          emit('qk:transfer-revision', transferRevision);
         }
       }
     } catch (error) {
-      if (error.code === 'WEB_ACCESS') unlocked = false;
+      if (error.code === 'WEB_ACCESS') {
+        unlocked = false;
+        cursor = 0;
+        transferRevision = null;
+        emit('qk:transfer-access-reset');
+      }
     } finally {
       window.setTimeout(poll, 1000);
     }

@@ -21,25 +21,18 @@
     return (n >= 100 ? n.toFixed(0) : (n >= 10 ? n.toFixed(1) : n.toFixed(2))) + ' ' + units[i];
   }
 
-  function render(tasks) {
-    var list = Array.isArray(tasks) ? tasks : [];
-    var active = list.filter(function (t) { return t && (t.status === 'running' || t.status === 'pending'); });
-    var running = list.filter(function (t) { return t && t.status === 'running'; });
-    var dlSpeed = 0, ulSpeed = 0, totalBytes = 0, doneBytes = 0;
-    running.forEach(function (t) {
-      if (t.kind === 'upload') ulSpeed += Number(t.speed) || 0;
-      else dlSpeed += Number(t.speed) || 0;
-    });
-    active.forEach(function (t) {
-      totalBytes += Math.max(0, Number(t.size) || 0);
-      doneBytes += Math.max(0, Number(t.transferred) || 0);
-    });
-    if (!active.length) {
+  function render(activity) {
+    if (!activity) return;
+    var running = Number(activity.running) || 0;
+    var pending = Number(activity.pending) || 0;
+    var totalBytes = Number(activity.total) || 0;
+    var doneBytes = Number(activity.transferred) || 0;
+    if (!running && !pending) {
       orb.classList.remove('done');
       ring.style.strokeDashoffset = String(CIRC);
       orbLabel.textContent = '就绪';
       speedEl.textContent = '暂无进行中传输';
-      var doneCount = list.filter(function (t) { return t && t.status === 'done'; }).length;
+      var doneCount = Number(activity.done) || 0;
       metaEl.textContent = doneCount > 0 ? ('已完成 ' + doneCount + ' 项 · 拖拽可移动') : '拖拽可移动 · 点击 ↗ 展开';
       return;
     }
@@ -48,10 +41,10 @@
     orb.classList.toggle('done', pct >= 100);
     orbLabel.textContent = pct + '%';
     var parts = [];
-    if (dlSpeed > 0) parts.push('↓ ' + fmtSpeed(dlSpeed));
-    if (ulSpeed > 0) parts.push('↑ ' + fmtSpeed(ulSpeed));
+    if (activity.downloadSpeed > 0) parts.push('↓ ' + fmtSpeed(activity.downloadSpeed));
+    if (activity.uploadSpeed > 0) parts.push('↑ ' + fmtSpeed(activity.uploadSpeed));
     speedEl.textContent = parts.length ? parts.join('  ') : '等待调度…';
-    metaEl.textContent = running.length + ' 进行中' + (active.length > running.length ? (' · ' + (active.length - running.length) + ' 排队') : '') + ' · ' + pct + '%';
+    metaEl.textContent = running + ' 进行中' + (pending ? (' · ' + pending + ' 排队') : '') + ' · ' + pct + '%';
   }
 
   function applyTheme(theme) {
@@ -68,10 +61,13 @@
   invoke('settings.get').then(function (s) {
     if (s && s.theme) applyTheme(s.theme);
   }).catch(function () {});
-  invoke('transfer.list').then(render).catch(function () {});
+  var updateReceived = false;
+  invoke('transfer.activity').then(function (activity) {
+    if (!updateReceived) render(activity);
+  }).catch(function () {});
 
   if (tauri.event && typeof tauri.event.listen === 'function') {
-    tauri.event.listen('qk:transfer-update', function (ev) { render(ev.payload); });
+    tauri.event.listen('qk:transfer-activity', function (ev) { updateReceived = true; render(ev.payload); });
     tauri.event.listen('qk:theme-changed', function (ev) { applyTheme(ev.payload); });
   }
 })();

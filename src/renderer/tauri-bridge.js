@@ -71,7 +71,7 @@
   ['preview', 'unarchive'].forEach(function (name) { api.archive[name] = method('archive.' + name); });
   api.archive.queryTask = method('archive.queryTask', 'taskId');
   ['list', 'recover', 'remove'].forEach(function (name) { api.recycle[name] = method('recycle.' + name); });
-  ['list', 'upload', 'download'].forEach(function (name) { api.transfer[name] = method('transfer.' + name); });
+  ['list', 'sync', 'upload', 'download'].forEach(function (name) { api.transfer[name] = method('transfer.' + name); });
   ['pause', 'resume', 'retry', 'cancel', 'openItem'].forEach(function (name) {
     api.transfer[name] = method('transfer.' + name, 'id');
   });
@@ -79,6 +79,9 @@
     api.transfer[name] = method('transfer.' + name);
   });
   api.transfer.clear = method('transfer.clear', 'ids');
+  api.transfer.remove = method('transfer.remove', 'ids');
+  api.transfer.onRevision = function (cb) { return listen('qk:transfer-revision', cb); };
+  if (web) api.transfer.onAccessReset = function (cb) { return listen('qk:transfer-access-reset', cb); };
   api.transfer.onUpdate = api.onTransferUpdate;
   ['pickDirs', 'pickFiles', 'confirm'].forEach(function (name) { api.dialog[name] = method('dialog.' + name); });
   api.dialog.saveDir = function (value) {
