@@ -486,7 +486,10 @@
           timer = setTimeout(remove, duration);
         }
       },
-      dismiss: remove
+      dismiss: function () {
+        recentToasts.delete(dedupKey);
+        remove();
+      }
     };
   }
 
@@ -1259,11 +1262,15 @@
         });
         if (name === null) return;
         try {
-          var accepted = await API.fs.mkdir({ pdirFid: cur.fid, name: name });
+          var targetFid = cur.fid;
+          var accepted = await API.fs.mkdir({ pdirFid: targetFid, name: name });
           await waitAcceptedTask(accepted);
-          invalidateDirCache(cur.fid);
+          invalidateDirCache(targetFid);
           toast('ok', '已创建「' + name + '」');
-          loadDir(cur.fid);
+          if (String(cur.fid) === String(targetFid)) {
+            var expectedFid = accepted && accepted.fid ? String(accepted.fid) : '';
+            loadDir(targetFid, 1, false, { expectedFid: expectedFid, expectedName: name });
+          }
         } catch (err) {
           reportError(err, '新建文件夹失败');
         }
@@ -1291,23 +1298,32 @@
         updateHint();
       }
 
-      async function loadDir(fid, page, append) {
+      async function loadDir(fid, page, append, opts) {
         if (append && loadingMore) return;
         page = page || 1;
+        opts = opts || {};
+        var silent = !!(opts.silent && !append);
         var seq = append ? loadSeq : ++loadSeq;
         loadingMore = !!append;
         var more = listBox.querySelector('.picker-more');
         if (more && more.parentNode) more.parentNode.removeChild(more);
-        if (!append) listBox.textContent = '';
-        var indicator = h('div', 'picker-loading', '加载中…');
-        listBox.appendChild(indicator);
+        var indicator = null;
+        if (!silent) {
+          if (!append) listBox.textContent = '';
+          indicator = h('div', 'picker-loading', '加载中…');
+          listBox.appendChild(indicator);
+        }
         renderPickerCrumbs();
         try {
           var res = await API.fs.list({ pdirFid: fid, page: page, size: 100, sort: 'file_type:asc,file_name:asc' });
           if (seq !== loadSeq) return;
           loadingMore = false;
           var dirs = (res && res.list ? res.list : []).filter(function (it) { return it && it.dir; });
-          if (indicator.parentNode) indicator.parentNode.removeChild(indicator);
+          if (silent) {
+            listBox.textContent = '';
+          } else if (indicator && indicator.parentNode) {
+            indicator.parentNode.removeChild(indicator);
+          }
           if (dirs.length) {
             var oldEmpty = listBox.querySelector('.picker-empty');
             if (oldEmpty && oldEmpty.parentNode) oldEmpty.parentNode.removeChild(oldEmpty);
@@ -1359,12 +1375,35 @@
             next.addEventListener('click', function () { loadDir(fid, page + 1, true); });
             listBox.appendChild(next);
           }
+          if (!append && (opts.expectedFid || opts.expectedName)) {
+            var expectedFound = dirs.some(function (d) {
+              return (opts.expectedFid && String(d.fid) === opts.expectedFid)
+                || (opts.expectedName && d.name === opts.expectedName);
+            });
+            var delays = [650, 1400, 2600];
+            var retryIndex = opts._retryIndex || 0;
+            if (!expectedFound && retryIndex < delays.length) {
+              setTimeout(function () {
+                if (!ui.wrap || !ui.wrap.isConnected) return;
+                if (seq !== loadSeq || String(cur.fid) !== String(fid)) return;
+                invalidateDirCache(fid);
+                loadDir(fid, 1, false, {
+                  expectedFid: opts.expectedFid,
+                  expectedName: opts.expectedName,
+                  silent: true,
+                  _retryIndex: retryIndex + 1
+                });
+              }, delays[retryIndex]);
+            }
+          }
         } catch (err) {
           if (seq !== loadSeq) return;
           loadingMore = false;
-          listBox.textContent = '';
-          var e2 = reportError(err, '读取目录失败');
-          listBox.appendChild(h('div', 'picker-empty', e2.message || '读取目录失败'));
+          if (!silent) {
+            listBox.textContent = '';
+            var e2 = reportError(err, '读取目录失败');
+            listBox.appendChild(h('div', 'picker-empty', e2.message || '读取目录失败'));
+          }
         }
       }
     });
@@ -1851,9 +1890,9 @@
     navigate(ROOT_FID, '全部文件', undefined, { restoreScroll: true });
   }
 
-  function reloadCurrent() {
-    if (state.view !== 'files') return;
-    if (state.mode === 'search') { runSearch(state.keyword, { fromHistory: true }); return; }
+  function reloadCurrentAsync() {
+    if (state.view !== 'files') return Promise.resolve();
+    if (state.mode === 'search') { return Promise.resolve(runSearch(state.keyword, { fromHistory: true })); }
     invalidateDirCache(state.fid);
     if (el.btnRefresh) {
       el.btnRefresh.classList.add('btn-spinning');
@@ -1861,7 +1900,11 @@
     }
     resetList();
     loadCrumbs(state.fid);
-    loadPage({ reset: true });
+    return loadPage({ reset: true });
+  }
+
+  function reloadCurrent() {
+    reloadCurrentAsync();
   }
 
   function recycleRow(row) {
@@ -4190,6 +4233,15 @@
     var removedSet = (Array.isArray(o.removedFids) && o.removedFids.length)
       ? new Set(o.removedFids.map(function (id) { return String(id); }))
       : null;
+    var expectedFid = o.expectedFid ? String(o.expectedFid) : '';
+    var expectedName = o.expectedName ? String(o.expectedName) : '';
+    var hasExpectedFolder = function () {
+      if (expectedFid && state.itemMap[expectedFid]) return true;
+      if (expectedName) {
+        return state.items.some(function (it) { return it && it.dir && it.name === expectedName; });
+      }
+      return false;
+    };
     var maybeRefresh = function (allowRetry) {
       if (!sameAccountSession(accountSnap)) return;
       invalidateDirCache(srcFid);
@@ -4200,7 +4252,7 @@
       }
       var inTargetDir = state.view === 'files' && (state.mode === 'search' || String(state.fid) === srcFid);
       if (inTargetDir) {
-        reloadCurrent();
+        var refreshPromise = reloadCurrentAsync();
         // 云端删除/移动大文件夹偶发短暂最终一致性延迟：若刷新后仍出现已删 fid，1.2s 后静默再校对一次
         if (allowRetry && removedSet && removedSet.size) {
           setTimeout(function () {
@@ -4215,6 +4267,29 @@
               loadPage({ reset: true, silent: true, preserveSelection: true });
             }
           }, 1200);
+        }
+        // 新建文件夹偶发短暂云端最终一致性延迟：若首刷未包含新建目录，按退避静默校对直到出现或达到上限
+        if (allowRetry && (expectedFid || expectedName)) {
+          Promise.resolve(refreshPromise).catch(function () {}).then(async function () {
+            if (!sameAccountSession(accountSnap)) return;
+            if (state.view !== 'files' || state.mode !== 'browse' || String(state.fid) !== srcFid) return;
+            if (hasExpectedFolder()) return;
+            var delays = [650, 1400, 2600];
+            for (var r = 0; r < delays.length; r++) {
+              await sleep(delays[r]);
+              if (!sameAccountSession(accountSnap)) return;
+              if (state.view !== 'files' || state.mode !== 'browse' || String(state.fid) !== srcFid) return;
+              if (hasExpectedFolder()) return;
+              invalidateDirCache(srcFid);
+              dirDetailCache.delete(srcFid);
+              try {
+                await loadPage({ reset: true, silent: true, preserveSelection: true });
+              } catch (_) {
+                return;
+              }
+              if (hasExpectedFolder()) return;
+            }
+          });
         }
       } else {
         pendingFilesRefresh = true;
@@ -4471,7 +4546,11 @@
             (prep.totalFiles > 0 ? '（共 ' + prep.totalFiles + ' 个文件）…' : '…')
           );
         } else if (prep.phase === 'scanning') {
-          prepToast.update('正在扫描本地文件与目录结构…');
+          prepToast.update(
+            (prep.totalFiles > 0 || prep.totalDirs > 0)
+              ? ('正在扫描本地文件：已发现 ' + prep.totalFiles + ' 个文件' + (prep.totalDirs > 0 ? ('、' + prep.totalDirs + ' 个文件夹') : '') + '…')
+              : '正在扫描本地文件与目录结构…'
+          );
         }
       }).catch(function () {});
     }
@@ -4555,7 +4634,10 @@
       var accepted = await API.fs.mkdir({ pdirFid: originFid, name: name });
       invalidateDirCache(originFid);
       toast('ok', '已提交创建「' + name + '」');
-      awaitTask(accepted, '创建文件夹', originFid);
+      awaitTask(accepted, '创建文件夹', originFid, undefined, {
+        expectedFid: accepted && accepted.fid ? String(accepted.fid) : '',
+        expectedName: name
+      });
     } catch (err) {
       reportError(err, '新建文件夹失败');
     }
@@ -9673,6 +9755,6 @@
     openStorageDetailModal: openStorageDetailModal,
     loadRecycle: loadRecycle,
     getRowCount: function () { return rowMap.size; },
-    version: '1.3.8-beta.17'
+    version: '1.3.8-beta.18'
   };
 })();

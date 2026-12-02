@@ -749,11 +749,21 @@ pub(crate) fn atomic_json(path: &Path, value: &impl Serialize) -> Result<()> {
     write
 }
 
-const MAX_UPLOAD_TASKS: usize = 10_000;
-const MAX_UPLOAD_DIRS: usize = 5_000;
 const MAX_UPLOAD_DIR_DEPTH: usize = 64;
 const CLOUD_DIR_PREP_CONCURRENCY: usize = 6;
 const SMALL_UPLOAD_CONCURRENCY_THRESHOLD_BYTES: u64 = 256 * 1024;
+
+fn flush_coalesce_delay_ms(task_count: usize) -> u64 {
+    if task_count >= 20_000 {
+        4_000
+    } else if task_count >= 5_000 {
+        2_000
+    } else if task_count >= 1_000 {
+        800
+    } else {
+        300
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct UploadItem {
@@ -802,7 +812,18 @@ fn compact_completed_checkpoint(kind: &str, checkpoint: &Value) -> Value {
     Value::Object(compact)
 }
 
+#[cfg(test)]
 fn expand_upload_sources(raw_paths: &[String]) -> Result<ExpandedUploadPlan> {
+    expand_upload_sources_with_progress(raw_paths, |_, _| {})
+}
+
+fn expand_upload_sources_with_progress<F>(
+    raw_paths: &[String],
+    mut on_progress: F,
+) -> Result<ExpandedUploadPlan>
+where
+    F: FnMut(usize, usize),
+{
     let mut plan = ExpandedUploadPlan::default();
     let mut seen_dirs: HashSet<Vec<String>> = HashSet::new();
     let mut queue: VecDeque<(PathBuf, Vec<String>, usize)> = VecDeque::new();
@@ -817,14 +838,14 @@ fn expand_upload_sources(raw_paths: &[String]) -> Result<ExpandedUploadPlan> {
         }
         match std::fs::symlink_metadata(path) {
             Err(_) => {
-                if plan.files.len() >= MAX_UPLOAD_TASKS {
-                    return Err(err("INVALID_ARG", "一次最多上传 10000 个文件"));
-                }
                 plan.files.push(UploadItem {
                     local_path: raw.clone(),
                     rel_dir: Vec::new(),
                     size: 0,
                 });
+                if plan.files.len() % 256 == 0 {
+                    on_progress(plan.dirs_to_ensure.len(), plan.files.len());
+                }
             }
             Ok(meta) => {
                 if meta.file_type().is_symlink() {
@@ -834,14 +855,14 @@ fn expand_upload_sources(raw_paths: &[String]) -> Result<ExpandedUploadPlan> {
                     ));
                 }
                 if meta.is_file() {
-                    if plan.files.len() >= MAX_UPLOAD_TASKS {
-                        return Err(err("INVALID_ARG", "一次最多上传 10000 个文件"));
-                    }
                     plan.files.push(UploadItem {
                         local_path: raw.clone(),
                         rel_dir: Vec::new(),
                         size: meta.len(),
                     });
+                    if plan.files.len() % 256 == 0 {
+                        on_progress(plan.dirs_to_ensure.len(), plan.files.len());
+                    }
                 } else if meta.is_dir() {
                     let dir_name = crate::protocol::safe_name(&os_name.to_string_lossy());
                     if dir_name.is_empty() {
@@ -860,10 +881,10 @@ fn expand_upload_sources(raw_paths: &[String]) -> Result<ExpandedUploadPlan> {
 
     while let Some((dir_path, rel_segments, depth)) = queue.pop_front() {
         if seen_dirs.insert(rel_segments.clone()) {
-            if plan.dirs_to_ensure.len() >= MAX_UPLOAD_DIRS {
-                return Err(err("INVALID_ARG", "一次最多创建 5000 个文件夹"));
-            }
             plan.dirs_to_ensure.push(rel_segments.clone());
+            if plan.dirs_to_ensure.len() % 64 == 0 {
+                on_progress(plan.dirs_to_ensure.len(), plan.files.len());
+            }
         }
 
         let entries = std::fs::read_dir(&dir_path)
@@ -888,14 +909,14 @@ fn expand_upload_sources(raw_paths: &[String]) -> Result<ExpandedUploadPlan> {
                 continue;
             }
             if child_meta.is_file() {
-                if plan.files.len() >= MAX_UPLOAD_TASKS {
-                    return Err(err("INVALID_ARG", "一次最多上传 10000 个文件"));
-                }
                 plan.files.push(UploadItem {
                     local_path: child_path.to_string_lossy().into_owned(),
                     rel_dir: rel_segments.clone(),
                     size: child_meta.len(),
                 });
+                if plan.files.len() % 256 == 0 {
+                    on_progress(plan.dirs_to_ensure.len(), plan.files.len());
+                }
             } else if child_meta.is_dir() {
                 if depth >= MAX_UPLOAD_DIR_DEPTH {
                     return Err(err(
@@ -917,6 +938,7 @@ fn expand_upload_sources(raw_paths: &[String]) -> Result<ExpandedUploadPlan> {
         }
     }
 
+    on_progress(plan.dirs_to_ensure.len(), plan.files.len());
     Ok(plan)
 }
 
@@ -1422,7 +1444,11 @@ impl TransferManager {
                     expected_generation: None,
                 };
                 if manager.has_pending_or_active_work() {
-                    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                    let task_count = manager.inner.tasks.lock().unwrap().len();
+                    tokio::time::sleep(std::time::Duration::from_millis(flush_coalesce_delay_ms(
+                        task_count,
+                    )))
+                    .await;
                 }
                 let flush_mgr = manager.clone();
                 let _ = tokio::task::spawn_blocking(move || flush_mgr.flush_dirty_sync()).await;
@@ -2057,9 +2083,6 @@ impl TransferManager {
                 let items = params[key]
                     .as_array()
                     .ok_or_else(|| err("INVALID_ARG", "缺少传输文件列表"))?;
-                if items.len() > MAX_UPLOAD_TASKS {
-                    return Err(err("INVALID_ARG", "一次最多创建 10000 个任务"));
-                }
                 let settings = self.inner.core.settings();
                 let default_dl_dir = settings["downloadDir"].as_str().unwrap_or("").to_string();
                 let rate_limit = params["rateLimitBps"]
@@ -2086,9 +2109,14 @@ impl TransferManager {
                     }
                     let _prep_guard = UploadPrepGuard { inner: self.inner.clone() };
                     self.set_upload_prep(true, "scanning", 0, 0, 0);
-                    let plan = tokio::task::spawn_blocking(move || expand_upload_sources(&raw_paths))
-                        .await
-                        .map_err(|e| err("LOCAL_IO", format!("扫描本地上传目录失败：{e}")))??;
+                    let scan_mgr = self.clone();
+                    let plan = tokio::task::spawn_blocking(move || {
+                        expand_upload_sources_with_progress(&raw_paths, |dirs, files| {
+                            scan_mgr.set_upload_prep(true, "scanning", 0, dirs, files);
+                        })
+                    })
+                    .await
+                    .map_err(|e| err("LOCAL_IO", format!("扫描本地上传目录失败：{e}")))??;
                     total_dirs = plan.dirs_to_ensure.len();
                     let total_files = plan.files.len();
                     skipped_count = plan.skipped_count;
@@ -3131,6 +3159,36 @@ mod tests {
             let err = expand_upload_sources(&[sym_root.to_string_lossy().into_owned()]).unwrap_err();
             assert_eq!(err.code, "UPLOAD_SOURCE_TYPE");
         }
+    }
+
+    #[test]
+    fn expand_upload_sources_allows_more_than_10000_files_and_reports_progress() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("HugeBatch");
+        std::fs::create_dir_all(&root).unwrap();
+        for dir_idx in 0..21 {
+            let sub = root.join(format!("part-{dir_idx:02}"));
+            std::fs::create_dir_all(&sub).unwrap();
+            for file_idx in 0..500 {
+                std::fs::write(sub.join(format!("f-{file_idx:04}.bin")), b"").unwrap();
+            }
+        }
+        let mut ticks = Vec::new();
+        let plan = expand_upload_sources_with_progress(
+            &[root.to_string_lossy().into_owned()],
+            |dirs, files| {
+                ticks.push((dirs, files));
+            },
+        )
+        .unwrap();
+        assert_eq!(plan.files.len(), 10_500);
+        assert_eq!(plan.dirs_to_ensure.len(), 22);
+        assert!(ticks.len() > 5, "expected multiple scan progress ticks, got {}", ticks.len());
+        assert_eq!(ticks.last().copied(), Some((22, 10_500)));
+        assert_eq!(flush_coalesce_delay_ms(500), 300);
+        assert_eq!(flush_coalesce_delay_ms(1_500), 800);
+        assert_eq!(flush_coalesce_delay_ms(6_000), 2_000);
+        assert_eq!(flush_coalesce_delay_ms(25_000), 4_000);
     }
 
     #[tokio::test]

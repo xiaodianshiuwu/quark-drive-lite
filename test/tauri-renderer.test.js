@@ -803,6 +803,48 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
     await evaluate('__fixture.releaseSlowUpload(); delete __fixture.releaseSlowUpload; delete __fixture.activity;');
     await until('Array.from(document.querySelectorAll(".toast-msg")).some(n=>n.textContent.includes("已加入上传队列：40 个文件"))', 'final queued upload toast after prep');
     await evaluate('delete __fixture.onUpload');
+
+    // Verify scanning progress displays live discovered file/dir counts (>10,000 files supported).
+    await evaluate(`
+      QKUI.setView("files");
+      __fixture.activity = { running: 0, pending: 0, done: 0, total: 0, transferred: 0, downloadSpeed: 0, uploadSpeed: 0, uploadPrep: { active: true, phase: "scanning", doneDirs: 0, totalDirs: 80, totalFiles: 12500 } };
+      __fixture.onUpload = () => new Promise(resolve => { __fixture.releaseScanUpload = () => resolve({ taskIds: ["dir-task-scan"], createdDirs: 80, totalDirs: 80, fileCount: 12500, skippedCount: 0 }); });
+      __fixtureEmit("tauri://drag-drop", { paths: ["/fixture/huge-12k-folder"] });
+    `);
+    await until('Array.from(document.querySelectorAll(".toast-msg")).some(n=>n.textContent.includes("已发现 12500 个文件") && n.textContent.includes("80 个文件夹"))', 'live local scan progress toast');
+    await evaluate('__fixture.releaseScanUpload(); delete __fixture.releaseScanUpload; delete __fixture.activity; delete __fixture.onUpload;');
+    await until('Array.from(document.querySelectorAll(".toast-msg")).some(n=>n.textContent.includes("已加入上传队列：12500 个文件"))', 'final queued 12500 upload toast');
+
+    // Verify mkdir triggers silent eventual-consistency retry until delayed cloud folder appears without manual refresh.
+    await evaluate('QKUI.setView("files"); QKUI.navigate("0", "全部文件");');
+    await until('QKUI.state.view==="files" && QKUI.state.mode==="browse" && !QKUI.state.loading', 'back to browse files for delayed mkdir test');
+    await evaluate(`
+      let listAfterMkdir = 0;
+      const origInvoke = window.__TAURI__.core.invoke;
+      __fixture.delayedMkdirCleanup = () => { window.__TAURI__.core.invoke = origInvoke; };
+      window.__TAURI__.core.invoke = async (channel, msg) => {
+        if (channel === "qk_call" && msg.method === "fs.mkdir") {
+          __fixtureCalls.push({ method: msg.method, params: msg.params });
+          listAfterMkdir = 0;
+          return { done: true, fid: "delayed-dir-1" };
+        }
+        if (channel === "qk_call" && msg.method === "fs.list" && msg.params?.pdirFid === "0" && listAfterMkdir >= 0) {
+          listAfterMkdir += 1;
+          const base = await origInvoke(channel, msg);
+          if (listAfterMkdir >= 2 && !base.list.some(it => it.fid === "delayed-dir-1")) {
+            base.list = [{ fid: "delayed-dir-1", pdirFid: "0", name: "delayed-folder", dir: true, size: 0, category: 0, updatedAt: Date.now() }, ...base.list];
+            base.total = (base.total || base.list.length);
+          }
+          return base;
+        }
+        return origInvoke(channel, msg);
+      };
+    `);
+    await click('#btn-mkdir');
+    await evaluate('document.querySelector(".overlay:not(.overlay-out) .dlg-input").value="delayed-folder"');
+    await click('.overlay:not(.overlay-out) .dlg-foot .btn:last-child');
+    await until('QKUI.state.items.some(it=>it.fid==="delayed-dir-1" && it.name==="delayed-folder")', 'delayed mkdir appears automatically without manual refresh');
+    await evaluate('__fixture.delayedMkdirCleanup && __fixture.delayedMkdirCleanup(); delete __fixture.delayedMkdirCleanup;');
   });
 
   await t.test('a pushed task snapshot wins over an older in-flight task listing', async () => {
