@@ -44,7 +44,7 @@ test('Web server serves the desktop renderer and protects its headless RPC', { t
       web.kill('SIGTERM');
       await stopped;
     }
-    await rm(profile, { recursive: true, force: true });
+    await rm(profile, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   });
   const base = await wait(() => {
     if (startupError) throw startupError;
@@ -125,7 +125,9 @@ test('Web server serves the desktop renderer and protects its headless RPC', { t
       browser.kill('SIGTERM');
       await stopped;
     }
-    await rm(browserProfile, { recursive: true, force: true });
+    await rm(browserProfile, { recursive: true, force: true, maxRetries: 10, retryDelay: 150 }).catch((err) => {
+      if (err?.code !== 'ENOTEMPTY' && err?.code !== 'EBUSY') throw err;
+    });
   });
   const port = await wait(() => readFile(join(browserProfile, 'DevToolsActivePort'), 'utf8')
     .then(data => data.split('\n')[0]).catch(() => null));
