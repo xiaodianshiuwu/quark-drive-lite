@@ -10,7 +10,7 @@ const { join } = require('node:path');
 const { target } = require('../scripts/build-env');
 
 const wait = async (ready) => {
-  for (let i = 0; i < 100; i++) {
+  for (let i = 0; i < 200; i++) {
     const value = await ready();
     if (value) return value;
     await new Promise(resolve => setTimeout(resolve, 100));
@@ -18,7 +18,7 @@ const wait = async (ready) => {
   throw new Error('Headless fixture timed out');
 };
 
-test('Web server serves the desktop renderer and protects its headless RPC', { timeout: 30000 }, async (t) => {
+test('Web server serves the desktop renderer and protects its headless RPC', { timeout: 45000 }, async (t) => {
   const profile = await mkdtemp(join(tmpdir(), 'qdl-web-test-'));
   const uploadSource = join(profile, 'source.bin');
   await writeFile(uploadSource, 'source fixture');

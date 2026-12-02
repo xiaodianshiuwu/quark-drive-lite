@@ -753,6 +753,14 @@ const MAX_UPLOAD_DIR_DEPTH: usize = 64;
 const CLOUD_DIR_PREP_CONCURRENCY: usize = 6;
 const SMALL_UPLOAD_CONCURRENCY_THRESHOLD_BYTES: u64 = 256 * 1024;
 
+fn small_upload_concurrency_limit(base_limit: usize) -> usize {
+    if base_limit >= 2 {
+        (base_limit * 3).min(16)
+    } else {
+        1
+    }
+}
+
 fn flush_coalesce_delay_ms(task_count: usize) -> u64 {
     if task_count >= 20_000 {
         4_000
@@ -1809,6 +1817,12 @@ impl TransferManager {
     /// transfers avoid O(N^2) rewrites of the full queue file while staying crash-safe.
     pub(crate) fn checkpoint(&self, id: &str, checkpoint: Value) -> Result<()> {
         self.write_checkpoint_sidecar(id, &checkpoint)?;
+        self.checkpoint_in_memory(id, checkpoint)
+    }
+    /// Update in-memory task checkpoint without writing a disk sidecar file.
+    /// Used for small single-part uploads (<4 MiB) to eliminate per-stage atomic FS writes
+    /// while keeping `t.checkpoint` (including `attributable_upload` file stamps) intact.
+    pub(crate) fn checkpoint_in_memory(&self, id: &str, checkpoint: Value) -> Result<()> {
         {
             let mut tasks = self.inner.tasks.lock().unwrap();
             let t = tasks
@@ -1861,11 +1875,7 @@ impl TransferManager {
         let mut active_downloads = active.len() - active_uploads;
         let queue_depth = tasks.len();
         let upload_base_limit = settings["uploadConcurrency"].as_u64().unwrap_or(2).max(1) as usize;
-        let upload_small_limit = if upload_base_limit >= 2 {
-            (upload_base_limit * 2).min(12)
-        } else {
-            1
-        };
+        let upload_small_limit = small_upload_concurrency_limit(upload_base_limit);
         let download_limit = settings["downloadConcurrency"].as_u64().unwrap_or(2).max(1) as usize;
         for task in tasks.iter_mut().filter(|t| t.status == "pending") {
             if account.is_none() || task.account_key != account {
@@ -3515,5 +3525,26 @@ mod tests {
         assert_eq!(sample["uploadCheckpointMs"], 7);
         assert_eq!(sample["uploadBaselineCache"], 2);
         assert_eq!(sample["uploadRecoveryRetries"], 1);
+    }
+
+    #[test]
+    fn small_upload_in_memory_checkpoint_and_concurrency_lane_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let (manager, id) = fixture(dir.path());
+        manager
+            .checkpoint_in_memory(
+                &id,
+                json!({"size": 2048, "modified": 123, "identity": "1:2", "phase": "parts"}),
+            )
+            .unwrap();
+        let sidecar = manager.checkpoint_sidecar_path(&id).unwrap();
+        assert!(!sidecar.exists(), "in-memory checkpoint must not write disk sidecar");
+        let task = manager.task(&id).unwrap();
+        assert_eq!(task.checkpoint["size"], 2048);
+        assert_eq!(task.checkpoint["phase"], "parts");
+        assert_eq!(small_upload_concurrency_limit(1), 1);
+        assert_eq!(small_upload_concurrency_limit(2), 6);
+        assert_eq!(small_upload_concurrency_limit(4), 12);
+        assert_eq!(small_upload_concurrency_limit(6), 16);
     }
 }

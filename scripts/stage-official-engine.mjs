@@ -2,7 +2,7 @@ import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { cpSync, existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { gunzipSync } from 'node:zlib';
+import { brotliDecompressSync, gunzipSync } from 'node:zlib';
 
 const ref = process.env.ENGINE_REF;
 if (!/^[0-9a-f]{40}$/.test(ref ?? '')) {
@@ -33,7 +33,10 @@ if (process.argv[2] === '--preflight') {
 
   let overlay;
   try {
-    overlay = gunzipSync(Buffer.from(process.env.OVERLAY_B64 ?? '', 'base64'));
+    const encoded = Buffer.from(process.env.OVERLAY_B64 ?? '', 'base64');
+    overlay = encoded.length >= 2 && encoded[0] === 0x1f && encoded[1] === 0x8b
+      ? gunzipSync(encoded)
+      : brotliDecompressSync(encoded);
   } catch {
     throw new Error('The official Hub overlay could not be decoded.');
   }

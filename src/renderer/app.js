@@ -179,6 +179,8 @@
   var transferRefreshLastAt = 0;
   var transferBatchWasBulk = false;
   var pendingFilesRefresh = false;
+  var pendingRecycleRefresh = false;
+  var pendingRecycleTimer = null;
   var crumbEllipsisBtn = null;
   var topSpacer = null;
   var bottomSpacer = null;
@@ -711,6 +713,8 @@
     prevTaskStatus.clear();
     transferBatchWasBulk = false;
     pendingFilesRefresh = false;
+    pendingRecycleRefresh = false;
+    if (pendingRecycleTimer) { clearTimeout(pendingRecycleTimer); pendingRecycleTimer = null; }
     resetTransferView();
     quotaRefresh = null;
     profileRefresh = null;
@@ -4042,8 +4046,40 @@
     }
   }
 
+  function clearPendingRecycleTimer() {
+    if (pendingRecycleTimer) {
+      clearTimeout(pendingRecycleTimer);
+      pendingRecycleTimer = null;
+    }
+  }
+
+  function scheduleRecycleFollowUp(delayMs, accountSnap) {
+    clearPendingRecycleTimer();
+    if (!(delayMs > 0)) return;
+    pendingRecycleTimer = setTimeout(function () {
+      pendingRecycleTimer = null;
+      if (accountSnap && !sameAccountSession(accountSnap)) return;
+      if (state.view === 'recycle' && !needsLoginState()) {
+        loadRecycle({ reset: true, silent: true });
+      }
+    }, delayMs);
+  }
+
+  function scheduleRecycleSync(followUpDelayMs, accountSnap) {
+    clearPendingRecycleTimer();
+    if (accountSnap && !sameAccountSession(accountSnap)) return;
+    if (state.view === 'recycle') {
+      pendingRecycleRefresh = false;
+      loadRecycle({ reset: true, silent: true });
+      scheduleRecycleFollowUp(followUpDelayMs, accountSnap);
+    } else {
+      pendingRecycleRefresh = true;
+    }
+  }
+
   async function loadRecycle(opts) {
     var o = opts || {};
+    var silent = !!o.silent;
     if (!API.injected || needsLoginState() || !API.has('recycle', 'list')) {
       renderRecycle();
       return;
@@ -4051,7 +4087,7 @@
     var seq = o.append ? recycleSeq : ++recycleSeq;
     var nextPage = o.append ? (state.recycle.page + 1) : 1;
     state.recycle.loading = true;
-    if (!o.append) {
+    if (!o.append && !silent) {
       state.recycle.selected.clear();
       renderRecycle();
     }
@@ -4064,9 +4100,15 @@
       state.recycle.total = (res && typeof res.total === 'number' && res.total > 0) ? res.total : state.recycle.items.length;
       state.recycle.hasMore = !!(res && res.hasMore);
       state.recycle.loadedOnce = true;
+      if (silent && !o.append && state.recycle.selected.size) {
+        var presentIds = new Set(state.recycle.items.map(function (x) { return String(x.recordId || x.fid); }));
+        Array.from(state.recycle.selected).forEach(function (rid) {
+          if (!presentIds.has(rid)) state.recycle.selected.delete(rid);
+        });
+      }
     } catch (err) {
       if (seq !== recycleSeq) return;
-      reportError(err, '读取回收站失败');
+      if (!silent) reportError(err, '读取回收站失败');
     } finally {
       if (seq === recycleSeq) {
         state.recycle.loading = false;
@@ -4296,6 +4338,9 @@
       }
       if (what === '删除' || what === '复制') {
         silentRefreshAccountAndQuota({ force: true });
+      }
+      if (what === '删除') {
+        scheduleRecycleSync(allowRetry ? 1500 : 0, accountSnap);
       }
     };
     if (!accepted) { setTimeout(function () { maybeRefresh(true); }, 700); return; }
@@ -4768,6 +4813,7 @@
     try {
       var fids = list.map(function (i) { return i.fid; });
       var accepted = await API.fs.remove({ fids: fids });
+      pendingRecycleRefresh = true;
       invalidateDirCache(originFid);
       list.forEach(function (it) {
         if (it && it.pdirFid) invalidateDirCache(it.pdirFid);
@@ -8308,7 +8354,12 @@
       if (pendingFilesRefresh) silentRefreshFiles();
     }
     if (view === 'recycle') {
+      var hadPendingRecycle = pendingRecycleRefresh;
+      pendingRecycleRefresh = false;
       loadRecycle({ reset: true });
+      if (hadPendingRecycle) {
+        scheduleRecycleFollowUp(1500, state.account);
+      }
     }
     if (view === 'transfers') {
       renderTransfers(true);
@@ -9755,6 +9806,6 @@
     openStorageDetailModal: openStorageDetailModal,
     loadRecycle: loadRecycle,
     getRowCount: function () { return rowMap.size; },
-    version: '1.3.8-beta.18'
+    version: '1.3.8-beta.19'
   };
 })();

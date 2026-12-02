@@ -67,11 +67,7 @@ pub fn record_rpc(
             if let Some(errno) = error.os_errno {
                 meta["osErrno"] = json!(errno);
             }
-            let level = if method == "auth.login" && error.code == "TIMEOUT" {
-                "warn"
-            } else {
-                "error"
-            };
+            let level = rpc_error_level(method, background, error);
             hub.record_event_rich(
                 level,
                 method.split('.').next().unwrap_or("ipc"),
@@ -107,6 +103,19 @@ pub fn record_rpc(
             );
         }
         _ => {}
+    }
+}
+
+fn rpc_error_level(method: &str, background: bool, error: &crate::Error) -> &'static str {
+    if (method == "auth.login" && error.code == "TIMEOUT")
+        || (background
+            && method == "fs.dirDetail"
+            && error.code == "SERVER"
+            && error.http_status == Some(500))
+    {
+        "warn"
+    } else {
+        "error"
     }
 }
 
@@ -349,5 +358,16 @@ mod tests {
         )
         .is_none());
         assert_eq!(cloud_category("perf"), "performance");
+    }
+
+    #[test]
+    fn background_dir_detail_500_downgrades_to_warn() {
+        let mut srv_500 = crate::Error::new("SERVER", "500");
+        srv_500.http_status = Some(500);
+        assert_eq!(rpc_error_level("fs.dirDetail", true, &srv_500), "warn");
+        assert_eq!(rpc_error_level("fs.dirDetail", false, &srv_500), "error");
+        assert_eq!(rpc_error_level("fs.list", true, &srv_500), "error");
+        let auth_timeout = crate::Error::new("TIMEOUT", "timeout");
+        assert_eq!(rpc_error_level("auth.login", true, &auth_timeout), "warn");
     }
 }

@@ -476,7 +476,11 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
           }
           case 'fs.taskStatus': {
             fixture.asyncTaskPolls = (fixture.asyncTaskPolls || 0) + 1;
-            const done = fixture.asyncTaskPolls >= 1;
+            const targetPolls = fixture.asyncTaskDoneAfter || 1;
+            const done = fixture.asyncTaskPolls >= targetPolls;
+            if (done && Array.isArray(fixture.recycleAddedOnTaskDone) && fixture.recycleAddedOnTaskDone.length) {
+              fixture.recycleItems = (fixture.recycleAddedOnTaskDone.splice(0)).concat(fixture.recycleItems || []);
+            }
             return (p.taskIds || []).map(id => ({taskId:id, status: done ? 2 : 1, done}));
           }
           case 'fs.rename': fixture.names[p.fid]=p.name;return {done:true};
@@ -1350,6 +1354,25 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
       assert.ok(await evaluate('__fixture.scanProbe.peak >= 3'));
       assert.equal(await evaluate(calls+'.map(c=>c.params.relDirs[c.params.fids.indexOf("deep-leaf")]).find(Boolean).length'), 36);
       await evaluate('delete __fixture.scanProbe;__fixture.folderTree["0"] = __fixture.folderTree["0"].filter(x=>x.fid!=="stress-root");__fixture.tasks=[];__fixtureEmit("qk:transfer-update",[])');
+    });
+
+    await folderTests.test('switching to recycle view during async remove auto-refreshes recycle list when task finishes', async () => {
+      await evaluate(`(() => {
+        __fixture.folderTree['0'].push({fid:'dir-recycle-sync',name:'异步进回收站目录',dir:true,size:0,pdirFid:'0'});
+        __fixture.recycleItems = [];
+        __fixture.asyncTaskDoneAfter = 2;
+        __fixture.recycleAddedOnTaskDone = [{recordId:'rec-async-1',fid:'dir-recycle-sync',name:'异步进回收站目录',dir:true,ext:'',size:0,pdirFid:'0',pdirName:'全部文件',deletedAt:1763817600000,remainMs:10*86400000}];
+        QKUI.navigate('0','全部文件',undefined,{skipCache:true});
+      })()`);
+      await until('!!document.querySelector(".row[data-fid=\\"dir-recycle-sync\\"]")', 'temp folder ready for async delete test');
+      await click('.row[data-fid="dir-recycle-sync"] .op[data-op="remove"]');
+      await until('!!document.querySelector(".overlay:not(.overlay-out) .dlg-confirm")', 'confirm async delete');
+      await click('.overlay:not(.overlay-out) .dlg-foot .btn:last-child');
+      await until('__fixtureCalls.some(c=>c.method==="fs.remove" && c.params.fids.includes("dir-recycle-sync"))', 'async remove submitted');
+      await evaluate('QKUI.setView("recycle")');
+      await until('QKUI.state.view==="recycle" && document.querySelectorAll(".recycle-row").length===0', 'initial empty recycle view while delete task is still polling');
+      await until('document.querySelectorAll(".recycle-row[data-record-id=\\"rec-async-1\\"]").length===1', 'recycle view auto-refreshed after async delete finished');
+      await evaluate('delete __fixture.asyncTaskDoneAfter;delete __fixture.recycleAddedOnTaskDone;__fixture.recycleItems=[];QKUI.setView("files")');
     });
 
     // 3. 我的反馈历史与双向回复 UI
