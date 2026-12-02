@@ -486,6 +486,7 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
             if (p.after === revision) return {revision};
             return {revision,full:p.after == null,tasks:snapshot(p.after == null ? fixture.tasks : fixture.changedTasks)};
           }
+          case 'transfer.activity': return fixture.activity || { running: 0, pending: 0, done: 0, total: 0, transferred: 0, downloadSpeed: 0, uploadSpeed: 0 };
           case 'transfer.list': {
             if (fixture.holdTransfers) return new Promise(resolve => fixture.releaseTransfers=resolve);
             return snapshot(fixture.tasks);
@@ -791,6 +792,16 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
     await evaluate('QKUI.setView("files");__fixture.onUpload=()=>({taskIds:[],createdDirs:1,totalDirs:1,fileCount:0,skippedCount:0});__fixtureEmit("tauri://drag-drop",{paths:["/fixture/empty-folder"]})');
     await until('Array.from(document.querySelectorAll(".toast-msg")).some(n=>n.textContent.includes("空文件夹"))', 'empty folder upload toast');
     assert.equal(await evaluate('QKUI.state.view'), 'files');
+
+    // Verify slow multi-dir upload preparation displays live mkdir progress and dismisses cleanly when queued.
+    await evaluate(`
+      __fixture.activity = { running: 0, pending: 0, done: 0, total: 0, transferred: 0, downloadSpeed: 0, uploadSpeed: 0, uploadPrep: { active: true, phase: "mkdir", doneDirs: 2, totalDirs: 5, totalFiles: 40 } };
+      __fixture.onUpload = () => new Promise(resolve => { __fixture.releaseSlowUpload = () => resolve({ taskIds: ["dir-task-2"], createdDirs: 5, totalDirs: 5, fileCount: 40, skippedCount: 0 }); });
+      __fixtureEmit("tauri://drag-drop", { paths: ["/fixture/huge-folder"] });
+    `);
+    await until('Array.from(document.querySelectorAll(".toast-msg")).some(n=>n.textContent.includes("正在准备云端目录 2/5") && n.textContent.includes("40 个文件"))', 'live upload-prep progress toast');
+    await evaluate('__fixture.releaseSlowUpload(); delete __fixture.releaseSlowUpload; delete __fixture.activity;');
+    await until('Array.from(document.querySelectorAll(".toast-msg")).some(n=>n.textContent.includes("已加入上传队列：40 个文件"))', 'final queued upload toast after prep');
     await evaluate('delete __fixture.onUpload');
   });
 

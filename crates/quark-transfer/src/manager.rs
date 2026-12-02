@@ -1,5 +1,6 @@
 #![cfg_attr(not(feature = "proprietary-engine"), allow(dead_code))]
 pub(crate) use quark_core::Result;
+use futures_util::stream::{self, StreamExt};
 use quark_core::{Core, Error};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -8,7 +9,7 @@ use std::{
     future::Future,
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering},
         Arc, Mutex,
     },
     time::{SystemTime, UNIX_EPOCH},
@@ -135,6 +136,9 @@ pub(crate) struct RunTelemetry {
     upload_part_auth_us: AtomicU64,
     upload_put_us: AtomicU64,
     upload_put_requests: AtomicU64,
+    upload_checkpoint_us: AtomicU64,
+    upload_baseline_cache: AtomicU8,
+    upload_recovery_retries: AtomicU32,
     pub hash_ms: AtomicU64,
     pub publish_ms: AtomicU64,
     pub chunk_size: AtomicU64,
@@ -211,6 +215,9 @@ impl RunTelemetry {
             upload_part_auth_us: AtomicU64::new(0),
             upload_put_us: AtomicU64::new(0),
             upload_put_requests: AtomicU64::new(0),
+            upload_checkpoint_us: AtomicU64::new(0),
+            upload_baseline_cache: AtomicU8::new(0),
+            upload_recovery_retries: AtomicU32::new(0),
             hash_ms: AtomicU64::new(0),
             publish_ms: AtomicU64::new(0),
             chunk_size: AtomicU64::new(0),
@@ -344,6 +351,16 @@ impl RunTelemetry {
         self.upload_put_requests.fetch_add(1, Ordering::Relaxed);
         self.upload_put_us
             .fetch_add(elapsed.as_micros() as u64, Ordering::Relaxed);
+    }
+    pub(crate) fn add_upload_checkpoint_time(&self, elapsed: std::time::Duration) {
+        self.upload_checkpoint_us
+            .fetch_add(elapsed.as_micros() as u64, Ordering::Relaxed);
+    }
+    pub(crate) fn set_upload_baseline_cache(&self, mode: u8) {
+        self.upload_baseline_cache.store(mode, Ordering::Relaxed);
+    }
+    pub(crate) fn inc_upload_recovery_retries(&self) {
+        self.upload_recovery_retries.fetch_add(1, Ordering::Relaxed);
     }
     pub(crate) fn add_download_body_metrics(
         &self,
@@ -514,6 +531,9 @@ impl RunTelemetry {
             "uploadPartAuthMs": (kind == "upload").then(|| self.upload_part_auth_us.load(Ordering::Relaxed) / 1000),
             "uploadPutMs": (kind == "upload").then(|| self.upload_put_us.load(Ordering::Relaxed) / 1000),
             "uploadPutRequests": (kind == "upload").then_some(put_requests),
+            "uploadCheckpointMs": (kind == "upload").then(|| self.upload_checkpoint_us.load(Ordering::Relaxed) / 1000),
+            "uploadBaselineCache": (kind == "upload").then(|| self.upload_baseline_cache.load(Ordering::Relaxed)),
+            "uploadRecoveryRetries": (kind == "upload").then(|| self.upload_recovery_retries.load(Ordering::Relaxed)),
         });
         let mut sample = json!({
             "ts": now() as i64,
@@ -606,6 +626,25 @@ struct Active {
     token: CancellationToken,
     done: Arc<Notify>,
     kind: String,
+    is_large_upload: bool,
+}
+#[derive(Clone, Default)]
+struct UploadPrepState {
+    active: bool,
+    phase: &'static str,
+    done_dirs: usize,
+    total_dirs: usize,
+    total_files: usize,
+}
+struct UploadPrepGuard {
+    inner: Arc<Inner>,
+}
+impl Drop for UploadPrepGuard {
+    fn drop(&mut self) {
+        if let Ok(mut prep) = self.inner.upload_prep.lock() {
+            *prep = UploadPrepState::default();
+        }
+    }
 }
 type TelemetryObserver = Arc<dyn Fn(Value) + Send + Sync>;
 pub(crate) struct Inner {
@@ -615,8 +654,16 @@ pub(crate) struct Inner {
     controls: AsyncMutex<()>,
     disk: Mutex<()>,
     path: PathBuf,
+    checkpoint_dir: PathBuf,
+    persist_seq: AtomicU64,
+    persisted_seq: AtomicU64,
+    pending_sidecar_cleanups: Mutex<Vec<(u64, String)>>,
+    fresh_upload_dirs: Mutex<HashMap<(u64, String), HashSet<String>>>,
+    upload_prep: Mutex<UploadPrepState>,
     started: AtomicBool,
+    flusher_started: AtomicBool,
     wake: Arc<Notify>,
+    flush_notify: Arc<Notify>,
     changed: Arc<Notify>,
     revision: AtomicU64,
     reset_revision: AtomicU64,
@@ -705,11 +752,14 @@ pub(crate) fn atomic_json(path: &Path, value: &impl Serialize) -> Result<()> {
 const MAX_UPLOAD_TASKS: usize = 10_000;
 const MAX_UPLOAD_DIRS: usize = 5_000;
 const MAX_UPLOAD_DIR_DEPTH: usize = 64;
+const CLOUD_DIR_PREP_CONCURRENCY: usize = 6;
+const SMALL_UPLOAD_CONCURRENCY_THRESHOLD_BYTES: u64 = 256 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct UploadItem {
     local_path: String,
     rel_dir: Vec<String>,
+    size: u64,
 }
 
 #[derive(Debug, Default)]
@@ -723,6 +773,33 @@ struct ExpandedUploadPlan {
 struct CloudDirResolution {
     resolved: HashMap<Vec<String>, String>,
     created_dirs: usize,
+    fresh_dirs: HashSet<String>,
+}
+
+fn safe_sidecar_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+/// Strip heavy multipart/baseline state once an upload completes while keeping
+/// the stamp fields needed by `attributable_upload()`.
+fn compact_completed_checkpoint(kind: &str, checkpoint: &Value) -> Value {
+    if kind != "upload" {
+        return json!({});
+    }
+    let Some(obj) = checkpoint.as_object() else {
+        return json!({});
+    };
+    let mut compact = serde_json::Map::new();
+    for key in ["size", "modified", "identity"] {
+        if let Some(val) = obj.get(key) {
+            if !val.is_null() {
+                compact.insert(key.to_owned(), val.clone());
+            }
+        }
+    }
+    Value::Object(compact)
 }
 
 fn expand_upload_sources(raw_paths: &[String]) -> Result<ExpandedUploadPlan> {
@@ -746,6 +823,7 @@ fn expand_upload_sources(raw_paths: &[String]) -> Result<ExpandedUploadPlan> {
                 plan.files.push(UploadItem {
                     local_path: raw.clone(),
                     rel_dir: Vec::new(),
+                    size: 0,
                 });
             }
             Ok(meta) => {
@@ -762,6 +840,7 @@ fn expand_upload_sources(raw_paths: &[String]) -> Result<ExpandedUploadPlan> {
                     plan.files.push(UploadItem {
                         local_path: raw.clone(),
                         rel_dir: Vec::new(),
+                        size: meta.len(),
                     });
                 } else if meta.is_dir() {
                     let dir_name = crate::protocol::safe_name(&os_name.to_string_lossy());
@@ -815,6 +894,7 @@ fn expand_upload_sources(raw_paths: &[String]) -> Result<ExpandedUploadPlan> {
                 plan.files.push(UploadItem {
                     local_path: child_path.to_string_lossy().into_owned(),
                     rel_dir: rel_segments.clone(),
+                    size: child_meta.len(),
                 });
             } else if child_meta.is_dir() {
                 if depth >= MAX_UPLOAD_DIR_DEPTH {
@@ -840,9 +920,9 @@ fn expand_upload_sources(raw_paths: &[String]) -> Result<ExpandedUploadPlan> {
     Ok(plan)
 }
 
-async fn list_child_dirs<F, Fut>(parent_fid: &str, core_call: &mut F) -> Result<HashMap<String, String>>
+async fn list_child_dirs<F, Fut>(parent_fid: &str, core_call: &F) -> Result<HashMap<String, String>>
 where
-    F: FnMut(&'static str, Value) -> Fut,
+    F: Fn(&'static str, Value) -> Fut,
     Fut: Future<Output = Result<Value>>,
 {
     let mut dirs = HashMap::new();
@@ -883,10 +963,10 @@ async fn find_child_dir_fid<F, Fut>(
     parent_fid: &str,
     dir_name: &str,
     attempts: usize,
-    core_call: &mut F,
+    core_call: &F,
 ) -> Result<(Option<String>, HashMap<String, String>)>
 where
-    F: FnMut(&'static str, Value) -> Fut,
+    F: Fn(&'static str, Value) -> Fut,
     Fut: Future<Output = Result<Value>>,
 {
     let mut last_map = HashMap::new();
@@ -905,97 +985,178 @@ where
     Ok((None, last_map))
 }
 
-async fn ensure_cloud_upload_dirs<F, Fut, C>(
+async fn create_cloud_dir<F, Fut>(
+    parent_fid: &str,
+    dir_name: &str,
+    core_call: &F,
+) -> Result<(String, Option<HashMap<String, String>>)>
+where
+    F: Fn(&'static str, Value) -> Fut,
+    Fut: Future<Output = Result<Value>>,
+{
+    let mkdir_res = core_call(
+        "fs.mkdir",
+        json!({ "pdirFid": parent_fid, "name": dir_name }),
+    )
+    .await;
+
+    match mkdir_res {
+        Ok(res) => {
+            if let Some(fid) = res["fid"].as_str().filter(|s| !s.is_empty()) {
+                return Ok((fid.to_owned(), None));
+            }
+            if res["done"].as_bool() != Some(true) {
+                if let Some(task_id) = res["taskId"].as_str().filter(|s| !s.is_empty()) {
+                    let _ = core_call(
+                        "fs.waitTask",
+                        json!({ "taskIds": [task_id], "timeout": 30000, "interval": 400 }),
+                    )
+                    .await;
+                }
+            }
+            let (found, refreshed) =
+                find_child_dir_fid(parent_fid, dir_name, 4, core_call).await?;
+            let fid = found.ok_or_else(|| {
+                err("STORAGE", format!("已在云端提交创建「{dir_name}」，但暂未获取到目录标识，请稍后重试"))
+            })?;
+            Ok((fid, Some(refreshed)))
+        }
+        Err(e) => {
+            if matches!(e.code.as_str(), "NEED_LOGIN" | "ABORTED") {
+                return Err(e);
+            }
+            let (found, refreshed) =
+                find_child_dir_fid(parent_fid, dir_name, 2, core_call).await?;
+            match found {
+                Some(fid) => Ok((fid, Some(refreshed))),
+                None => Err(e),
+            }
+        }
+    }
+}
+
+async fn ensure_cloud_upload_dirs<F, Fut, C, P, L>(
     base_pdir_fid: &str,
     dirs_to_ensure: &[Vec<String>],
     mut check_session: C,
-    mut core_call: F,
+    core_call: F,
+    mut on_progress: P,
+    mut on_level_resolved: L,
 ) -> Result<CloudDirResolution>
 where
-    F: FnMut(&'static str, Value) -> Fut,
+    F: Fn(&'static str, Value) -> Fut,
     Fut: Future<Output = Result<Value>>,
     C: FnMut() -> Result<()>,
+    P: FnMut(usize, usize),
+    L: FnMut(&[(Vec<String>, String, bool)]) -> Result<()>,
 {
     let mut out = CloudDirResolution::default();
     out.resolved.insert(Vec::new(), base_pdir_fid.to_owned());
+    let total_dirs = dirs_to_ensure.len();
+    on_progress(0, total_dirs);
     if dirs_to_ensure.is_empty() {
         return Ok(out);
     }
 
-    let mut existing_children: HashMap<String, HashMap<String, String>> = HashMap::new();
+    let mut by_depth: std::collections::BTreeMap<usize, Vec<Vec<String>>> =
+        std::collections::BTreeMap::new();
     for rel_segments in dirs_to_ensure {
-        check_session()?;
-        let parent_segments = &rel_segments[..rel_segments.len() - 1];
-        let dir_name = rel_segments.last().expect("non-empty dir segments");
-        let parent_fid = out
-            .resolved
-            .get(parent_segments)
-            .cloned()
-            .ok_or_else(|| err("STORAGE", "云端父目录解析失败"))?;
-
-        if !existing_children.contains_key(&parent_fid) {
-            let children = list_child_dirs(&parent_fid, &mut core_call).await?;
-            existing_children.insert(parent_fid.clone(), children);
-        }
-
-        if let Some(existing_fid) = existing_children
-            .get(&parent_fid)
-            .and_then(|children| children.get(dir_name))
-            .cloned()
-        {
-            out.resolved.insert(rel_segments.clone(), existing_fid);
-            continue;
-        }
-
-        let mkdir_res = core_call(
-            "fs.mkdir",
-            json!({ "pdirFid": parent_fid, "name": dir_name }),
-        )
-        .await;
-
-        let child_fid = match mkdir_res {
-            Ok(res) => {
-                if let Some(fid) = res["fid"].as_str().filter(|s| !s.is_empty()) {
-                    fid.to_owned()
-                } else {
-                    if res["done"].as_bool() != Some(true) {
-                        if let Some(task_id) = res["taskId"].as_str().filter(|s| !s.is_empty()) {
-                            let _ = core_call(
-                                "fs.waitTask",
-                                json!({ "taskIds": [task_id], "timeout": 30000, "interval": 400 }),
-                            )
-                            .await;
-                        }
-                    }
-                    let (found, refreshed) =
-                        find_child_dir_fid(&parent_fid, dir_name, 4, &mut core_call).await?;
-                    existing_children.insert(parent_fid.clone(), refreshed);
-                    found.ok_or_else(|| {
-                        err("STORAGE", format!("已在云端提交创建「{dir_name}」，但暂未获取到目录标识，请稍后重试"))
-                    })?
-                }
-            }
-            Err(e) => {
-                if matches!(e.code.as_str(), "NEED_LOGIN" | "ABORTED") {
-                    return Err(e);
-                }
-                let (found, refreshed) =
-                    find_child_dir_fid(&parent_fid, dir_name, 2, &mut core_call).await?;
-                existing_children.insert(parent_fid.clone(), refreshed);
-                match found {
-                    Some(fid) => fid,
-                    None => return Err(e),
-                }
-            }
-        };
-
-        out.created_dirs += 1;
-        existing_children
-            .entry(parent_fid)
+        by_depth
+            .entry(rel_segments.len())
             .or_default()
-            .insert(dir_name.clone(), child_fid.clone());
-        existing_children.entry(child_fid.clone()).or_default();
-        out.resolved.insert(rel_segments.clone(), child_fid);
+            .push(rel_segments.clone());
+    }
+
+    let mut existing_children: HashMap<String, HashMap<String, String>> = HashMap::new();
+    let mut done_dirs = 0_usize;
+
+    for (_depth, level_dirs) in by_depth {
+        check_session()?;
+        let mut needed_parents: Vec<String> = Vec::new();
+        let mut seen_parents: HashSet<String> = HashSet::new();
+        let mut level_entries: Vec<(Vec<String>, String, String)> = Vec::with_capacity(level_dirs.len());
+        for rel_segments in level_dirs {
+            let parent_segments = &rel_segments[..rel_segments.len() - 1];
+            let dir_name = rel_segments.last().expect("non-empty dir segments").clone();
+            let parent_fid = out
+                .resolved
+                .get(parent_segments)
+                .cloned()
+                .ok_or_else(|| err("STORAGE", "云端父目录解析失败"))?;
+            if !existing_children.contains_key(&parent_fid) && seen_parents.insert(parent_fid.clone()) {
+                needed_parents.push(parent_fid.clone());
+            }
+            level_entries.push((rel_segments, parent_fid, dir_name));
+        }
+
+        if !needed_parents.is_empty() {
+            let core_ref = &core_call;
+            let fetched: Vec<(String, Result<HashMap<String, String>>)> =
+                stream::iter(needed_parents.into_iter().map(|pfid| async move {
+                    let res = list_child_dirs(&pfid, core_ref).await;
+                    (pfid, res)
+                }))
+                .buffer_unordered(CLOUD_DIR_PREP_CONCURRENCY)
+                .collect()
+                .await;
+            for (pfid, res) in fetched {
+                existing_children.insert(pfid, res?);
+            }
+        }
+
+        let mut to_create: Vec<(Vec<String>, String, String)> = Vec::new();
+        let mut level_resolved: Vec<(Vec<String>, String, bool)> =
+            Vec::with_capacity(level_entries.len());
+        for (rel_segments, parent_fid, dir_name) in level_entries {
+            if let Some(existing_fid) = existing_children
+                .get(&parent_fid)
+                .and_then(|children| children.get(&dir_name))
+                .cloned()
+            {
+                out.resolved.insert(rel_segments.clone(), existing_fid.clone());
+                level_resolved.push((rel_segments, existing_fid, false));
+                done_dirs += 1;
+            } else {
+                to_create.push((rel_segments, parent_fid, dir_name));
+            }
+        }
+        on_progress(done_dirs, total_dirs);
+
+        if !to_create.is_empty() {
+            check_session()?;
+            let core_ref = &core_call;
+            let mut stream = stream::iter(to_create.into_iter().map(
+                |(rel_segments, parent_fid, dir_name)| async move {
+                    let res = create_cloud_dir(&parent_fid, &dir_name, core_ref).await;
+                    (rel_segments, parent_fid, dir_name, res)
+                },
+            ))
+            .buffer_unordered(CLOUD_DIR_PREP_CONCURRENCY);
+
+            while let Some((rel_segments, parent_fid, dir_name, res)) = stream.next().await {
+                let (child_fid, refreshed) = res?;
+                if let Some(map) = refreshed {
+                    existing_children
+                        .entry(parent_fid.clone())
+                        .or_default()
+                        .extend(map);
+                }
+                out.created_dirs += 1;
+                out.fresh_dirs.insert(child_fid.clone());
+                existing_children
+                    .entry(parent_fid)
+                    .or_default()
+                    .insert(dir_name, child_fid.clone());
+                existing_children.entry(child_fid.clone()).or_default();
+                out.resolved.insert(rel_segments.clone(), child_fid.clone());
+                level_resolved.push((rel_segments, child_fid, true));
+                done_dirs += 1;
+                on_progress(done_dirs, total_dirs);
+            }
+        }
+        if !level_resolved.is_empty() {
+            on_level_resolved(&level_resolved)?;
+        }
     }
 
     Ok(out)
@@ -1004,13 +1165,26 @@ where
 impl TransferManager {
     pub fn open(core: Core) -> Result<Self> {
         let path = core.profile_dir().join("transfer-tasks.json");
+        let checkpoint_dir = core.profile_dir().join("transfer-checkpoints");
         let (mut tasks, mut changed): (Vec<Task>, bool) = match std::fs::read(&path) {
             Ok(bytes) => (serde_json::from_slice(&bytes)
                 .map_err(|_| err("LOCAL_IO", "任务记录损坏，原文件已保留"))?, false),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => (Vec::new(), true),
             Err(e) => return Err(io_err(e)),
         };
+        let mut resumable_ids = HashSet::new();
         for t in &mut tasks {
+            if !matches!(t.status.as_str(), "done" | "canceled") && safe_sidecar_id(&t.id) {
+                let sidecar = checkpoint_dir.join(format!("{}.json", t.id));
+                if let Ok(bytes) = std::fs::read(&sidecar) {
+                    if let Ok(cp) = serde_json::from_slice::<Value>(&bytes) {
+                        if !cp.is_null() {
+                            t.checkpoint = cp;
+                        }
+                    }
+                }
+                resumable_ids.insert(t.id.clone());
+            }
             if t.status == "running" || t.status == "pending" {
                 t.status = "paused".into();
                 t.error = Some("应用曾中断，可继续任务".into());
@@ -1021,7 +1195,22 @@ impl TransferManager {
             t.speed = 0;
             t.eta = -1;
         }
+        if let Ok(entries) = std::fs::read_dir(&checkpoint_dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.extension().and_then(|s| s.to_str()) == Some("json") {
+                    let keep = p
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .is_some_and(|stem| resumable_ids.contains(stem));
+                    if !keep {
+                        let _ = std::fs::remove_file(p);
+                    }
+                }
+            }
+        }
         let engine = crate::engine::EngineState::new(&core)?;
+        let initial_seq = u64::from(changed);
         let result = Self {
             expected_generation: None,
             inner: Arc::new(Inner {
@@ -1031,8 +1220,16 @@ impl TransferManager {
                 controls: AsyncMutex::new(()),
                 disk: Mutex::new(()),
                 path,
+                checkpoint_dir,
+                persist_seq: AtomicU64::new(initial_seq),
+                persisted_seq: AtomicU64::new(0),
+                pending_sidecar_cleanups: Mutex::new(Vec::new()),
+                fresh_upload_dirs: Mutex::new(HashMap::new()),
+                upload_prep: Mutex::new(UploadPrepState::default()),
                 started: AtomicBool::new(false),
+                flusher_started: AtomicBool::new(false),
                 wake: Arc::new(Notify::new()),
+                flush_notify: Arc::new(Notify::new()),
                 changed: Arc::new(Notify::new()),
                 revision: AtomicU64::new(1),
                 reset_revision: AtomicU64::new(1),
@@ -1045,6 +1242,71 @@ impl TransferManager {
             result.persist()?;
         }
         Ok(result)
+    }
+    fn mark_dirty(&self) -> u64 {
+        self.inner.persist_seq.fetch_add(1, Ordering::AcqRel) + 1
+    }
+    fn mark_persisted(&self, seq: u64) {
+        self.inner.persisted_seq.fetch_max(seq, Ordering::Release);
+    }
+    fn checkpoint_sidecar_path(&self, id: &str) -> Option<PathBuf> {
+        safe_sidecar_id(id).then(|| self.inner.checkpoint_dir.join(format!("{id}.json")))
+    }
+    fn write_checkpoint_sidecar(&self, id: &str, checkpoint: &Value) -> Result<()> {
+        if checkpoint.is_null()
+            || checkpoint
+                .as_object()
+                .is_some_and(serde_json::Map::is_empty)
+        {
+            self.remove_checkpoint_sidecar(id);
+            return Ok(());
+        }
+        let Some(path) = self.checkpoint_sidecar_path(id) else {
+            return Ok(());
+        };
+        atomic_json(&path, checkpoint)
+    }
+    pub(crate) fn remove_checkpoint_sidecar(&self, id: &str) {
+        if let Some(path) = self.checkpoint_sidecar_path(id) {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+    pub(crate) fn register_fresh_upload_dirs(&self, generation: u64, dirs: &HashSet<String>) {
+        if dirs.is_empty() {
+            return;
+        }
+        if let Ok(mut map) = self.inner.fresh_upload_dirs.lock() {
+            map.retain(|(gen, _), _| *gen == generation);
+            for fid in dirs {
+                map.entry((generation, fid.clone())).or_default();
+            }
+        }
+    }
+    #[allow(dead_code)]
+    pub(crate) fn claim_fresh_upload_baseline(
+        &self,
+        generation: u64,
+        parent: &str,
+        normalized_name: &str,
+    ) -> bool {
+        let Ok(mut map) = self.inner.fresh_upload_dirs.lock() else {
+            return false;
+        };
+        let Some(claimed) = map.get_mut(&(generation, parent.to_owned())) else {
+            return false;
+        };
+        claimed.insert(normalized_name.to_owned())
+    }
+    fn set_upload_prep(&self, active: bool, phase: &'static str, done_dirs: usize, total_dirs: usize, total_files: usize) {
+        if let Ok(mut prep) = self.inner.upload_prep.lock() {
+            *prep = UploadPrepState {
+                active,
+                phase,
+                done_dirs,
+                total_dirs,
+                total_files,
+            };
+        }
     }
     pub fn engine_kind(&self) -> &'static str {
         crate::engine::ENGINE_KIND
@@ -1088,7 +1350,87 @@ impl TransferManager {
                         .is_some_and(|p| key_fn(p) == normalized_key)
             })
     }
+    fn has_pending_or_active_work(&self) -> bool {
+        let active_any = !self.inner.active.lock().unwrap().is_empty();
+        if active_any {
+            return true;
+        }
+        self.inner
+            .tasks
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|t| t.status == "pending")
+    }
+    fn drain_flushed_sidecars(&self) {
+        let flushed_seq = self.inner.persisted_seq.load(Ordering::Acquire);
+        let to_clean = {
+            let mut pending = self.inner.pending_sidecar_cleanups.lock().unwrap();
+            if pending.is_empty() {
+                return;
+            }
+            let mut ready = Vec::new();
+            let mut keep = Vec::new();
+            for (seq, id) in pending.drain(..) {
+                if seq <= flushed_seq {
+                    ready.push(id);
+                } else {
+                    keep.push((seq, id));
+                }
+            }
+            *pending = keep;
+            ready
+        };
+        for id in to_clean {
+            self.remove_checkpoint_sidecar(&id);
+        }
+    }
+    fn flush_dirty_sync(&self) -> Result<()> {
+        self.persist_group(false)?;
+        self.drain_flushed_sidecars();
+        Ok(())
+    }
+    pub async fn flush_pending(&self) -> Result<()> {
+        let mgr = self.clone();
+        tokio::task::spawn_blocking(move || mgr.flush_dirty_sync())
+            .await
+            .map_err(|_| err("LOCAL_IO", "无法刷盘任务队列"))?
+    }
+    fn start_flusher(&self) {
+        if self.inner.flusher_started.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let weak = Arc::downgrade(&self.inner);
+        tokio::spawn(async move {
+            loop {
+                let Some(inner) = weak.upgrade() else {
+                    break;
+                };
+                let notify = inner.flush_notify.clone();
+                let notified = notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if inner.persist_seq.load(Ordering::Acquire)
+                    <= inner.persisted_seq.load(Ordering::Acquire)
+                {
+                    drop(inner);
+                    notified.await;
+                    continue;
+                }
+                let manager = Self {
+                    inner,
+                    expected_generation: None,
+                };
+                if manager.has_pending_or_active_work() {
+                    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                }
+                let flush_mgr = manager.clone();
+                let _ = tokio::task::spawn_blocking(move || flush_mgr.flush_dirty_sync()).await;
+            }
+        });
+    }
     fn start_scheduler(&self) {
+        self.start_flusher();
         if self.inner.started.swap(true, Ordering::SeqCst) {
             return;
         }
@@ -1199,8 +1541,29 @@ impl TransferManager {
             total = total.saturating_add(task.size);
             transferred = transferred.saturating_add(task.transferred);
         }
-        json!({"running":running,"pending":pending,"done":done,"total":total,
-            "transferred":transferred,"downloadSpeed":down,"uploadSpeed":up})
+        drop(tasks);
+        let prep = self
+            .inner
+            .upload_prep
+            .lock()
+            .map(|p| p.clone())
+            .unwrap_or_default();
+        json!({
+            "running": running,
+            "pending": pending,
+            "done": done,
+            "total": total,
+            "transferred": transferred,
+            "downloadSpeed": down,
+            "uploadSpeed": up,
+            "uploadPrep": {
+                "active": prep.active,
+                "phase": prep.phase,
+                "doneDirs": prep.done_dirs,
+                "totalDirs": prep.total_dirs,
+                "totalFiles": prep.total_files,
+            }
+        })
     }
 
     /// Single-task snapshots avoid serializing the entire GUI queue for every backup poll.
@@ -1247,7 +1610,8 @@ impl TransferManager {
             }
         }
         if changed {
-            let _ = self.persist();
+            self.mark_dirty();
+            let _ = self.persist_group(false);
         }
         found
     }
@@ -1288,7 +1652,7 @@ impl TransferManager {
             .cloned()
             .ok_or_else(|| err("NOT_FOUND", "任务不存在"))
     }
-    pub(crate) fn update(&self, id: &str, f: impl FnOnce(&mut Task), persist: bool) -> Result<()> {
+    fn update_returning_seq(&self, id: &str, f: impl FnOnce(&mut Task)) -> Result<u64> {
         {
             let mut tasks = self.inner.tasks.lock().unwrap();
             let t = tasks
@@ -1299,9 +1663,39 @@ impl TransferManager {
             t.updated_at = now();
             t.view_revision = self.next_revision();
         }
-        let result = if persist { self.persist() } else { Ok(()) };
+        let seq = self.mark_dirty();
         self.inner.changed.notify_waiters();
-        result
+        Ok(seq)
+    }
+    pub(crate) fn update(&self, id: &str, f: impl FnOnce(&mut Task), persist: bool) -> Result<()> {
+        let seq = self.update_returning_seq(id, f)?;
+        if persist {
+            self.persist_group_at(seq)
+        } else {
+            Ok(())
+        }
+    }
+    fn append_and_persist_tasks(&self, additions: &mut Vec<Task>) -> Result<()> {
+        if additions.is_empty() {
+            return Ok(());
+        }
+        let _disk = self.inner.disk.lock().unwrap();
+        let mut tasks = self.inner.tasks.lock().unwrap();
+        let previous_len = tasks.len();
+        tasks.append(additions);
+        let seq = self.mark_dirty();
+        if let Err(error) = atomic_json(&self.inner.path, &*tasks) {
+            tasks.truncate(previous_len);
+            return Err(error);
+        }
+        self.mark_persisted(seq);
+        let revision = self.next_revision();
+        for task in &mut tasks[previous_len..] {
+            task.view_revision = revision;
+        }
+        self.inner.changed.notify_waiters();
+        self.notify_scheduler();
+        Ok(())
     }
     /// Publish a new ownership checkpoint only after it is durable.
     pub(crate) fn update_durable(&self, id: &str, update: impl FnOnce(&mut Task)) -> Result<()> {
@@ -1313,10 +1707,12 @@ impl TransferManager {
         update(&mut changed);
         changed.updated_at = now();
         let original = std::mem::replace(&mut tasks[index], changed);
+        let seq = self.mark_dirty();
         if let Err(error) = atomic_json(&self.inner.path, &*tasks) {
             tasks[index] = original;
             return Err(error);
         }
+        self.mark_persisted(seq);
         tasks[index].view_revision = self.next_revision();
         self.inner.changed.notify_waiters();
         Ok(())
@@ -1383,13 +1779,46 @@ impl TransferManager {
         }
         Ok(())
     }
+    /// Persist per-task crash-recovery checkpoint to its own sidecar file so ongoing
+    /// transfers avoid O(N^2) rewrites of the full queue file while staying crash-safe.
     pub(crate) fn checkpoint(&self, id: &str, checkpoint: Value) -> Result<()> {
-        self.update(id, |t| t.checkpoint = checkpoint, true)
+        self.write_checkpoint_sidecar(id, &checkpoint)?;
+        {
+            let mut tasks = self.inner.tasks.lock().unwrap();
+            let t = tasks
+                .iter_mut()
+                .find(|t| t.id == id)
+                .ok_or_else(|| err("NOT_FOUND", "任务不存在"))?;
+            t.checkpoint = checkpoint;
+            t.updated_at = now();
+            t.view_revision = self.next_revision();
+        }
+        self.inner.changed.notify_waiters();
+        Ok(())
     }
     fn persist(&self) -> Result<()> {
+        self.persist_group(true)
+    }
+    fn persist_group(&self, force: bool) -> Result<()> {
+        let target = if force {
+            self.mark_dirty()
+        } else {
+            self.inner.persist_seq.load(Ordering::Acquire)
+        };
+        self.persist_group_at(target)
+    }
+    fn persist_group_at(&self, target: u64) -> Result<()> {
         let _disk = self.inner.disk.lock().unwrap();
-        let snapshot = self.inner.tasks.lock().unwrap().clone();
-        atomic_json(&self.inner.path, &snapshot)
+        if target > 0 && self.inner.persisted_seq.load(Ordering::Acquire) >= target {
+            return Ok(());
+        }
+        let (captured, snapshot) = {
+            let tasks = self.inner.tasks.lock().unwrap();
+            (self.inner.persist_seq.load(Ordering::Acquire), tasks.clone())
+        };
+        atomic_json(&self.inner.path, &snapshot)?;
+        self.mark_persisted(captured);
+        Ok(())
     }
     fn pump(&self) {
         let settings = self.inner.core.settings();
@@ -1399,8 +1828,19 @@ impl TransferManager {
         let mut mutated = false;
         let mut account_changes = false;
         let mut active_uploads = active.values().filter(|worker| worker.kind == "upload").count();
+        let mut active_large_uploads = active
+            .values()
+            .filter(|worker| worker.kind == "upload" && worker.is_large_upload)
+            .count();
         let mut active_downloads = active.len() - active_uploads;
         let queue_depth = tasks.len();
+        let upload_base_limit = settings["uploadConcurrency"].as_u64().unwrap_or(2).max(1) as usize;
+        let upload_small_limit = if upload_base_limit >= 2 {
+            (upload_base_limit * 2).min(12)
+        } else {
+            1
+        };
+        let download_limit = settings["downloadConcurrency"].as_u64().unwrap_or(2).max(1) as usize;
         for task in tasks.iter_mut().filter(|t| t.status == "pending") {
             if account.is_none() || task.account_key != account {
                 task.status = "paused".into();
@@ -1414,16 +1854,25 @@ impl TransferManager {
             if active.contains_key(&task.id) {
                 continue;
             }
-            let (key, in_flight) = if task.kind == "upload" {
-                ("uploadConcurrency", &mut active_uploads)
+            let (limit, is_large_upload) = if task.kind == "upload" {
+                let is_large = task.size > SMALL_UPLOAD_CONCURRENCY_THRESHOLD_BYTES;
+                if active_uploads >= upload_small_limit
+                    || (is_large && active_large_uploads >= upload_base_limit)
+                {
+                    continue;
+                }
+                active_uploads += 1;
+                if is_large {
+                    active_large_uploads += 1;
+                }
+                (upload_base_limit, is_large)
             } else {
-                ("downloadConcurrency", &mut active_downloads)
+                if active_downloads >= download_limit {
+                    continue;
+                }
+                active_downloads += 1;
+                (download_limit, false)
             };
-            let limit = settings[key].as_u64().unwrap_or(2).max(1) as usize;
-            if *in_flight >= limit {
-                continue;
-            }
-            *in_flight += 1;
             let dispatch_at = now();
             let wait_ms = dispatch_at.saturating_sub(task.updated_at);
             task.status = "running".into();
@@ -1443,6 +1892,7 @@ impl TransferManager {
                     token: token.clone(),
                     done: done.clone(),
                     kind: task.kind.clone(),
+                    is_large_upload,
                 },
             );
             let manager = Self {
@@ -1469,60 +1919,90 @@ impl TransferManager {
                     let tel = timing;
                     let started = std::time::Instant::now();
                     let mut outcome_opt: Option<(&'static str, Option<String>)> = None;
-                    let saved = manager.update(
-                        &id,
-                        |t| {
-                            match &result {
-                                Ok(()) => {
-                                    // Even if pause raced right after final publication, never lose a completed transfer.
-                                    if t.status == "running" || t.status == "paused" {
-                                        t.status = "done".into();
-                                        t.transferred = t.size;
-                                        t.eta = 0;
-                                        outcome_opt = Some(("done", None));
-                                    }
-                                }
-                                Err(e) => {
-                                    if let Some(st) = e.http_status {
-                                        tel.set_http_status(st);
-                                    }
-                                    if let Some(ref ik) = e.io_kind {
-                                        tel.set_io_kind(ik);
-                                    }
-                                    if let Some(eno) = e.os_errno {
-                                        tel.set_os_errno(eno);
-                                    }
-                                    if let Some(code) = e.biz_code.filter(|&code| (-1_000_000_000..=1_000_000_000).contains(&code)) {
-                                        if let Ok(mut value) = tel.upstream_biz_code.lock() {
-                                            *value = Some(code);
-                                        }
-                                    }
-                                    if t.status == "running" {
-                                        t.status = "error".into();
-                                        t.error = Some(e.message.clone());
-                                        t.error_code = Some(e.code.clone());
-                                        outcome_opt = Some(("error", Some(e.code.clone())));
-                                    } else if t.status == "canceled" {
-                                        outcome_opt = Some(("canceled", None));
-                                    }
+                    let saved_seq = manager.update_returning_seq(&id, |t| {
+                        match &result {
+                            Ok(()) => {
+                                // Even if pause raced right after final publication, never lose a completed transfer.
+                                if t.status == "running" || t.status == "paused" {
+                                    t.status = "done".into();
+                                    t.transferred = t.size;
+                                    t.eta = 0;
+                                    t.checkpoint = compact_completed_checkpoint(&t.kind, &t.checkpoint);
+                                    outcome_opt = Some(("done", None));
                                 }
                             }
-                            t.speed = 0;
-                        },
-                        true,
-                    );
-                    let mut persisted = saved.is_ok();
-                    if !persisted && outcome_opt.is_some() {
-                        for delay in [20, 80] {
-                            std::thread::sleep(std::time::Duration::from_millis(delay));
-                            persisted = manager.persist().is_ok();
-                            if persisted { break; }
+                            Err(e) => {
+                                if let Some(st) = e.http_status {
+                                    tel.set_http_status(st);
+                                }
+                                if let Some(ref ik) = e.io_kind {
+                                    tel.set_io_kind(ik);
+                                }
+                                if let Some(eno) = e.os_errno {
+                                    tel.set_os_errno(eno);
+                                }
+                                if let Some(code) = e.biz_code.filter(|&code| (-1_000_000_000..=1_000_000_000).contains(&code)) {
+                                    if let Ok(mut value) = tel.upstream_biz_code.lock() {
+                                        *value = Some(code);
+                                    }
+                                }
+                                if t.status == "running" {
+                                    t.status = "error".into();
+                                    t.error = Some(e.message.clone());
+                                    t.error_code = Some(e.code.clone());
+                                    outcome_opt = Some(("error", Some(e.code.clone())));
+                                } else if t.status == "canceled" {
+                                    t.checkpoint = json!({});
+                                    outcome_opt = Some(("canceled", None));
+                                }
+                            }
                         }
-                        if !persisted {
-                            let _ = manager.update(&id, |task| task.persistence_warning = true, false);
+                        t.speed = 0;
+                    });
+                    let has_more_work = {
+                        let active_cnt = manager.inner.active.lock().unwrap().len();
+                        let pending_cnt = manager
+                            .inner
+                            .tasks
+                            .lock()
+                            .unwrap()
+                            .iter()
+                            .filter(|t| t.status == "pending")
+                            .count();
+                        active_cnt > 1 || pending_cnt > 0
+                    };
+                    let terminal = matches!(outcome_opt, Some(("done" | "canceled", _)));
+                    if let Ok(seq) = saved_seq {
+                        if terminal {
+                            manager
+                                .inner
+                                .pending_sidecar_cleanups
+                                .lock()
+                                .unwrap()
+                                .push((seq, id.clone()));
                         }
+                        if has_more_work {
+                            manager.inner.flush_notify.notify_one();
+                            tel.record_queue_persistence(started.elapsed(), true);
+                        } else {
+                            let mut persisted = manager.flush_dirty_sync().is_ok();
+                            if !persisted && outcome_opt.is_some() {
+                                for delay in [20, 80] {
+                                    std::thread::sleep(std::time::Duration::from_millis(delay));
+                                    persisted = manager.flush_dirty_sync().is_ok();
+                                    if persisted {
+                                        break;
+                                    }
+                                }
+                                if !persisted {
+                                    let _ = manager.update(&id, |task| task.persistence_warning = true, false);
+                                }
+                            }
+                            tel.record_queue_persistence(started.elapsed(), persisted);
+                        }
+                    } else {
+                        tel.record_queue_persistence(started.elapsed(), false);
                     }
-                    tel.record_queue_persistence(started.elapsed(), persisted);
                     outcome_opt
                 }).await.ok().flatten();
                 if let Some((outcome, err_code)) = outcome {
@@ -1589,6 +2069,7 @@ impl TransferManager {
                 let detailed = params["detailed"].as_bool() == Some(true);
                 let expected_gen = params["_expectedSessionGeneration"].as_u64();
 
+                let mut streamed_ids: Vec<String> = Vec::new();
                 let mut additions = Vec::new();
                 let mut created_dirs = 0_usize;
                 let mut total_dirs = 0_usize;
@@ -1603,41 +2084,25 @@ impl TransferManager {
                             .ok_or_else(|| err("INVALID_ARG", "文件参数无效"))?;
                         raw_paths.push(value.to_owned());
                     }
+                    let _prep_guard = UploadPrepGuard { inner: self.inner.clone() };
+                    self.set_upload_prep(true, "scanning", 0, 0, 0);
                     let plan = tokio::task::spawn_blocking(move || expand_upload_sources(&raw_paths))
                         .await
                         .map_err(|e| err("LOCAL_IO", format!("扫描本地上传目录失败：{e}")))??;
                     total_dirs = plan.dirs_to_ensure.len();
+                    let total_files = plan.files.len();
                     skipped_count = plan.skipped_count;
+                    self.set_upload_prep(true, "mkdir", 0, total_dirs, total_files);
 
-                    let base_pdir_fid = params["pdirFid"]
-                        .as_str()
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or("0")
-                        .to_owned();
-                    let core = self.inner.core.clone();
-                    let dir_resolution = ensure_cloud_upload_dirs(
-                        &base_pdir_fid,
-                        &plan.dirs_to_ensure,
-                        || {
-                            if let Some(g) = expected_gen {
-                                core.ensure_session(g)?;
-                            }
-                            Ok(())
-                        },
-                        |m, p| {
-                            let core = core.clone();
-                            async move { core.call(m, p).await }
-                        },
-                    )
-                    .await?;
-                    created_dirs = dir_resolution.created_dirs;
-
+                    let mut files_by_dir: HashMap<Vec<String>, Vec<UploadItem>> = HashMap::new();
                     for entry in plan.files {
-                        let target_fid = dir_resolution
-                            .resolved
-                            .get(&entry.rel_dir)
-                            .cloned()
-                            .unwrap_or_else(|| base_pdir_fid.clone());
+                        files_by_dir
+                            .entry(entry.rel_dir.clone())
+                            .or_default()
+                            .push(entry);
+                    }
+
+                    let make_upload_task = |entry: UploadItem, target_fid: String, ids_out: &mut Vec<String>| {
                         let ts = now();
                         let id = Uuid::new_v4().to_string();
                         let name = Path::new(&entry.local_path)
@@ -1645,11 +2110,12 @@ impl TransferManager {
                             .unwrap_or_default()
                             .to_string_lossy()
                             .into_owned();
-                        additions.push(Task {
+                        ids_out.push(id.clone());
+                        Task {
                             id,
                             kind: "upload".into(),
                             name,
-                            size: 0,
+                            size: entry.size,
                             transferred: 0,
                             status: "pending".into(),
                             attempts: 0,
@@ -1669,7 +2135,81 @@ impl TransferManager {
                             sample: None,
                             view_revision: 0,
                             persistence_warning: false,
-                        });
+                        }
+                    };
+
+                    let base_pdir_fid = params["pdirFid"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("0")
+                        .to_owned();
+
+                    if let Some(root_files) = files_by_dir.remove(&Vec::new()) {
+                        let mut batch = Vec::with_capacity(root_files.len());
+                        for entry in root_files {
+                            batch.push(make_upload_task(entry, base_pdir_fid.clone(), &mut streamed_ids));
+                        }
+                        self.append_and_persist_tasks(&mut batch)?;
+                    }
+
+                    let core = self.inner.core.clone();
+                    let prep_mgr = self.clone();
+                    let session_gen = expected_gen.unwrap_or_else(|| self.inner.core.session_generation());
+                    let dir_resolution = ensure_cloud_upload_dirs(
+                        &base_pdir_fid,
+                        &plan.dirs_to_ensure,
+                        || {
+                            if let Some(g) = expected_gen {
+                                core.ensure_session(g)?;
+                            }
+                            Ok(())
+                        },
+                        |m, p| {
+                            let core = core.clone();
+                            async move { core.call(m, p).await }
+                        },
+                        |done_dirs, total_dirs| {
+                            prep_mgr.set_upload_prep(true, "mkdir", done_dirs, total_dirs, total_files);
+                        },
+                        |level_resolved| {
+                            let fresh: HashSet<String> = level_resolved
+                                .iter()
+                                .filter(|(_, _, is_fresh)| *is_fresh)
+                                .map(|(_, fid, _)| fid.clone())
+                                .collect();
+                            prep_mgr.register_fresh_upload_dirs(session_gen, &fresh);
+
+                            let mut level_batch = Vec::new();
+                            for (rel_dir, target_fid, _) in level_resolved {
+                                if let Some(dir_files) = files_by_dir.remove(rel_dir) {
+                                    for entry in dir_files {
+                                        level_batch.push(make_upload_task(
+                                            entry,
+                                            target_fid.clone(),
+                                            &mut streamed_ids,
+                                        ));
+                                    }
+                                }
+                            }
+                            prep_mgr.append_and_persist_tasks(&mut level_batch)
+                        },
+                    )
+                    .await?;
+                    created_dirs = dir_resolution.created_dirs;
+
+                    for (rel_dir, remaining_files) in files_by_dir {
+                        let target_fid = dir_resolution
+                            .resolved
+                            .get(&rel_dir)
+                            .cloned()
+                            .unwrap_or_else(|| base_pdir_fid.clone());
+                        for entry in remaining_files {
+                            additions.push(make_upload_task(
+                                entry,
+                                target_fid.clone(),
+                                &mut streamed_ids,
+                            ));
+                        }
                     }
                 } else {
                     for (index, item) in items.iter().enumerate() {
@@ -1742,23 +2282,12 @@ impl TransferManager {
                         });
                     }
                 }
-                let ids: Vec<_> = additions.iter().map(|t| t.id.clone()).collect();
-                if !additions.is_empty() {
-                    let _disk = self.inner.disk.lock().unwrap();
-                    let mut tasks = self.inner.tasks.lock().unwrap();
-                    let previous_len = tasks.len();
-                    tasks.append(&mut additions);
-                    if let Err(error) = atomic_json(&self.inner.path, &*tasks) {
-                        tasks.truncate(previous_len);
-                        return Err(error);
-                    }
-                    let revision = self.next_revision();
-                    for task in &mut tasks[previous_len..] {
-                        task.view_revision = revision;
-                    }
-                    self.inner.changed.notify_waiters();
-                    self.notify_scheduler();
-                }
+                let ids: Vec<_> = if upload {
+                    streamed_ids
+                } else {
+                    additions.iter().map(|t| t.id.clone()).collect()
+                };
+                self.append_and_persist_tasks(&mut additions)?;
                 if upload && detailed {
                     Ok(json!({
                         "taskIds": ids,
@@ -1848,7 +2377,9 @@ impl TransferManager {
                 .filter_map(|t| t.local_path.as_deref())
                 .filter(|path| !retained_paths.contains(path))
                 .map(str::to_owned).collect();
+            let seq = manager.mark_dirty();
             atomic_json(&manager.inner.path, &remaining)?;
+            manager.mark_persisted(seq);
             tasks.retain(|t| !remove(t));
             manager.reset_view();
             manager.inner.changed.notify_waiters();
@@ -1857,6 +2388,7 @@ impl TransferManager {
 
         let mut cleanup_failed = 0;
         for task in &removed {
+            self.remove_checkpoint_sidecar(&task.id);
             if task.kind == "download" && task.status != "done"
                 && crate::engine::cleanup_download(task).await.is_err()
             {
@@ -1907,6 +2439,9 @@ impl TransferManager {
             }
             if t.status != "canceled" {
                 t.status = if cancel { "canceled" } else { "paused" }.into();
+                if cancel {
+                    t.checkpoint = json!({});
+                }
                 t.speed = 0;
                 t.eta = -1;
                 t.updated_at = now();
@@ -1915,9 +2450,13 @@ impl TransferManager {
             }
             drop(tasks);
             if applied {
-                let persisted = self.persist();
+                let seq = self.mark_dirty();
+                let persisted = self.persist_group_at(seq);
                 self.inner.changed.notify_waiters();
                 persisted?;
+                if cancel {
+                    self.remove_checkpoint_sidecar(id);
+                }
             }
             // Cancel token immediately while releasing `controls` before waiting on any in-flight HTTP call (fixes C7).
             if let Some(a) = self.inner.active.lock().unwrap().get(id) {
@@ -1978,6 +2517,9 @@ impl TransferManager {
                 },
                 true,
             )?;
+            if self.task(id).ok().is_some_and(|t| t.checkpoint == json!({})) {
+                self.remove_checkpoint_sidecar(id);
+            }
         }
         self.notify_scheduler();
         Ok(())
@@ -2025,7 +2567,8 @@ impl TransferManager {
             }
             drop(tasks);
             if n > 0 {
-                let persisted = self.persist();
+                let seq = self.mark_dirty();
+                let persisted = self.persist_group_at(seq);
                 self.inner.changed.notify_waiters();
                 persisted?;
             }
@@ -2059,7 +2602,8 @@ impl TransferManager {
                 }
             }
             if mutated {
-                let persisted = self.persist();
+                let seq = self.mark_dirty();
+                let persisted = self.persist_group_at(seq);
                 self.inner.changed.notify_waiters();
                 persisted?;
             }
@@ -2623,11 +3167,16 @@ mod tests {
                     }
                 }
             },
+            |_, _| {},
+            |_| Ok(()),
         )
         .await
         .unwrap();
 
         assert_eq!(resolution.created_dirs, 2);
+        assert!(resolution.fresh_dirs.contains("fid-2026"));
+        assert!(resolution.fresh_dirs.contains("fid-EmptySub"));
+        assert!(!resolution.fresh_dirs.contains("fid-photos"));
         assert_eq!(resolution.resolved.get(&vec!["Photos".to_string()]).unwrap(), "fid-photos");
         assert_eq!(
             resolution.resolved.get(&vec!["Photos".to_string(), "2026".to_string()]).unwrap(),
@@ -2648,5 +3197,265 @@ mod tests {
             2,
             "newly created subdirs must not trigger redundant fs.list calls"
         );
+    }
+
+    #[tokio::test]
+    async fn sidecar_checkpoint_persists_across_reopen_and_compacts_preserving_attribution() {
+        let dir = tempfile::tempdir().unwrap();
+        let (manager, id) = fixture(dir.path());
+        let src = dir.path().join("photo.jpg");
+        std::fs::write(&src, b"hello-world").unwrap();
+        let meta = std::fs::metadata(&src).unwrap();
+        let modified = meta.modified().unwrap().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        #[cfg(unix)]
+        let identity = {
+            use std::os::unix::fs::MetadataExt;
+            Some(format!("{}:{}", meta.dev(), meta.ino()))
+        };
+        #[cfg(not(unix))]
+        let identity: Option<String> = None;
+
+        let account_key = manager.inner.core.account_key();
+        manager
+            .update(
+                &id,
+                |t| {
+                    t.kind = "upload".into();
+                    t.status = "running".into();
+                    t.local_path = Some(src.to_string_lossy().into_owned());
+                    t.pdir_fid = Some("dir-1".into());
+                    t.fid = Some("fid-remote".into());
+                    t.account_key = account_key.clone();
+                },
+                true,
+            )
+            .unwrap();
+
+        let heavy_cp = json!({
+            "size": 11,
+            "modified": modified,
+            "identity": identity,
+            "md5": "abc",
+            "sha1": "def",
+            "phase": "parts",
+            "baseline": [{"fid": "old", "size": 5}],
+            "pre": {"task_id": "t1", "obj_key": "obj1", "auth_info": "heavy"},
+            "parts": {"1": "etag1"}
+        });
+        manager.checkpoint(&id, heavy_cp).unwrap();
+        let sidecar = manager.checkpoint_sidecar_path(&id).unwrap();
+        assert!(sidecar.exists(), "sidecar file should exist after checkpoint()");
+
+        // Reopen without triggering a main queue rewrite after checkpoint() -> sidecar restores full state.
+        let reopened = TransferManager::open(manager.inner.core.clone()).unwrap();
+        let restored = reopened.task(&id).unwrap();
+        assert_eq!(restored.status, "paused");
+        assert_eq!(restored.checkpoint["phase"], "parts");
+        assert_eq!(restored.checkpoint["pre"]["task_id"], "t1");
+
+        // Compaction removes heavy upload fields while preserving attributable_upload() matching.
+        let compacted = compact_completed_checkpoint("upload", &restored.checkpoint);
+        assert!(compacted.get("pre").is_none());
+        assert!(compacted.get("baseline").is_none());
+        assert!(compacted.get("parts").is_none());
+        reopened
+            .update(
+                &id,
+                |t| {
+                    t.status = "done".into();
+                    t.checkpoint = compacted;
+                },
+                true,
+            )
+            .unwrap();
+        reopened.remove_checkpoint_sidecar(&id);
+        assert!(!sidecar.exists());
+        assert_eq!(
+            reopened
+                .attributable_upload(&src.to_string_lossy(), "dir-1", "fid-remote")
+                .as_deref(),
+            Some(id.as_str())
+        );
+
+        let reopened2 = TransferManager::open(manager.inner.core.clone()).unwrap();
+        assert!(reopened2.task(&id).unwrap().checkpoint.get("pre").is_none());
+    }
+
+    #[tokio::test]
+    async fn checkpoint_and_group_persist_scale_linearly_with_1500_tasks() {
+        let dir = tempfile::tempdir().unwrap();
+        let (manager, _seed) = fixture(dir.path());
+        {
+            let mut tasks = manager.inner.tasks.lock().unwrap();
+            let account = manager.inner.core.account_key();
+            for i in 0..1500 {
+                let mut t: Task = serde_json::from_value(json!({
+                    "id": format!("scale-{i:04}"),
+                    "kind": "upload",
+                    "name": format!("f-{i}.txt"),
+                    "size": 1024,
+                    "transferred": 1024,
+                    "status": "done",
+                    "attempts": 1,
+                    "createdAt": 1,
+                    "updatedAt": 1,
+                    "checkpoint": {"size": 1024, "modified": 1, "identity": "1:1"}
+                }))
+                .unwrap();
+                t.account_key = account.clone();
+                tasks.push(t);
+            }
+        }
+        manager.persist().unwrap();
+        let json_len = std::fs::metadata(&manager.inner.path).unwrap().len();
+        assert!(
+            json_len < 750_000,
+            "compacted 1500-task queue JSON should stay compact (<750 KB), got {json_len} bytes"
+        );
+
+        let started = std::time::Instant::now();
+        for i in 0..20 {
+            let id = format!("scale-{i:04}");
+            manager
+                .checkpoint(
+                    &id,
+                    json!({"size": 1024, "modified": 1, "phase": "parts", "parts": {"1": "e"}}),
+                )
+                .unwrap();
+        }
+        let cp_elapsed = started.elapsed();
+        assert!(
+            cp_elapsed < std::time::Duration::from_secs(2),
+            "20 sidecar checkpoints on 1500-task queue took {cp_elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn ensure_cloud_upload_dirs_runs_same_depth_concurrently() {
+        let in_flight = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let max_in_flight = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let dirs: Vec<Vec<String>> = (0..6).map(|i| vec![format!("folder-{i}")]).collect();
+        let res = ensure_cloud_upload_dirs(
+            "root-0",
+            &dirs,
+            || Ok(()),
+            |method, params| {
+                let in_flight = in_flight.clone();
+                let max_in_flight = max_in_flight.clone();
+                async move {
+                    match method {
+                        "fs.list" => Ok(json!({"items": [], "total": 0})),
+                        "fs.mkdir" => {
+                            let cur = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                            max_in_flight.fetch_max(cur, Ordering::SeqCst);
+                            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+                            in_flight.fetch_sub(1, Ordering::SeqCst);
+                            let name = params["name"].as_str().unwrap();
+                            Ok(json!({"done": true, "fid": format!("fid-{name}")}))
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+            },
+            |_, _| {},
+            |_| Ok(()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(res.created_dirs, 6);
+        assert!(
+            max_in_flight.load(Ordering::SeqCst) >= 2,
+            "same-depth mkdir calls must execute concurrently"
+        );
+    }
+
+    #[tokio::test]
+    async fn ensure_cloud_upload_dirs_streams_depth_callbacks_before_deeper_levels() {
+        let dirs = vec![
+            vec!["A".to_string()],
+            vec!["A".to_string(), "Sub".to_string()],
+        ];
+        let events_list: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let ec = events_list.clone();
+        ensure_cloud_upload_dirs(
+            "root-0",
+            &dirs,
+            || Ok(()),
+            |method, params| {
+                let ec = ec.clone();
+                async move {
+                    match method {
+                        "fs.list" => Ok(json!({"items": [], "total": 0})),
+                        "fs.mkdir" => {
+                            let name = params["name"].as_str().unwrap();
+                            ec.lock().unwrap().push(format!("mkdir:{name}"));
+                            Ok(json!({"done": true, "fid": format!("fid-{name}")}))
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+            },
+            |_, _| {},
+            |level| {
+                let names: Vec<String> = level
+                    .iter()
+                    .map(|(seg, _, fresh)| format!("{}:{fresh}", seg.join("/")))
+                    .collect();
+                events_list
+                    .lock()
+                    .unwrap()
+                    .push(format!("resolved:{}", names.join(",")));
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            *events_list.lock().unwrap(),
+            vec![
+                "mkdir:A".to_string(),
+                "resolved:A:true".to_string(),
+                "mkdir:Sub".to_string(),
+                "resolved:A/Sub:true".to_string(),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn coalesced_flush_and_new_upload_telemetry_fields_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let (manager, id) = fixture(dir.path());
+        manager
+            .checkpoint(&id, json!({"size": 10, "modified": 1, "phase": "parts"}))
+            .unwrap();
+        let sidecar = manager.checkpoint_sidecar_path(&id).unwrap();
+        assert!(sidecar.exists());
+        let seq = manager
+            .update_returning_seq(&id, |t| {
+                t.kind = "upload".into();
+                t.status = "done".into();
+                t.checkpoint = compact_completed_checkpoint("upload", &t.checkpoint);
+            })
+            .unwrap();
+        manager
+            .inner
+            .pending_sidecar_cleanups
+            .lock()
+            .unwrap()
+            .push((seq, id.clone()));
+        manager.flush_pending().await.unwrap();
+        assert!(!sidecar.exists());
+        let persisted: Vec<Task> =
+            serde_json::from_slice(&std::fs::read(&manager.inner.path).unwrap()).unwrap();
+        assert_eq!(persisted[0].status, "done");
+
+        let tel = RunTelemetry::new(1, 4, false);
+        tel.add_upload_checkpoint_time(std::time::Duration::from_millis(7));
+        tel.set_upload_baseline_cache(2);
+        tel.inc_upload_recovery_retries();
+        let sample = tel.to_sample("upload", "done", None);
+        assert_eq!(sample["uploadCheckpointMs"], 7);
+        assert_eq!(sample["uploadBaselineCache"], 2);
+        assert_eq!(sample["uploadRecoveryRetries"], 1);
     }
 }

@@ -71,7 +71,7 @@
   ['preview', 'unarchive'].forEach(function (name) { api.archive[name] = method('archive.' + name); });
   api.archive.queryTask = method('archive.queryTask', 'taskId');
   ['list', 'recover', 'remove'].forEach(function (name) { api.recycle[name] = method('recycle.' + name); });
-  ['list', 'sync', 'upload', 'download'].forEach(function (name) { api.transfer[name] = method('transfer.' + name); });
+  ['list', 'sync', 'activity', 'upload', 'download'].forEach(function (name) { api.transfer[name] = method('transfer.' + name); });
   ['pause', 'resume', 'retry', 'cancel', 'openItem'].forEach(function (name) {
     api.transfer[name] = method('transfer.' + name, 'id');
   });

@@ -468,7 +468,7 @@ impl State {
                 let _guard = self.account.read().await;
                 self.transfers.call(method, params).await
             }
-            "transfer.list" | "transfer.sync" | "transfer.pause" | "transfer.pauseAll" | "transfer.cancel" => {
+            "transfer.list" | "transfer.sync" | "transfer.activity" | "transfer.pause" | "transfer.pauseAll" | "transfer.cancel" => {
                 self.transfers.call(method, params).await
             }
             "transfer.clear" | "transfer.remove" => {

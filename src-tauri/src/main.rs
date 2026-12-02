@@ -1771,6 +1771,11 @@ fn main() {
                                     manager.pause_all(),
                                 )
                                 .await;
+                                let _ = tokio::time::timeout(
+                                    Duration::from_secs(2),
+                                    manager.flush_pending(),
+                                )
+                                .await;
                                 if hub.is_opted_in() && hub.pending_sample_count() > 0 {
                                     let _ = tokio::time::timeout(
                                         Duration::from_secs(2),

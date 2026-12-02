@@ -39,8 +39,8 @@ jobs:
           sudo apt-get update
           fuse=libfuse2
           if [ "${{ matrix.os }}" = ubuntu-24.04 ]; then fuse=libfuse2t64; fi
-          sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev "$fuse" librsvg2-dev libayatana-appindicator3-dev \
-            xvfb dbus-x11 openbox xdotool wmctrl imagemagick desktop-file-utils fonts-noto-cjk thunar weston python3-gi
+          DEBIAN_FRONTEND=noninteractive sudo -E apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=25 -o Acquire::https::Timeout=25 install -y --no-install-recommends libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev "$fuse" librsvg2-dev libayatana-appindicator3-dev \
+            xvfb dbus-x11 openbox xdotool wmctrl imagemagick desktop-file-utils fonts-noto-cjk thunar weston python3-gi ca-certificates glib-networking gsettings-desktop-schemas xdg-desktop-portal xdg-desktop-portal-gtk
       - run: npm ci --ignore-scripts
       - run: npm run check:js
       - run: cargo test --workspace --locked

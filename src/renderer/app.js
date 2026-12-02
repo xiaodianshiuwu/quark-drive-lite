@@ -453,7 +453,8 @@
     node.appendChild(icon(icName, 'toast-ic'));
     var body = h('div', 'toast-body');
     body.appendChild(h('div', 'toast-title', titleText));
-    body.appendChild(h('div', 'toast-msg', msgStr));
+    var msgEl = h('div', 'toast-msg', msgStr);
+    body.appendChild(msgEl);
     node.appendChild(body);
     var close = h('button', 'toast-close');
     close.type = 'button';
@@ -477,6 +478,16 @@
       node.classList.add('toast-out');
       setTimeout(function () { if (node.parentNode) node.parentNode.removeChild(node); }, 160);
     }
+    return {
+      update: function (nextMessage) {
+        if (nextMessage && node.parentNode) {
+          msgEl.textContent = String(nextMessage);
+          clearTimeout(timer);
+          timer = setTimeout(remove, duration);
+        }
+      },
+      dismiss: remove
+    };
   }
 
   function recordDiag(level, category, code, msg, extra) {
@@ -4446,6 +4457,29 @@
       return;
     }
     var originFid = state.fid;
+    var prepToast = null;
+    var prepShowTimer = null;
+    var prepPollTimer = null;
+    function pollUploadPrep() {
+      if (!API.transfer || typeof API.transfer.activity !== 'function') return;
+      API.transfer.activity().then(function (act) {
+        var prep = act && act.uploadPrep;
+        if (!prepToast || !prep || !prep.active) return;
+        if (prep.phase === 'mkdir' && prep.totalDirs > 0) {
+          prepToast.update(
+            '正在准备云端目录 ' + prep.doneDirs + '/' + prep.totalDirs +
+            (prep.totalFiles > 0 ? '（共 ' + prep.totalFiles + ' 个文件）…' : '…')
+          );
+        } else if (prep.phase === 'scanning') {
+          prepToast.update('正在扫描本地文件与目录结构…');
+        }
+      }).catch(function () {});
+    }
+    prepShowTimer = setTimeout(function () {
+      prepToast = toast('info', '正在扫描并准备上传目录…', 300000);
+      pollUploadPrep();
+      prepPollTimer = setInterval(pollUploadPrep, 500);
+    }, 200);
     try {
       var res = await API.transfer.upload({ localPaths: paths, pdirFid: originFid, detailed: true });
       invalidateDirCache(originFid);
@@ -4475,6 +4509,10 @@
       }
     } catch (err) {
       reportError(err, '上传失败');
+    } finally {
+      if (prepShowTimer) clearTimeout(prepShowTimer);
+      if (prepPollTimer) clearInterval(prepPollTimer);
+      if (prepToast) prepToast.dismiss();
     }
   }
 
@@ -9635,6 +9673,6 @@
     openStorageDetailModal: openStorageDetailModal,
     loadRecycle: loadRecycle,
     getRowCount: function () { return rowMap.size; },
-    version: '1.3.8-beta.16'
+    version: '1.3.8-beta.17'
   };
 })();
