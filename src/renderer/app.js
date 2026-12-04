@@ -9831,6 +9831,6 @@
     openStorageDetailModal: openStorageDetailModal,
     loadRecycle: loadRecycle,
     getRowCount: function () { return rowMap.size; },
-    version: '1.3.8-beta.21'
+    version: '1.3.8'
   };
 })();
