@@ -112,7 +112,29 @@ fn cookie_header_matching(doc: &Value, request_host: &str, request_path: &str) -
         .join("; ")
 }
 pub(crate) fn account_state(doc: &Value) -> Value {
-    json!({"loggedIn":!cookie_header(doc).is_empty() && doc["expired"] != true,"expired":doc["expired"] == true && doc["cookies"].as_array().is_some_and(|a| !a.is_empty()),"nickname":doc["account"]["nickname"].as_str().unwrap_or(""),"avatar":doc["account"]["avatar"].as_str().unwrap_or(""),"memberLabel":doc["account"]["memberLabel"].as_str().unwrap_or(""),"memberTier":normalized_member_tier_token(doc["account"]["memberTier"].as_str().unwrap_or("")),"userId":doc["account"]["userId"].as_str().unwrap_or("")})
+    let account = &doc["account"];
+    json!({
+        "loggedIn": !cookie_header(doc).is_empty() && doc["expired"] != true,
+        "expired": doc["expired"] == true && doc["cookies"].as_array().is_some_and(|a| !a.is_empty()),
+        "nickname": account["nickname"].as_str().unwrap_or(""),
+        "avatar": inline_avatar(&account["avatar"]).unwrap_or(""),
+        "memberLabel": member_label(account),
+        "memberTier": normalized_member_tier_token(account["memberTier"].as_str().unwrap_or("")),
+        "userId": account["userId"].as_str().unwrap_or("")
+    })
+}
+pub(crate) fn member_label(account: &Value) -> &str {
+    match normalized_member_tier_token(account["memberTier"].as_str().unwrap_or("")) {
+        "Z_VIP" => "Z VIP",
+        "SUPER_VIP" => "超级会员",
+        "88VIP" => "88VIP 会员",
+        "EXP_SVIP" => "体验超级会员",
+        "EXP_VIP" => "体验会员",
+        "VIP" => "VIP 会员",
+        "MINI_VIP" => "轻享会员",
+        "NORMAL" => "普通用户",
+        _ => account["memberLabel"].as_str().unwrap_or(""),
+    }
 }
 pub(crate) fn normalized_member_tier_token(raw: &str) -> &'static str {
     match raw.trim().to_ascii_uppercase().as_str() {
@@ -136,7 +158,19 @@ pub(crate) fn classify_member_tier(env: &Value) -> Option<&'static str> {
     ];
     let mut base_tier: Option<&'static str> = None;
     let mut has_88vip_marker = false;
+    let mut has_vip88_identity = false;
     for container in candidates {
+        has_vip88_identity |= container["vip88_new"] == true;
+        if let Some(identities) = container["identity"].as_array() {
+            for item in identities {
+                let id_type = item["user_identity_type"].as_i64();
+                if id_type == Some(4)
+                    || (id_type != Some(5) && item["extra"]["vip88_new"] == true)
+                {
+                    has_vip88_identity = true;
+                }
+            }
+        }
         if let Some(mt) = container["member_type"].as_str() {
             let up = mt.trim().to_ascii_uppercase();
             if up.contains("88") && up.contains("VIP") {
@@ -187,8 +221,11 @@ pub(crate) fn classify_member_tier(env: &Value) -> Option<&'static str> {
     match base_tier {
         Some("Z_VIP") => Some("Z_VIP"),
         Some("SUPER_VIP") => Some("SUPER_VIP"),
+        _ if has_vip88_identity => Some("88VIP"),
         Some(other) => {
-            if has_88vip_marker && matches!(other, "VIP" | "MINI_VIP" | "EXP_SVIP" | "EXP_VIP") {
+            if has_88vip_marker
+                && matches!(other, "VIP" | "MINI_VIP" | "EXP_SVIP" | "EXP_VIP" | "NORMAL")
+            {
                 Some("88VIP")
             } else {
                 Some(other)
@@ -431,8 +468,10 @@ pub(crate) fn merge_settings(mut base: Value, patch: Value) -> Value {
 }
 pub(crate) fn merge_cached_user_info(info: &mut Value, cached: &Value) {
     // Reuse only normalized fields of this same generation, never raw API data.
-    for key in ["nickname", "avatar", "memberLabel", "memberTier", "userId"] {
-        if info[key].as_str().is_none_or(|s| s.is_empty() || (key == "memberTier" && s == "UNKNOWN"))
+    for key in ["nickname", "memberLabel", "memberTier", "userId"] {
+        if info[key]
+            .as_str()
+            .is_none_or(|s| s.is_empty() || (key == "memberTier" && s == "UNKNOWN"))
         {
             if let Some(value) = cached[key].as_str().filter(|s| !s.is_empty()) {
                 info[key] = json!(if key == "memberTier" {
@@ -444,6 +483,69 @@ pub(crate) fn merge_cached_user_info(info: &mut Value, cached: &Value) {
         }
     }
 }
+pub(crate) const MAX_AVATAR_BYTES: usize = 512 * 1024;
+
+pub(crate) fn inline_avatar(value: &Value) -> Option<&str> {
+    let value = value.as_str()?;
+    if value.len() > MAX_AVATAR_BYTES.div_ceil(3) * 4 + 32 {
+        return None;
+    }
+    let (mime, body) = value.strip_prefix("data:image/")?.split_once(";base64,")?;
+    (matches!(mime, "png" | "jpeg" | "gif" | "webp") && !body.is_empty()).then_some(value)
+}
+
+pub(crate) fn avatar_url(value: &Value) -> Option<reqwest::Url> {
+    let raw = value.as_str()?;
+    if raw.len() > 4096 {
+        return None;
+    }
+    let mut url = if raw.starts_with("//") {
+        reqwest::Url::parse(&format!("https:{raw}"))
+    } else {
+        reqwest::Url::parse(raw)
+    }
+    .ok()?;
+    let allow_host = matches!(url.host_str(), Some("image.quark.cn" | "image.uc.cn"));
+    if !allow_host
+        || url.port().is_some()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.fragment().is_some()
+    {
+        return None;
+    }
+    match url.scheme() {
+        "https" => Some(url),
+        "http" => {
+            url.set_scheme("https").ok()?;
+            Some(url)
+        }
+        _ => None,
+    }
+}
+
+pub(crate) fn encode_avatar(bytes: &[u8]) -> Option<String> {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    if bytes.len() > MAX_AVATAR_BYTES {
+        return None;
+    }
+    let mime = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        "png"
+    } else if bytes.starts_with(b"\xff\xd8\xff") {
+        "jpeg"
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        "gif"
+    } else if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
+        "webp"
+    } else {
+        return None;
+    };
+    Some(format!(
+        "data:image/{mime};base64,{}",
+        STANDARD.encode(bytes)
+    ))
+}
+
 pub(crate) fn merge_user_info(out: &mut Value, env: &Value) {
     if out["memberTier"]
         .as_str()
@@ -471,7 +573,6 @@ pub(crate) fn merge_user_info(out: &mut Value, env: &Value) {
                     "nickName",
                     "user_name",
                     "userName",
-                    "name",
                     "display_name",
                     "displayName",
                 ][..],
@@ -479,6 +580,8 @@ pub(crate) fn merge_user_info(out: &mut Value, env: &Value) {
             (
                 "avatar",
                 &[
+                    "avatarUri",
+                    "avatar_uri",
                     "avatar",
                     "avatar_url",
                     "avatarUrl",
@@ -487,7 +590,6 @@ pub(crate) fn merge_user_info(out: &mut Value, env: &Value) {
                     "head_img",
                     "headImg",
                     "portrait",
-                    "icon",
                 ][..],
             ),
             (
@@ -505,7 +607,6 @@ pub(crate) fn merge_user_info(out: &mut Value, env: &Value) {
                     "memberName",
                     "level_name",
                     "levelName",
-                    "title",
                 ][..],
             ),
             ("userId", &["user_id", "userId", "uid"][..]),
@@ -520,7 +621,11 @@ pub(crate) fn merge_user_info(out: &mut Value, env: &Value) {
                         .as_str()
                         .filter(|s| !s.trim().is_empty())
                         .map(|s| s.trim().to_owned())
-                        .or_else(|| value[*key].as_i64().map(|n| n.to_string()))
+                        .or_else(|| {
+                            (target == "userId")
+                                .then(|| value[*key].as_u64().map(|n| n.to_string()))
+                                .flatten()
+                        })
                 })
                 .next()
             {
@@ -684,6 +789,61 @@ mod tests {
         assert!(info.get("cookie").is_none());
     }
     #[test]
+    fn account_profile_reads_browser_avatar_and_labels_confirmed_membership() {
+        let mut account = json!({});
+        merge_user_info(
+            &mut account,
+            &json!({"data":{"member_type":"EXP_SVIP","vip88_new":true,"user_id":42}}),
+        );
+        merge_user_info(
+            &mut account,
+            &json!({"success":true,"data":{
+                "nickname":" 测试用户 ",
+                "avatarUri":"//image.quark.cn/o/uop/g/uop/avatar/fixture"
+            }}),
+        );
+        assert_eq!(account["nickname"], "测试用户");
+        assert_eq!(account["userId"], "42");
+        assert_eq!(account["memberTier"], "88VIP");
+        assert_eq!(
+            avatar_url(&account["avatar"]).unwrap().as_str(),
+            "https://image.quark.cn/o/uop/g/uop/avatar/fixture"
+        );
+        let status = account_state(&json!({"account": account}));
+        assert_eq!(status["memberLabel"], "88VIP 会员");
+        assert_eq!(status["avatar"], "");
+        assert_eq!(member_label(&json!({"memberTier":"EXP_SVIP"})), "体验超级会员");
+        assert_eq!(member_label(&json!({"memberTier":"NORMAL"})), "普通用户");
+        assert_eq!(member_label(&json!({"memberTier":"UNKNOWN"})), "");
+    }
+    #[test]
+    fn profile_avatar_keeps_urls_and_active_content_out_of_the_renderer() {
+        assert_eq!(
+            avatar_url(&json!("http://image.quark.cn/icon.png")).unwrap().as_str(),
+            "https://image.quark.cn/icon.png"
+        );
+        for url in [
+            "https://image.quark.cn.attacker.example/icon.png",
+            "http://image.quark.cn:8080/icon.png",
+            "http://attacker.example/icon.png",
+            "https://name@image.quark.cn/icon.png",
+            "https://image.quark.cn:8443/icon.png",
+            "https://127.0.0.1/icon.png",
+        ] {
+            assert!(avatar_url(&json!(url)).is_none(), "expected rejection for {url}");
+        }
+        assert!(encode_avatar(b"<svg xmlns='http://www.w3.org/2000/svg' />").is_none());
+        assert!(inline_avatar(&json!("data:image/svg+xml;base64,PHN2Zz4=")).is_none());
+        let oversized = vec![0; MAX_AVATAR_BYTES + 1];
+        assert!(encode_avatar(&oversized).is_none());
+        let image = encode_avatar(b"\x89PNG\r\n\x1a\n").unwrap();
+        let status = account_state(&json!({
+            "account":{"avatar":image,"avatarSource":"https://image.quark.cn/icon.png"}
+        }));
+        assert_eq!(status["avatar"], image);
+        assert!(status.get("avatarSource").is_none());
+    }
+    #[test]
     fn non_positive_expires_never_becomes_eternal_cookie() {
         assert_eq!(millis(&json!(0)), Some(0));
         assert_eq!(millis(&json!(-1)), Some(0));
@@ -762,6 +922,51 @@ mod tests {
         assert_eq!(
             classify_member_tier(&json!({"data":{"member_type":"VIP","subscribe_pay_channel_map":{"VIP":"88VIP_TAOBAO"}}})),
             Some("88VIP")
+        );
+        assert_eq!(
+            classify_member_tier(&json!({
+                "data": {
+                    "member_type": "EXP_VIP",
+                    "identity": [{"user_identity_type": 4, "extra": {"vip88_new": true}}]
+                }
+            })),
+            Some("88VIP")
+        );
+        assert_eq!(
+            classify_member_tier(&json!({
+                "data": {
+                    "member_type": "NORMAL",
+                    "identity": [{"user_identity_type": 4}]
+                }
+            })),
+            Some("88VIP")
+        );
+        assert_eq!(
+            classify_member_tier(&json!({
+                "data": {
+                    "member_type": "EXP_VIP",
+                    "identity": [{"user_identity_type": 5, "extra": {"vip88_new": true}}]
+                }
+            })),
+            Some("EXP_VIP")
+        );
+        assert_eq!(
+            classify_member_tier(&json!({
+                "data": {
+                    "member_type": "SUPER_VIP",
+                    "identity": [{"user_identity_type": 4}]
+                }
+            })),
+            Some("SUPER_VIP")
+        );
+        assert_eq!(
+            classify_member_tier(&json!({
+                "data": {
+                    "member_type": "Z_VIP",
+                    "identity": [{"user_identity_type": 4}]
+                }
+            })),
+            Some("Z_VIP")
         );
         assert_eq!(
             classify_member_tier(&json!({"data":{"member_type":"NORMAL"}})),

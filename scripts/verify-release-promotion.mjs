@@ -7,6 +7,7 @@ if (!/^[0-9a-f]{40}$/.test(beta ?? '') || !/^[0-9a-f]{40}$/.test(stable ?? '')) 
 const files = [
   'package.json', 'package-lock.json', 'Cargo.lock',
   'crates/quark-core/Cargo.toml', 'crates/quark-web/Cargo.toml', 'src-tauri/Cargo.toml', 'src-tauri/tauri.conf.json',
+  'src/renderer/app.js',
 ];
 const read = (ref, path) => execFileSync('git', ['show', ref + ':' + path], { encoding: 'utf8' });
 function normalize(path, raw) {
@@ -18,6 +19,9 @@ function normalize(path, raw) {
   }
   if (path === 'Cargo.lock') {
     return raw.replace(/^name = "(quark-core|quark-web|quark-drive-lite-tauri)"\nversion = "[^"\n]+"$/gm, 'name = "$1"\nversion = "<release>"');
+  }
+  if (path === 'src/renderer/app.js') {
+    return raw.replace(/^(\s*version:\s*')[^'\n]+(')$/m, '$1<release>$2');
   }
   return raw.replace(/^(\[package\]\n[^[]*?)^version = "[^"\n]+"$/m, '$1version = "<release>"');
 }

@@ -952,11 +952,12 @@
         revertRevision: function () { return Promise.resolve({ ok: true }); },
         storageDetail: function () {
           return Promise.resolve({
-            list: [
-              { srcName: 'UPLOAD', size: 180 * GB, count: 420, contribution: 180 * GB },
-              { srcName: 'SAVE_AS_ALL', size: 120 * GB, count: 215, contribution: 120 * GB },
-              { srcName: 'UNARCHIVE', size: 42 * GB, count: 88, contribution: 42 * GB },
-              { srcName: 'OTHER', size: 8 * GB, count: 16, contribution: 8 * GB }
+            total: 350 * GB,
+            items: [
+              { key: 'UPLOAD', label: '手动上传', size: 180 * GB, count: 420 },
+              { key: 'SAVE_AS_ALL', label: '分享转存', size: 120 * GB, count: 215 },
+              { key: 'UNARCHIVE', label: '云端解压', size: 42 * GB, count: 88 },
+              { key: 'OTHER', label: '其他文件', size: 8 * GB, count: 16 }
             ]
           });
         }

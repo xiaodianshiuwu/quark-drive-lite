@@ -351,10 +351,11 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
           case 'fs.revertRevision': return { ok: true, fid: p.fid, version: p.version };
           case 'fs.storageDetail': {
             return {
-              list: [
-                { srcName: 'UPLOAD', size: 1200000000, count: 42, contribution: 1200000000 },
-                { srcName: 'SAVE_AS_ALL', size: 600000000, count: 19, contribution: 600000000 },
-                { srcName: 'UNARCHIVE', size: 200000000, count: 8, contribution: 200000000 }
+              total: 2000000000,
+              items: [
+                { key: 'UPLOAD', label: '本地上传', size: 1200000000, count: 42 },
+                { key: 'SAVE_AS_ALL', label: '分享转存', size: 600000000, count: 19 },
+                { key: 'UNARCHIVE', label: '在线解压', size: 200000000, count: 8 }
               ]
             };
           }
@@ -1027,12 +1028,22 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
     await evaluate('__fixture.tasks[0].status="done";__fixture.tasks[0].transferred=__fixture.tasks[0].size;__fixture.tasks[0].speed=0;__fixtureEmit("qk:transfer-update",__fixture.tasks)');
     await until('__fixtureCalls.filter(c=>c.method==="fs.list").length > ' + listBefore, 'auto-refreshed after <10 transfer finished');
     assert.equal(await evaluate('document.getElementById("subbar-transfer-live").hidden'), true, 'live pill hides when no active tasks');
-    await evaluate('__fixture.quota={total:10*1024*1024*1024,used:2*1024*1024*1024,free:8*1024*1024*1024};__fixture.account.memberLabel="SVIP";__fixture.deferUserInfo=true;QKUI.silentRefreshAccountAndQuota({force:true,withAccount:true});void 0');
+    const accountAvatar = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a3FEAAAAASUVORK5CYII=';
+    assert.equal(await evaluate('document.querySelector(".acct-tag").textContent'), '会员等级暂不可用');
+    await evaluate(`
+      __fixture.quota={total:10*1024*1024*1024,used:2*1024*1024*1024,free:8*1024*1024*1024};
+      Object.assign(__fixture.account, {nickname: '测试昵称', avatar: ${JSON.stringify(accountAvatar)}, memberLabel: '88VIP 会员'});
+      __fixture.deferUserInfo=true;
+      QKUI.silentRefreshAccountAndQuota({force:true,withAccount:true});
+      void 0
+    `);
     await until('document.getElementById("sidebar-quota-free").textContent.includes("8.00 GB")', 'quota remaining space refreshed in sidebar');
     assert.ok((await evaluate('document.getElementById("sidebar-quota-text").textContent')).includes('2.00 GB'), 'sidebar shows used/total');
     await until('typeof window.__finishUserInfo === "function"', 'pending profile did not delay quota');
     await evaluate('__fixture.deferUserInfo=false;window.__finishUserInfo()');
-    await until('document.getElementById("account").textContent.includes("SVIP")', 'account status refreshed independently');
+    await until('document.querySelector(".acct-tag").textContent === "88VIP 会员"', 'account status refreshed independently');
+    assert.equal(await evaluate('document.querySelector(".acct-name").textContent'), '测试昵称');
+    assert.equal(await evaluate('document.querySelector(".avatar img").getAttribute("src")'), accountAvatar);
     assert.ok((await evaluate('document.getElementById("account").textContent')).includes('8.00 GB'), 'topbar shows remaining space at 1200px default width');
     assert.notEqual(await evaluate('getComputedStyle(document.querySelector(".acct-quota-text")).display'), 'none', 'topbar remaining space must stay visible at 1200px');
     assert.ok((await evaluate('document.getElementById("set-account-hint").textContent')).includes('剩余可用 8.00 GB'), 'settings account hint includes remaining quota');

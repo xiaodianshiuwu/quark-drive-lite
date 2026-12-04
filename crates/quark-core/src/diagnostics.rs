@@ -109,6 +109,16 @@ pub fn record_rpc(
 fn rpc_error_level(method: &str, background: bool, error: &crate::Error) -> &'static str {
     if (method == "auth.login" && error.code == "TIMEOUT")
         || (background
+            && error.code == "TIMEOUT"
+            && matches!(
+                method,
+                "auth.quota"
+                    | "auth.getUserInfo"
+                    | "fs.dirDetail"
+                    | "hub.checkUpdate"
+                    | "hub.listFeedback"
+            ))
+        || (background
             && method == "fs.dirDetail"
             && error.code == "SERVER"
             && error.http_status == Some(500))
@@ -369,5 +379,16 @@ mod tests {
         assert_eq!(rpc_error_level("fs.list", true, &srv_500), "error");
         let auth_timeout = crate::Error::new("TIMEOUT", "timeout");
         assert_eq!(rpc_error_level("auth.login", true, &auth_timeout), "warn");
+        for method in [
+            "auth.quota",
+            "auth.getUserInfo",
+            "fs.dirDetail",
+            "hub.checkUpdate",
+            "hub.listFeedback",
+        ] {
+            assert_eq!(rpc_error_level(method, true, &auth_timeout), "warn", "{method}");
+            assert_eq!(rpc_error_level(method, false, &auth_timeout), "error", "{method}");
+        }
+        assert_eq!(rpc_error_level("fs.list", true, &auth_timeout), "error");
     }
 }

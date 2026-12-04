@@ -314,8 +314,14 @@ impl Core {
             .await
     }
     async fn member_info(&self, generation: u64, timeout: Option<Duration>) -> Result<Value> {
-        self.share_member_request(generation, timeout.is_some(), || {
-            self.get_metadata(generation, "/1/clouddrive/member", &[], timeout)
+        self.share_member_request(generation, timeout.is_some(), || async move {
+            let query = [
+                ("fetch_subscribe", "true".into()),
+                ("fetch_identity", "true".into()),
+                ("_ch", "home".into()),
+            ];
+            self.get_metadata(generation, "/1/clouddrive/member", &query, timeout)
+                .await
         })
         .await
     }
@@ -367,11 +373,24 @@ impl Core {
         }
     }
 
-    async fn browser_account_info(&self, generation: u64) -> Result<Value> {
-        // This documented endpoint uses a different envelope from the PC API.
-        let url = Url::parse("https://pan.quark.cn/account/info?fr=pc&platform=pc").unwrap();
-        self.ensure_session(generation)?;
-        let mut cookie = header::HeaderValue::from_str(&self.cookie_header_for_url(&url))
+    async fn fetch_browser_account_endpoint(
+        &self,
+        generation: u64,
+        url_str: &str,
+        timeout: Option<Duration>,
+    ) -> Result<Value> {
+        let url = Url::parse(url_str).unwrap();
+        let cookie = {
+            let state = self.inner.state.lock().unwrap();
+            if generation != state.session_generation {
+                return Err(Error::new("ABORTED", "账号已切换，请重新执行操作"));
+            }
+            session::cookie_header_for_url(&state.document, &url)
+        };
+        if cookie.is_empty() {
+            return Ok(Value::Null);
+        }
+        let mut cookie = header::HeaderValue::from_str(&cookie)
             .map_err(|_| Error::new("INVALID_ARG", "账号 Cookie 格式无效"))?;
         cookie.set_sensitive(true);
         let mut response = self
@@ -380,7 +399,9 @@ impl Core {
             .get(url)
             .header(header::COOKIE, cookie)
             .header(header::REFERER, "https://pan.quark.cn/")
-            .timeout(Duration::from_secs(20))
+            .header(header::ORIGIN, "https://pan.quark.cn")
+            .header(header::ACCEPT, "application/json, text/plain, */*")
+            .timeout(timeout.unwrap_or(Duration::from_secs(20)))
             .send()
             .await
             .map_err(network_error)?;
@@ -400,7 +421,75 @@ impl Core {
         if env["success"] != true {
             return Err(Error::new("SERVER", "账号资料尚未确认"));
         }
-        Ok(env)
+        Ok(
+            if env["data"].as_object().is_some_and(|data| !data.is_empty()) {
+                env
+            } else {
+                Value::Null
+            },
+        )
+    }
+
+    async fn browser_account_info(
+        &self,
+        generation: u64,
+        timeout: Option<Duration>,
+    ) -> Result<Value> {
+        let primary = self
+            .fetch_browser_account_endpoint(
+                generation,
+                "https://pan.quark.cn/desktop/account/userinfo",
+                timeout,
+            )
+            .await;
+        match primary {
+            Ok(env) if !env.is_null() => Ok(env),
+            Err(e) if e.code == "ABORTED" => Err(e),
+            first_result => {
+                match self
+                    .fetch_browser_account_endpoint(
+                        generation,
+                        "https://pan.quark.cn/account/info?fr=pc&platform=pc",
+                        timeout,
+                    )
+                    .await
+                {
+                    Ok(env) if !env.is_null() => Ok(env),
+                    Err(e) if e.code == "ABORTED" => Err(e),
+                    _ => match first_result {
+                        Ok(env) => Ok(env),
+                        Err(e) => Err(e),
+                    },
+                }
+            }
+        }
+    }
+
+    async fn fetch_avatar(&self, url: Url, timeout: Duration) -> Option<String> {
+        // The client has no cookie jar and does not follow redirects.
+        let mut response = self
+            .inner
+            .client
+            .get(url)
+            .timeout(timeout)
+            .send()
+            .await
+            .ok()?;
+        if !response.status().is_success()
+            || response
+                .content_length()
+                .is_some_and(|len| len > session::MAX_AVATAR_BYTES as u64)
+        {
+            return None;
+        }
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await.ok()? {
+            if bytes.len() + chunk.len() > session::MAX_AVATAR_BYTES {
+                return None;
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        session::encode_avatar(&bytes)
     }
     async fn request(
         &self,
@@ -589,53 +678,7 @@ impl Core {
                 }
                 Ok(parse_member_quota(&env))
             }
-            "auth.getUserInfo" => {
-                let generation = self.session_generation();
-                let mut info = json!({"nickname":"","avatar":"","memberLabel":"","memberTier":"UNKNOWN","userId":""});
-                let mut received = false;
-                let mut last_error = None;
-                let timeout = self.metadata_timeout(&params);
-                let (member_res, config_res) = tokio::join!(
-                    self.member_info(generation, timeout),
-                    self.get_metadata(generation, "/1/clouddrive/config", &[], timeout),
-                );
-                for res in [member_res, config_res] {
-                    match res {
-                        Ok(env) => {
-                            received = true;
-                            session::merge_user_info(&mut info, &env);
-                        }
-                        Err(e) if e.code == "NEED_LOGIN" || e.code == "ABORTED" => return Err(e),
-                        Err(e) => last_error = Some(e),
-                    }
-                }
-                if timeout.is_none() && info["userId"].as_str().is_none_or(str::is_empty) {
-                    match self.browser_account_info(generation).await {
-                        Ok(env) => {
-                            received = true;
-                            session::merge_user_info(&mut info, &env);
-                        }
-                        Err(e) if e.code == "ABORTED" => return Err(e),
-                        Err(e) => last_error = Some(e),
-                    }
-                }
-                // A transient metadata failure cannot erase the stable account ID
-                // that protects persisted transfer tasks from being resumed as another user.
-                if !received {
-                    return Err(
-                        last_error.unwrap_or_else(|| Error::new("SERVER", "无法读取账号资料"))
-                    );
-                }
-                self.update_in_session_if_changed(generation, |doc| {
-                    session::merge_cached_user_info(&mut info, &doc["account"]);
-                    if doc["account"] == info {
-                        return false;
-                    }
-                    doc["account"] = info.clone();
-                    true
-                })?;
-                Ok(info)
-            }
+            "auth.getUserInfo" => self.user_info(&params).await,
             "settings.get" => Ok(self.settings()),
             "settings.set" => {
                 if !params.is_object() {
@@ -657,6 +700,130 @@ impl Core {
             _ => Err(Error::new("INVALID_ARG", "未知核心方法")),
         }
     }
+    async fn user_info(&self, params: &Value) -> Result<Value> {
+        let generation = self.session_generation();
+        let timeout = self.metadata_timeout(params);
+        let started = std::time::Instant::now();
+        let avatar_budget = || {
+            let max = Duration::from_secs(5);
+            timeout.map_or(max, |t| t.saturating_sub(started.elapsed()).min(max))
+        };
+        let cached = self.inner.state.lock().unwrap().document["account"].clone();
+        let browser_profile = async {
+            let env = self.browser_account_info(generation, timeout).await?;
+            let mut profile = json!({});
+            session::merge_user_info(&mut profile, &env);
+            let avatar_value = &profile["avatar"];
+            let has_avatar = session::inline_avatar(avatar_value).is_some()
+                || session::avatar_url(avatar_value).is_some();
+            let image = if has_avatar {
+                self.ensure_session(generation)?;
+                self.profile_avatar(avatar_value, &cached, avatar_budget())
+                    .await
+            } else {
+                None
+            };
+            Ok::<_, Error>((!env.is_null(), profile, has_avatar, image))
+        };
+        let (member, config, browser) = tokio::join!(
+            self.member_info(generation, timeout),
+            self.get_metadata(generation, "/1/clouddrive/config", &[], timeout),
+            browser_profile,
+        );
+        let mut info =
+            json!({"nickname":"","avatar":"","memberLabel":"","memberTier":"UNKNOWN","userId":""});
+        let mut received = false;
+        let mut last_error = None;
+        for result in [member, config] {
+            match result {
+                Ok(env) => {
+                    received = true;
+                    session::merge_user_info(&mut info, &env);
+                }
+                Err(e) if matches!(e.code.as_str(), "NEED_LOGIN" | "ABORTED") => return Err(e),
+                Err(e) => last_error = Some(e),
+            }
+        }
+        let mut from_browser = false;
+        let mut image = None;
+        match browser {
+            Ok((available, profile, has_avatar, browser_image)) => {
+                received |= available;
+                from_browser = has_avatar;
+                image = browser_image;
+                if let Some(name) = profile.get("nickname") {
+                    info["nickname"] = name.clone();
+                }
+                if info["userId"] == "" {
+                    if let Some(id) = profile.get("userId") {
+                        info["userId"] = id.clone();
+                    }
+                }
+            }
+            Err(e) if e.code == "ABORTED" => return Err(e),
+            Err(e) if last_error.is_none() => last_error = Some(e),
+            Err(_) => {}
+        }
+        if !received {
+            return Err(last_error.unwrap_or_else(|| Error::new("SERVER", "无法读取账号资料")));
+        }
+        if !from_browser {
+            self.ensure_session(generation)?;
+            image = self
+                .profile_avatar(&info["avatar"], &cached, avatar_budget())
+                .await;
+        }
+        self.update_in_session_if_changed(generation, |doc| {
+            let cached = &doc["account"];
+            session::merge_cached_user_info(&mut info, cached);
+            let (avatar, source) = image.unwrap_or_else(|| {
+                let avatar = session::inline_avatar(&cached["avatar"])
+                    .unwrap_or("")
+                    .to_owned();
+                let source = session::avatar_url(&cached["avatarSource"])
+                    .or_else(|| session::avatar_url(&cached["avatar"]))
+                    .map(|url| url.to_string());
+                (avatar, source)
+            });
+            info["avatar"] = json!(avatar);
+            info["memberLabel"] = json!(session::member_label(&info));
+            let mut account = info.clone();
+            if let Some(source) = source {
+                account["avatarSource"] = json!(source);
+            }
+            if doc["account"] == account {
+                return false;
+            }
+            doc["account"] = account;
+            true
+        })?;
+        Ok(info)
+    }
+
+    async fn profile_avatar(
+        &self,
+        avatar: &Value,
+        cached: &Value,
+        budget: Duration,
+    ) -> Option<(String, Option<String>)> {
+        if let Some(inline) = session::inline_avatar(avatar) {
+            return Some((inline.to_owned(), None));
+        }
+        let url = session::avatar_url(avatar)
+            .or_else(|| session::avatar_url(&cached["avatarSource"]))
+            .or_else(|| session::avatar_url(&cached["avatar"]))?;
+        let source = url.to_string();
+        if budget.is_zero()
+            || (cached["avatarSource"].as_str() == Some(source.as_str())
+                && session::inline_avatar(&cached["avatar"]).is_some())
+        {
+            return None;
+        }
+        self.fetch_avatar(url, budget)
+            .await
+            .map(|image| (image, Some(source)))
+    }
+
     fn call_status(&self) -> Value {
         session::account_state(&self.inner.state.lock().unwrap().document)
     }
@@ -776,6 +943,10 @@ fn envelope_error(http_status: u16, env: &Value) -> Option<Error> {
         ("NEED_LOGIN", "登录状态已失效，请重新登录")
     } else if biz == 31002 || http_status == 403 || status == 403 {
         ("FORBIDDEN", "没有权限执行该操作")
+    } else if biz == 22001 {
+        ("FORBIDDEN", "该文件包含违规信息，无法下载或访问")
+    } else if biz == 23004 {
+        ("NOT_FOUND", "云端文件已被删除")
     } else if biz == 21001 || http_status == 404 || status == 404 {
         ("NOT_FOUND", "资源不存在")
     } else if http_status == 429 || status == 429 {
@@ -939,6 +1110,12 @@ mod tests {
             envelope_error(400, &json!({"code":32020})).unwrap().code,
             "FORBIDDEN"
         );
+        let illegal = envelope_error(400, &json!({"code":22001,"status":400})).unwrap();
+        assert_eq!(illegal.code, "FORBIDDEN");
+        assert_eq!(illegal.biz_code, Some(22001));
+        let deleted = envelope_error(400, &json!({"code":23004,"status":400})).unwrap();
+        assert_eq!(deleted.code, "NOT_FOUND");
+        assert_eq!(deleted.biz_code, Some(23004));
     }
     #[tokio::test]
     async fn settings_are_durable_and_corruption_never_overwritten() {

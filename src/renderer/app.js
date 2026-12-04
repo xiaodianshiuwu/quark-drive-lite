@@ -845,7 +845,7 @@
     el.setAccountHint.textContent = !API.injected
       ? '未注入桥接层，无法读取登录状态。'
       : (a && a.expired ? '登录状态已失效，请点击「重新登录」。'
-        : (a && a.loggedIn ? '当前已登录：' + (a.nickname || '未知账号') + '（' + (a.memberLabel || '普通用户') + '）' + quotaSuffix
+        : (a && a.loggedIn ? '当前已登录：' + (a.nickname || '未知账号') + '（' + (a.memberLabel || '会员等级暂不可用') + '）' + quotaSuffix
           : '当前未登录。'));
   }
 
@@ -897,7 +897,7 @@
     var meta = h('div', 'acct-meta');
     meta.appendChild(h('div', 'acct-name', a.nickname || '已登录'));
     var sub = h('div', 'acct-sub');
-    sub.appendChild(h('span', 'acct-tag', a.memberLabel || '普通用户'));
+    sub.appendChild(h('span', 'acct-tag', a.memberLabel || '会员等级暂不可用'));
     var q = state.quota;
     if (q && q.total > 0) {
       var freeTop = freeBytesOf(q);
@@ -3866,7 +3866,10 @@
         if (!alive) return;
         refreshBtn.disabled = false;
         paintSummary();
-        var list = (detail && Array.isArray(detail.list)) ? detail.list.slice() : [];
+        var rawList = (detail && Array.isArray(detail.items))
+          ? detail.items
+          : ((detail && Array.isArray(detail.list)) ? detail.list : []);
+        var list = rawList.slice();
         list = list.filter(function (x) { return (Number(x.size) || 0) > 0 || (Number(x.count) || 0) > 0; });
         list.sort(function (a, b) { return (Number(b.size) || 0) - (Number(a.size) || 0); });
 
@@ -3879,7 +3882,12 @@
         var sumSize = list.reduce(function (acc, x) { return acc + (Number(x.size) || 0); }, 0);
         var base = Math.max(sumSize, (state.quota && state.quota.used) || 0, 1);
         list.forEach(function (entry) {
-          var meta = STORAGE_SRC_META[String(entry.srcName || '').toUpperCase()] || { label: entry.srcName || '其他', color: '#64748B' };
+          var key = String(entry.key || entry.srcName || '').toUpperCase();
+          var mapped = STORAGE_SRC_META[key];
+          var meta = {
+            label: (mapped && mapped.label) || entry.label || entry.key || entry.srcName || '其他',
+            color: (mapped && mapped.color) || '#64748B'
+          };
           var sz = Number(entry.size) || 0;
           var pct = (sz / base) * 100;
           if (sz > 0) {
@@ -9806,6 +9814,6 @@
     openStorageDetailModal: openStorageDetailModal,
     loadRecycle: loadRecycle,
     getRowCount: function () { return rowMap.size; },
-    version: '1.3.8-beta.19'
+    version: '1.3.8-beta.20'
   };
 })();
