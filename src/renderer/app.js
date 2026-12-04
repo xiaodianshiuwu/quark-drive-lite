@@ -9183,21 +9183,36 @@
       });
     });
 
-    // 轻量主线程卡顿监控：前台页面事件循环阻塞 >= 2.5s 时记录诊断日志用于性能排查
+    // 轻量主线程卡顿监控：前台页面事件循环阻塞 >= 2.5s 时记录诊断日志用于性能排查（切后台休眠唤醒不误报）
     (function startStallMonitor() {
       var lastTick = Date.now();
+      var wasHidden = !!document.hidden;
+      function resetStallBaseline() {
+        lastTick = Date.now();
+        wasHidden = !!document.hidden;
+      }
+      document.addEventListener('visibilitychange', resetStallBaseline);
+      window.addEventListener('focus', resetStallBaseline);
       var timer = setInterval(function () {
         var now = Date.now();
         var drift = now - lastTick - 2000;
         lastTick = now;
-        if (!document.hidden && drift >= 2500 && drift < 120000) {
+        if (document.hidden || wasHidden) {
+          wasHidden = !!document.hidden;
+          return;
+        }
+        if (drift >= 2500 && drift < 120000) {
           recordDiag('warn', 'ui_perf', 'MAIN_THREAD_STALL', 'renderer main thread stalled ' + drift + 'ms', {
             durationMs: drift,
             meta: { view: state.view, rows: rowMap.size, transfers: (state.transfers || []).length }
           });
         }
       }, 2000);
-      unsubs.push(function () { clearInterval(timer); });
+      unsubs.push(function () {
+        clearInterval(timer);
+        document.removeEventListener('visibilitychange', resetStallBaseline);
+        window.removeEventListener('focus', resetStallBaseline);
+      });
     })();
 
     // 完整桌面端快捷键工作流（严格守卫模态框与输入框）
@@ -9772,8 +9787,10 @@
     }
     performance.mark('qdl-ui-ready');
     var bootMs = Math.round(performance.now() - bootStartedAt);
-    recordDiag(bootMs >= 4000 ? 'warn' : 'info', 'performance', 'BOOT_TIMING', '', {
-      durationMs: bootMs,
+    var interactiveWaitMs = Math.round(Number(window.__qdlInteractiveWaitMs) || 0);
+    var effectiveBootMs = Math.max(0, bootMs - interactiveWaitMs);
+    recordDiag(effectiveBootMs >= 4000 ? 'warn' : 'info', 'performance', 'BOOT_TIMING', '', {
+      durationMs: effectiveBootMs,
       meta: Object.assign(bootPhases, {
         loggedIn: loggedIn, view: state.view, items: state.items.length,
         surface: window.qk && window.qk.runtime === 'web' ? 'web' : 'desktop'
@@ -9814,6 +9831,6 @@
     openStorageDetailModal: openStorageDetailModal,
     loadRecycle: loadRecycle,
     getRowCount: function () { return rowMap.size; },
-    version: '1.3.8-beta.20'
+    version: '1.3.8-beta.21'
   };
 })();

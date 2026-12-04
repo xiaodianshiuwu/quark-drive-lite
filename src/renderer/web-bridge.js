@@ -44,10 +44,14 @@
     var data = await response.json();
     if (response.status === 401 && retry !== false) {
       if (!access) {
+        var waitStarted = performance.now();
         access = secret('Web 访问密钥', '从服务端显示的 web-access.key 文件读取，不要分享给他人。', async function (key) {
           await request('/api/access', json({ key: key }), false);
           return true;
-        }).finally(function () { access = null; });
+        }).finally(function () {
+          window.__qdlInteractiveWaitMs = (Number(window.__qdlInteractiveWaitMs) || 0) + Math.max(0, performance.now() - waitStarted);
+          access = null;
+        });
       }
       if (await access) return request(route, options, false);
     }
