@@ -8,7 +8,7 @@
     "node": ">=24.18.0"
   },
   "scripts": {
-    "start": "node scripts/tauri.js dev",
+    "start": "node scripts/tauri.js dev --no-dev-server",
     "build": "node scripts/tauri.js build",
     "check:js": "node scripts/check.js",
     "check:git-identity": "node scripts/check-git-identity.mjs",
