@@ -554,7 +554,7 @@
       return '压缩包内文件数量过多，超出了云端在线解压限制';
     }
     if (code === 'STALL_TIMEOUT') {
-      return '下载连接长时间无响应，系统正在自动重连，请稍候';
+      return '下载连接长时间没有收到数据，点击重试可继续下载';
     }
     if (code === 'LINK_EXPIRED') {
       return '下载链接已过期，点击重试即可重新获取继续下载';
@@ -5009,7 +5009,8 @@
     if (r.etaEl.textContent !== eta) r.etaEl.textContent = eta;
 
     var errText = t.status === 'error'
-      ? ('失败：' + (t.error || '未知错误') + (t.errorCode ? '（' + t.errorCode + '）' : '') +
+      ? ('失败：' + friendlyErrorMessage({ code: t.errorCode, message: t.error }, '未知错误') +
+        (t.errorCode ? '（' + t.errorCode + '）' : '') +
         (t.attempts ? ' · 已重试 ' + t.attempts + ' 次' : ''))
       : '';
     if (t.persistenceWarning) errText += (errText ? ' · ' : '') + '任务状态尚未保存，请检查应用资料目录和磁盘空间';
@@ -9831,6 +9832,6 @@
     openStorageDetailModal: openStorageDetailModal,
     loadRecycle: loadRecycle,
     getRowCount: function () { return rowMap.size; },
-    version: '1.3.8'
+    version: '1.3.9-beta.1'
   };
 })();

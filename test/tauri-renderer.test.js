@@ -114,41 +114,70 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
   const os = require('node:os');
   const { spawn } = require('node:child_process');
   const { pathToFileURL } = require('node:url');
-  const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'qck-tauri-renderer-'));
-  const child = spawn(browserPath, ['--headless', '--disable-gpu', '--no-first-run', '--no-default-browser-check',
-    '--disable-dev-shm-usage',
-    '--remote-debugging-port=0', '--remote-debugging-address=127.0.0.1', '--window-size=1280,900',
-    '--user-data-dir=' + profile, 'about:blank'], { stdio: ['ignore', 'ignore', 'pipe'] });
-  let browserLog = '';
-  child.stderr.on('data', chunk => { browserLog = (browserLog + chunk).slice(-3000); });
-  const deadline = Date.now() + 40000;
+  const sleep = milliseconds => new Promise(resolve => setTimeout(resolve, milliseconds));
+  const failures = [];
+  let browser;
+  for (const startupMs of [35000, 25000]) {
+    const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'qck-tauri-renderer-'));
+    const child = spawn(browserPath, ['--headless', '--disable-gpu', '--no-first-run', '--no-default-browser-check',
+      '--disable-dev-shm-usage',
+      '--remote-debugging-port=0', '--remote-debugging-address=127.0.0.1', '--window-size=1280,900',
+      '--user-data-dir=' + profile, 'about:blank'], { stdio: ['ignore', 'ignore', 'pipe'] });
+    let browserLog = '';
+    let spawnError;
+    child.on('error', error => { spawnError = error; });
+    child.stderr.on('data', chunk => { browserLog = (browserLog + chunk).slice(-3000); });
+    const stop = async () => {
+      if (child.pid && child.exitCode === null && child.signalCode === null) {
+        const exited = new Promise(resolve => child.once('exit', resolve));
+        child.kill('SIGTERM');
+        const killTimer = setTimeout(() => child.kill('SIGKILL'), 3000);
+        try { await exited; } finally { clearTimeout(killTimer); }
+      }
+      fs.rmSync(profile, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    };
+    const portFile = path.join(profile, 'DevToolsActivePort');
+    const deadline = Date.now() + startupMs;
+    while (!spawnError && child.exitCode === null && child.signalCode === null && Date.now() < deadline) {
+      let port;
+      try {
+        // Chromium can hold this file open while writing the port on Windows.
+        port = /^(\d+)\r?\n/.exec(fs.readFileSync(portFile, 'utf8'))?.[1];
+      } catch (error) {
+        if (!['ENOENT', 'EBUSY', 'EPERM'].includes(error.code)) {
+          await stop();
+          throw error;
+        }
+      }
+      port ||= /DevTools listening on ws:\/\/127\.0\.0\.1:(\d+)\//.exec(browserLog)?.[1];
+      if (port) {
+        try {
+          const targets = await (await fetch('http://127.0.0.1:' + port + '/json/list', {
+            signal: AbortSignal.timeout(1000),
+          })).json();
+          const endpoint = targets.find(item => item.type === 'page')?.webSocketDebuggerUrl;
+          if (endpoint) {
+            browser = { endpoint, stop };
+            break;
+          }
+        } catch { /* Chrome can announce the port before its first page is ready. */ }
+      }
+      await sleep(100);
+    }
+    if (browser) break;
+    failures.push(spawnError?.message || browserLog.trim() ||
+      (child.exitCode !== null || child.signalCode !== null
+        ? 'browser exited before the first page was ready'
+        : 'no project debug page became ready in ' + startupMs + ' ms'));
+    await stop();
+  }
+  if (!browser) throw new Error('Headless browser startup failed: ' + failures.join(' | '));
   let socket;
   t.after(async () => {
     if (socket) socket.close();
-    child.kill('SIGTERM');
-    await new Promise(resolve => {
-      if (child.exitCode !== null || child.signalCode !== null) resolve();
-      else child.once('exit', resolve);
-    });
-    fs.rmSync(profile, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    await browser.stop();
   });
-  const portFile = path.join(profile, 'DevToolsActivePort');
-  let port;
-  while (!port) {
-    try {
-      // Chromium can hold the file open while writing the port on Windows.
-      port = /^([0-9]+)\r?\n/.exec(fs.readFileSync(portFile, 'utf8'))?.[1];
-    } catch (error) {
-      if (!['ENOENT', 'EBUSY', 'EPERM'].includes(error.code)) throw error;
-    }
-    if (port) break;
-    if (child.exitCode !== null || child.signalCode !== null || Date.now() > deadline) {
-      throw new Error('Headless browser did not expose a project debug port: ' + browserLog);
-    }
-    await new Promise(r => setTimeout(r, 50));
-  }
-  const targets = await (await fetch('http://127.0.0.1:' + port + '/json/list')).json();
-  socket = new WebSocket(targets.find(item => item.type === 'page').webSocketDebuggerUrl);
+  socket = new WebSocket(browser.endpoint);
   await new Promise((resolve, reject) => { socket.addEventListener('open', resolve, { once: true }); socket.addEventListener('error', reject, { once: true }); });
   const pending = new Map();
   let seq = 0;
@@ -956,10 +985,11 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
     await evaluate('__fixture.navigationMode=false;__fixture.directoryMode=true');
 
     // 传输中心筛选与批量暂停/继续
-    await evaluate('__fixture.tasks=[{id:"bt1",kind:"download",name:"a.zip",status:"running",size:100,transferred:40,speed:1024,eta:10},{id:"bt2",kind:"upload",name:"b.mp4",status:"error",size:200,transferred:20,speed:0,error:"超时"}];__fixtureEmit("qk:transfer-update",__fixture.tasks);QKUI.setView("transfers")');
+    await evaluate('__fixture.tasks=[{id:"bt1",kind:"download",name:"a.zip",status:"running",size:100,transferred:40,speed:1024,eta:10},{id:"bt2",kind:"download",name:"b.mp4",status:"error",size:200,transferred:20,speed:0,error:"超时",errorCode:"STALL_TIMEOUT"}];__fixtureEmit("qk:transfer-update",__fixture.tasks);QKUI.setView("transfers")');
     await until('document.querySelectorAll(".trow").length===2', 'two transfer rows');
     await click('#transfer-filters [data-tfilter="error"]');
     assert.equal(await evaluate('document.querySelectorAll(".trow").length'), 1, 'error filter narrows rows');
+    assert.match(await evaluate('document.querySelector(".trow").textContent'), /点击重试可继续下载/);
     await click('#transfer-filters [data-tfilter="all"]');
     await click('#btn-pause-all');
     await until('QKUI.state.transfers.find(x=>x.id==="bt1").status==="paused"', 'pauseAll paused running task');

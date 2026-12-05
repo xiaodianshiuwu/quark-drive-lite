@@ -1459,7 +1459,14 @@ impl TransferManager {
                     .await;
                 }
                 let flush_mgr = manager.clone();
-                let _ = tokio::task::spawn_blocking(move || flush_mgr.flush_dirty_sync()).await;
+                if !matches!(
+                    tokio::task::spawn_blocking(move || flush_mgr.flush_dirty_sync()).await,
+                    Ok(Ok(()))
+                ) {
+                    // A full or read-only disk leaves the queue dirty. Retry without
+                    // spinning on an atomic rename that cannot yet succeed.
+                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                }
             }
         });
     }
@@ -2441,67 +2448,78 @@ impl TransferManager {
         })
     }
 
-    async fn wait_stop(&self, id: &str) {
-        loop {
-            let done = {
-                let active = self.inner.active.lock().unwrap();
-                active.get(id).map(|a| {
-                    a.token.cancel();
-                    a.done.clone()
-                })
-            };
-            let Some(done) = done else {
-                break;
-            };
-            let notified = done.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            if !self.inner.active.lock().unwrap().contains_key(id) {
-                break;
-            }
+    fn cancel_worker(&self, id: &str) -> Option<Arc<Notify>> {
+        self.inner.active.lock().unwrap().get(id).map(|worker| {
+            worker.token.cancel();
+            worker.done.clone()
+        })
+    }
+    async fn wait_for_worker(&self, id: &str, done: Arc<Notify>) {
+        let notified = done.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        let still_active = self.inner.active.lock().unwrap().get(id)
+            .is_some_and(|worker| Arc::ptr_eq(&worker.done, &done));
+        if still_active {
             notified.await;
         }
     }
+    async fn wait_stop(&self, id: &str) {
+        if let Some(done) = self.cancel_worker(id) {
+            self.wait_for_worker(id, done).await;
+        }
+    }
+    async fn flush_control_change(&self) -> Result<()> {
+        self.mark_dirty();
+        self.inner.changed.notify_waiters();
+        let persisted = self.flush_pending().await;
+        if persisted.is_err() {
+            self.inner.flush_notify.notify_one();
+        }
+        persisted
+    }
     async fn stop_task(&self, id: &str, cancel: bool) -> Result<()> {
-        let kind: String;
-        let mut applied = false;
-        {
+        let (kind, worker, persisted) = {
             let _control = self.inner.controls.lock().await;
-            let mut tasks = self.inner.tasks.lock().unwrap();
-            let Some(t) = tasks.iter_mut().find(|t| t.id == id) else {
-                return Ok(());
-            };
-            kind = t.kind.clone();
-            if t.status == "done" {
-                return Ok(());
-            }
-            if t.status != "canceled" {
-                t.status = if cancel { "canceled" } else { "paused" }.into();
-                if cancel {
-                    t.checkpoint = json!({});
+            let (kind, applied) = {
+                let mut tasks = self.inner.tasks.lock().unwrap();
+                let Some(t) = tasks.iter_mut().find(|t| t.id == id) else {
+                    return Ok(());
+                };
+                if t.status == "done" {
+                    return Ok(());
                 }
-                t.speed = 0;
-                t.eta = -1;
-                t.updated_at = now();
-                t.view_revision = self.next_revision();
-                applied = true;
-            }
-            drop(tasks);
-            if applied {
-                let seq = self.mark_dirty();
-                let persisted = self.persist_group_at(seq);
-                self.inner.changed.notify_waiters();
-                persisted?;
-                if cancel {
+                let applied = t.status != "canceled";
+                if applied {
+                    t.status = if cancel { "canceled" } else { "paused" }.into();
+                    if cancel {
+                        t.checkpoint = json!({});
+                    }
+                    t.speed = 0;
+                    t.eta = -1;
+                    t.updated_at = now();
+                    t.view_revision = self.next_revision();
+                }
+                (t.kind.clone(), applied)
+            };
+            // Signal the worker before touching the queue file. A storage error
+            // must not leave a task writing data after a pause or cancel.
+            let worker = self.cancel_worker(id);
+            let persisted = if applied {
+                let result = self.flush_control_change().await;
+                if result.is_ok() && cancel {
                     self.remove_checkpoint_sidecar(id);
                 }
-            }
-            // Cancel token immediately while releasing `controls` before waiting on any in-flight HTTP call (fixes C7).
-            if let Some(a) = self.inner.active.lock().unwrap().get(id) {
-                a.token.cancel();
-            }
+                result
+            } else {
+                Ok(())
+            };
+            (kind, worker, persisted)
+        };
+        if let Some(done) = worker {
+            self.wait_for_worker(id, done).await;
         }
-        self.wait_stop(id).await;
+        persisted?;
         if cancel && kind == "download" {
             let _control = self.inner.controls.lock().await;
             if let Ok(t) = self.task(id) {
@@ -2513,8 +2531,13 @@ impl TransferManager {
         Ok(())
     }
     async fn requeue_task(&self, id: &str, retry: bool, rate_limit_bps: Option<u64>) -> Result<()> {
-        {
+        let generation = self.bound_generation()?;
+        let can_resume = |t: &Task| {
+            matches!(t.status.as_str(), "paused" | "error") || (retry && t.status == "canceled")
+        };
+        let worker = {
             let _control = self.inner.controls.lock().await;
+            self.inner.core.ensure_session(generation)?;
             let t = self.task(id)?;
             if t.account_key.is_none() || t.account_key != self.inner.core.account_key() {
                 return Err(err(
@@ -2522,19 +2545,25 @@ impl TransferManager {
                     "请登录创建此任务的账号后继续；旧版未绑定任务请重新创建",
                 ));
             }
-            if t.status != "paused"
-                && t.status != "error"
-                && !(retry && t.status == "canceled")
-            {
+            if !can_resume(&t) {
                 return Ok(());
             }
+            self.cancel_worker(id)
+        };
+        if let Some(done) = worker {
+            self.wait_for_worker(id, done).await;
         }
-        self.wait_stop(id).await;
         {
             let _control = self.inner.controls.lock().await;
-            self.update(
-                id,
-                |t| {
+            self.inner.core.ensure_session(generation)?;
+            if !can_resume(&self.task(id)?) {
+                return Ok(());
+            }
+            let manager = self.clone();
+            let task_id = id.to_owned();
+            tokio::task::spawn_blocking(move || {
+                manager.inner.core.ensure_session(generation)?;
+                manager.update_durable(&task_id, |t| {
                     if t.status == "canceled" && t.kind == "download" {
                         t.checkpoint = json!({});
                         t.local_path = None;
@@ -2552,9 +2581,8 @@ impl TransferManager {
                     t.error = None;
                     t.error_code = None;
                     t.sample = None;
-                },
-                true,
-            )?;
+                })
+            }).await.map_err(|_| err("LOCAL_IO", "无法保存恢复后的任务列表"))??;
             if self.task(id).ok().is_some_and(|t| t.checkpoint == json!({})) {
                 self.remove_checkpoint_sidecar(id);
             }
@@ -2571,21 +2599,22 @@ impl TransferManager {
         if account.is_none() {
             return Ok(0);
         }
-        let active_to_wait: Vec<String> = {
+        let workers: Vec<_> = {
             let _control = self.inner.controls.lock().await;
             let active = self.inner.active.lock().unwrap();
             let tasks = self.inner.tasks.lock().unwrap();
             tasks
                 .iter()
-                .filter(|t| {
-                    t.status == from_status
-                        && t.account_key == account
-                        && active.contains_key(&t.id)
-                })
-                .map(|t| t.id.clone())
+                .filter(|t| t.status == from_status && t.account_key == account)
+                .filter_map(|t| active.get(&t.id).map(|worker| {
+                    worker.token.cancel();
+                    (t.id.clone(), worker.done.clone())
+                }))
                 .collect()
         };
-        futures_util::future::join_all(active_to_wait.iter().map(|id| self.wait_stop(id))).await;
+        futures_util::future::join_all(workers.into_iter().map(|(id, done)| async move {
+            self.wait_for_worker(&id, done).await;
+        })).await;
         let count = {
             let _control = self.inner.controls.lock().await;
             self.inner.core.ensure_session(generation)?;
@@ -2618,18 +2647,13 @@ impl TransferManager {
         Ok(count)
     }
     pub async fn pause_all(&self) -> Result<()> {
-        let running_ids: Vec<String>;
-        {
+        let (workers, persisted) = {
             let _control = self.inner.controls.lock().await;
-            let mut mutated = false;
-            let mut active_ids = Vec::new();
-            {
+            let mutated = {
                 let mut tasks = self.inner.tasks.lock().unwrap();
+                let mut mutated = false;
                 for t in tasks.iter_mut() {
                     if t.status == "pending" || t.status == "running" {
-                        if t.status == "running" {
-                            active_ids.push(t.id.clone());
-                        }
                         t.status = "paused".into();
                         t.speed = 0;
                         t.eta = -1;
@@ -2638,30 +2662,22 @@ impl TransferManager {
                         mutated = true;
                     }
                 }
-            }
-            if mutated {
-                let seq = self.mark_dirty();
-                let persisted = self.persist_group_at(seq);
-                self.inner.changed.notify_waiters();
-                persisted?;
-            }
-            {
+                mutated
+            };
+            let workers: Vec<_> = {
                 let active = self.inner.active.lock().unwrap();
-                for a in active.values() {
-                    a.token.cancel();
-                }
-                for id in active.keys() {
-                    if !active_ids.contains(id) {
-                        active_ids.push(id.clone());
-                    }
-                }
-            }
-            running_ids = active_ids;
-        }
-        for id in running_ids {
-            self.wait_stop(&id).await;
-        }
-        Ok(())
+                active.iter().map(|(id, worker)| {
+                    worker.token.cancel();
+                    (id.clone(), worker.done.clone())
+                }).collect()
+            };
+            let persisted = if mutated { self.flush_control_change().await } else { Ok(()) };
+            (workers, persisted)
+        };
+        futures_util::future::join_all(workers.into_iter().map(|(id, done)| async move {
+            self.wait_for_worker(&id, done).await;
+        })).await;
+        persisted
     }
 }
 fn eligible_task(task: &Task, requested: &HashSet<String>, include_paused: bool) -> bool {
@@ -2851,6 +2867,7 @@ mod tests {
     async fn failed_queue_write_leaves_visible_tasks_and_source_untouched() {
         let dir = tempfile::tempdir().unwrap();
         let (manager, id) = fixture(dir.path());
+        manager.update(&id, |task| task.account_key = manager.inner.core.account_key(), true).unwrap();
         let backup = dir.path().join("saved-queue.json");
         std::fs::rename(&manager.inner.path, &backup).unwrap();
         std::fs::create_dir(&manager.inner.path).unwrap();
@@ -2860,8 +2877,36 @@ mod tests {
         assert_eq!(manager.revision(), revision);
         assert!(manager.update_durable(&id, |task| task.checkpoint = json!({"new":true})).is_err());
         assert_eq!(manager.task(&id).unwrap().checkpoint, json!({}));
+        assert!(manager.requeue_task(&id, false, None).await.is_err());
+        assert_eq!(manager.task(&id).unwrap().status, "paused");
         assert_eq!(manager.revision(), revision);
         assert_eq!(serde_json::from_slice::<Vec<Task>>(&std::fs::read(backup).unwrap()).unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn pause_signals_workers_even_when_the_queue_cannot_be_saved() {
+        for method in ["transfer.pause", "transfer.pauseAll"] {
+            let dir = tempfile::tempdir().unwrap();
+            let (manager, id) = fixture(dir.path());
+            manager.update(&id, |task| task.status = "running".into(), true).unwrap();
+            let token = CancellationToken::new();
+            let done = Arc::new(Notify::new());
+            manager.inner.active.lock().unwrap().insert(id.clone(), Active {
+                token: token.clone(), done: done.clone(), kind: "download".into(), is_large_upload: false,
+            });
+            std::fs::rename(&manager.inner.path, dir.path().join("saved-queue.json")).unwrap();
+            std::fs::create_dir(&manager.inner.path).unwrap();
+            let stop = {
+                let manager = manager.clone();
+                let id = id.clone();
+                tokio::spawn(async move { manager.call(method, json!({"id":id})).await })
+            };
+            tokio::time::timeout(std::time::Duration::from_secs(2), token.cancelled()).await.unwrap();
+            assert_eq!(manager.task(&id).unwrap().status, "paused");
+            manager.inner.active.lock().unwrap().remove(&id);
+            done.notify_waiters();
+            assert!(stop.await.unwrap().is_err());
+        }
     }
 
     #[tokio::test]
