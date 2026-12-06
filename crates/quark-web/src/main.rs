@@ -574,7 +574,8 @@ impl State {
                 "auth.status" | "auth.verify" | "auth.quota" | "auth.getUserInfo" | "settings.get"
             ) || method.starts_with("fs.")
                 || method.starts_with("archive.")
-                || method.starts_with("recycle.") =>
+                || method.starts_with("recycle.")
+                || method.starts_with("share.") =>
             {
                 let _guard = self.account.read().await;
                 self.core.call(method, params).await

@@ -24,14 +24,14 @@ pub(crate) fn number(value: &Value, fallback: i64) -> i64 {
         })
         .unwrap_or(fallback)
 }
-fn text(value: &Value) -> String {
+pub(crate) fn text(value: &Value) -> String {
     value
         .as_str()
         .map(str::to_owned)
         .or_else(|| value.as_i64().map(|n| n.to_string()))
         .unwrap_or_default()
 }
-fn truth(value: &Value) -> bool {
+pub(crate) fn truth(value: &Value) -> bool {
     match value {
         Value::Bool(b) => *b,
         Value::Number(n) => n.as_f64().is_some_and(|v| v != 0.0),
@@ -42,14 +42,14 @@ fn truth(value: &Value) -> bool {
         _ => false,
     }
 }
-fn required(value: &Value, label: &str) -> Result<String> {
+pub(crate) fn required(value: &Value, label: &str) -> Result<String> {
     value
         .as_str()
         .filter(|s| !s.trim().is_empty())
         .map(|s| s.trim().to_owned())
         .ok_or_else(|| Error::new("INVALID_ARG", format!("{label}不能为空")))
 }
-fn ids(value: &Value) -> Result<Vec<String>> {
+pub(crate) fn ids(value: &Value) -> Result<Vec<String>> {
     let ids = value
         .as_array()
         .into_iter()
@@ -66,7 +66,7 @@ fn ids(value: &Value) -> Result<Vec<String>> {
         Ok(ids)
     }
 }
-fn list(env: &Value) -> Option<&Vec<Value>> {
+pub(crate) fn list(env: &Value) -> Option<&Vec<Value>> {
     env["data"]["list"]
         .as_array()
         .or_else(|| env["data"].as_array())
@@ -141,7 +141,7 @@ fn accepted(env: &Value) -> Value {
     }
     out
 }
-fn accepted_checked(env: &Value) -> Result<Value> {
+pub(crate) fn accepted_checked(env: &Value) -> Result<Value> {
     if let Some(r) = record(env) {
         let st_num = r["status"]
             .as_i64()

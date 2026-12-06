@@ -291,6 +291,19 @@
       remove: expose('recycle', 'remove')
     },
 
+    /** 网盘外链导入（链接解析、授权校验、目录浏览、转存到网盘）。 */
+    share: {
+      parse: expose('share', 'parse'),
+      token: expose('share', 'token'),
+      detail: expose('share', 'detail'),
+      save: expose('share', 'save')
+    },
+
+    /** 只读本地剪贴板探测（绝不上报或持久化原文）。 */
+    clipboard: {
+      readText: expose('clipboard', 'readText', { silent: true, fallback: { text: '' } })
+    },
+
     transfer: {
       list: expose('transfer', 'list'),
       upload: expose('transfer', 'upload'),
@@ -665,6 +678,7 @@
       serverOptIn: false,
       serverPrompted: true,
       tutorialSeen: true,
+      clipboardShareDetect: true,
       viewMode: 'list',
       sortBy: 'file_type:asc,updated_at:desc'
     };
@@ -1006,6 +1020,62 @@
         },
         recover: function () { return Promise.resolve({ taskId: '', done: true }); },
         remove: function () { return Promise.resolve({ taskId: '', done: true }); }
+      },
+
+      share: {
+        parse: function (p) {
+          var raw = String((p && (p.text || p.url)) || p || '');
+          var m = raw.match(/pan\.quark\.cn\/s\/([A-Za-z0-9_-]{6,64})/);
+          if (!m) return Promise.resolve({ items: [] });
+          var pwd = '';
+          var q = raw.match(/[?&]pwd=([A-Za-z0-9]{4})/);
+          var kw = raw.match(/(?:提取码|访问码|密码|pwd)\s*[:：=]?\s*([A-Za-z0-9]{4})/i);
+          if (q) pwd = q[1];
+          else if (kw) pwd = kw[1];
+          return Promise.resolve({ items: [{ pwdId: m[1], passcode: pwd, url: 'https://pan.quark.cn/s/' + m[1] }] });
+        },
+        token: function (p) {
+          p = p || {};
+          var pwdId = String(p.pwdId || '').trim();
+          if (!pwdId && p.text) {
+            var hit = String(p.text).match(/pan\.quark\.cn\/s\/([A-Za-z0-9_-]{6,64})/);
+            if (hit) pwdId = hit[1];
+          }
+          if (!pwdId) return Promise.reject(mkError('INVALID_ARG', '请输入有效的夸克分享链接'));
+          return Promise.resolve({
+            pwdId: pwdId,
+            url: 'https://pan.quark.cn/s/' + pwdId,
+            stoken: 'mock-stoken-' + pwdId,
+            title: '示例分享资源包',
+            fileNum: 2,
+            expiredType: 1,
+            expiredAt: Date.now() + 86400000 * 7,
+            isOwner: false,
+            author: { nickname: '分享演示用户', avatar: '' }
+          });
+        },
+        detail: function (p) {
+          p = p || {};
+          var pdir = String(p.pdirFid || '0');
+          var list = pdir === 'mock_share_dir'
+            ? [{ fid: 'mock_share_sub_1', name: '子目录演示.txt', dir: false, size: 4096, updatedAt: Date.now(), createdAt: Date.now(), category: 3, ext: 'txt', pdirFid: pdir, shareFidToken: 'tok_sub_1' }]
+            : [
+                { fid: 'mock_share_dir', name: '设计资料', dir: true, size: 0, updatedAt: Date.now(), createdAt: Date.now(), category: 0, ext: '', pdirFid: '0', shareFidToken: 'tok_dir_1' },
+                { fid: 'mock_share_file_1', name: '分享文档.pdf', dir: false, size: 2 * MB, updatedAt: Date.now(), createdAt: Date.now(), category: 3, ext: 'pdf', pdirFid: '0', shareFidToken: 'tok_file_1' }
+              ];
+          return Promise.resolve({ items: list, total: list.length, page: 1, size: 100, hasMore: false, pdirFid: pdir, isOwner: false, share: { title: '示例分享资源包', fileNum: list.length } });
+        },
+        save: function (p) {
+          p = p || {};
+          var target = String(p.toPdirFid || '0');
+          return Promise.resolve(acceptAsync(function () {
+            add('分享转存演示.pdf', false, 2 * MB, target, Date.now(), 3);
+          }));
+        }
+      },
+
+      clipboard: {
+        readText: function () { return Promise.resolve({ text: '' }); }
       },
 
       transfer: {

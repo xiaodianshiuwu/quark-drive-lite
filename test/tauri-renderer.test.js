@@ -431,6 +431,51 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
             ];
             return { list: snapshot(rlist), total: rlist.length, page: 1, size: 50, hasMore: false };
           }
+          case 'clipboard.readText':
+            return { text: String(fixture.clipboardText || '') };
+          case 'share.parse':
+            return { items: [] };
+          case 'share.token': {
+            const id = String(p.pwdId || '');
+            if (!id) throw { code: 'INVALID_ARG', message: '缺少 pwdId' };
+            if (fixture.shareRequirePwd && p.passcode !== fixture.shareRequirePwd) {
+              throw {
+                code: p.passcode ? 'SHARE_BAD_PASSCODE' : 'SHARE_NEED_PASSCODE',
+                message: p.passcode ? '提取码不正确，请重新输入' : '该分享已加密，请输入提取码'
+              };
+            }
+            return {
+              pwdId: id,
+              url: 'https://pan.quark.cn/s/' + id,
+              stoken: 'tok_' + id,
+              title: fixture.shareTitle || '测试外链合集',
+              fileNum: 2,
+              expiredType: 1,
+              expiredAt: 1900000000000,
+              isOwner: false,
+              author: { nickname: '分享测试者', avatar: '' }
+            };
+          }
+          case 'share.detail': {
+            const pdir = String(p.pdirFid || '0');
+            if (pdir === 'share-dir-1') {
+              return {
+                items: [
+                  { fid: 'share-sub-1', name: '手册.md', dir: false, size: 1200, updatedAt: 1763817600000, createdAt: 1763817600000, category: 3, ext: 'md', pdirFid: pdir, shareFidToken: 'sft_sub_1' }
+                ],
+                total: 1, page: 1, size: 100, hasMore: false, pdirFid: pdir, isOwner: false
+              };
+            }
+            return {
+              items: [
+                { fid: 'share-dir-1', name: '教程资料', dir: true, size: 0, updatedAt: 1763817600000, createdAt: 1763817600000, category: 0, ext: '', pdirFid: '0', shareFidToken: 'sft_dir_1' },
+                { fid: 'share-file-1', name: '安装包.zip', dir: false, size: 4096, updatedAt: 1763817600000, createdAt: 1763817600000, category: 5, ext: 'zip', pdirFid: '0', shareFidToken: 'sft_file_1' }
+              ],
+              total: 2, page: 1, size: 100, hasMore: false, pdirFid: '0', isOwner: false
+            };
+          }
+          case 'share.save':
+            return { taskId: 'share-save-task-1', done: true, tqGap: 300 };
           case 'recycle.recover': {
             const ids = new Set(p.recordIds || []);
             if (fixture.recycleItems) fixture.recycleItems = fixture.recycleItems.filter(x => !ids.has(x.recordId));
@@ -1616,5 +1661,77 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
     await evaluate('__fixtureCalls.length=0; window.__hubTestElapsed += 16 * 60 * 1000; window.__hubPollIntervals.values().next().value()');
     await until('__fixtureCalls.some(c=>c.method==="hub.listFeedback")', 'feedback still polls while the update check backs off');
     assert.equal(await evaluate('__fixtureCalls.some(c=>c.method==="hub.checkUpdate")'), false);
+  });
+
+  await t.test('Topbar share import, clipboard auto-detect dedup & toggle, save-to-drive and direct download work end-to-end', async () => {
+    await cdp('Page.navigate', { url: rendererUrl });
+    await until('performance.getEntriesByName("qdl-ui-ready").length > 0 && !QKUI.state.loading', 'boot ready for share test');
+
+    // 1) Topbar button is visible and opens the Share Import modal
+    assert.equal(await evaluate('document.getElementById("btn-share-import").hidden'), false, 'topbar share button visible');
+
+    // 2) Clipboard auto-detect pops prompt once per link+passcode and respects toggle
+    await evaluate('__fixture.clipboardText = "分享给你 https://pan.quark.cn/s/autoClip999 提取码：Q7m2"; QKUI.checkClipboardForShareLink(true);');
+    await until('!!document.querySelector(".share-clip-toast")', 'clipboard prompt appeared');
+    const clipMsg = await evaluate('document.querySelector(".share-clip-toast .toast-msg").textContent');
+    assert.ok(clipMsg.includes('pan.quark.cn/s/autoClip999') && clipMsg.includes('已自动识别提取码'));
+    // Re-checking identical clipboard text does not nag again
+    await click('.share-clip-toast .btn-ghost');
+    await until('!document.querySelector(".share-clip-toast")', 'ignored prompt closed');
+    await evaluate('QKUI.checkClipboardForShareLink(true);');
+    await new Promise(r => setTimeout(r, 120));
+    assert.equal(await evaluate('!!document.querySelector(".share-clip-toast")'), false, 'ignored clipboard link must not re-prompt');
+
+    // Turning clipboardShareDetect off suppresses even new clipboard links
+    await evaluate('QKUI.setView("settings");');
+    await click('#set-clipboard-share-detect [data-clipboard-share-detect="off"]');
+    await until('QKUI.state.settings.clipboardShareDetect === false', 'clipboard detect disabled');
+    await evaluate('__fixture.clipboardText = "https://pan.quark.cn/s/mutedLink777"; QKUI.checkClipboardForShareLink(true);');
+    await new Promise(r => setTimeout(r, 120));
+    assert.equal(await evaluate('!!document.querySelector(".share-clip-toast")'), false, 'disabled toggle prevents prompt');
+    await click('#set-clipboard-share-detect [data-clipboard-share-detect="on"]');
+    await until('QKUI.state.settings.clipboardShareDetect === true', 'clipboard detect re-enabled');
+    await evaluate('QKUI.setView("files"); __fixture.clipboardText = "";');
+
+    // 3) Topbar click -> 41008 passcode prompt -> enter passcode -> browse folder -> direct download (nested relDirs + fidTokens) & save to drive
+    await evaluate('__fixture.shareRequirePwd = "8899"; __fixtureCalls.length = 0;');
+    await click('#btn-share-import');
+    await until('!!document.querySelector(".dlg-share")', 'share modal opened');
+    await evaluate('document.querySelector(".share-link-input").value = "https://pan.quark.cn/s/shareDemo88";');
+    await click('.share-input-row .btn-primary');
+    await until('document.querySelector(".dlg-share .dlg-error").hidden === false && document.querySelector(".dlg-share .dlg-error").textContent.includes("提取码")', 'passcode prompt shown on 41008');
+
+    await evaluate('document.querySelector(".share-pwd-input").value = "8899";');
+    await click('.share-input-row .btn-primary');
+    await until('document.querySelectorAll(".share-row").length === 2', 'share root items rendered');
+
+    // Select both folder (share-dir-1) and file (share-file-1), trigger direct download
+    await click('.share-sel-meta input[type="checkbox"]');
+    await click('.share-footer-actions .btn-primary');
+    await until('__fixtureCalls.some(c => c.method === "transfer.download")', 'direct share download queued');
+    const dlCall = await evaluate('__fixtureCalls.filter(c => c.method === "transfer.download").at(-1).params');
+    assert.equal(dlCall.share.pwdId, 'shareDemo88');
+    assert.equal(dlCall.share.stoken, 'tok_shareDemo88');
+    assert.deepEqual(dlCall.fids, ['share-sub-1', 'share-file-1']);
+    assert.deepEqual(dlCall.fidTokens, ['sft_sub_1', 'sft_file_1']);
+    assert.deepEqual(dlCall.relDirs, [['教程资料'], []]);
+
+    // Open again without passcode restriction and test Save to Drive
+    await evaluate('__fixture.shareRequirePwd = ""; __fixtureCalls.length = 0;');
+    await click('#btn-share-import');
+    await until('!!document.querySelector(".dlg-share")', 'share modal reopened for save-to-drive');
+    await evaluate('document.querySelector(".share-link-input").value = "https://pan.quark.cn/s/saveDemo99";');
+    await click('.share-input-row .btn-primary');
+    await until('document.querySelectorAll(".share-row").length === 2', 'share items loaded');
+    await click('.share-sel-meta input[type="checkbox"]');
+    // Click Save to Drive -> opens dir picker -> confirm saving
+    await click('.share-footer-actions button:nth-child(2)');
+    await until('!!document.querySelector(".dlg-picker")', 'folder picker opened for share save');
+    await click('.dlg-picker .dlg-foot .btn-primary');
+    await until('__fixtureCalls.some(c => c.method === "share.save")', 'share.save submitted');
+    const saveCall = await evaluate('__fixtureCalls.filter(c => c.method === "share.save").at(-1).params');
+    assert.equal(saveCall.pwdId, 'saveDemo99');
+    assert.deepEqual(saveCall.fidList, ['share-dir-1', 'share-file-1']);
+    assert.deepEqual(saveCall.fidTokenList, ['sft_dir_1', 'sft_file_1']);
   });
 });

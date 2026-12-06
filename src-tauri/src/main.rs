@@ -212,6 +212,98 @@ async fn qk_call(
     result
 }
 
+#[cfg(target_os = "macos")]
+fn read_clipboard_text_native() -> String {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    let Ok(mut child) = Command::new("/usr/bin/pbpaste")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return String::new();
+    };
+    let mut buf = Vec::new();
+    if let Some(stdout) = child.stdout.take() {
+        let _ = stdout.take(16 * 1024).read_to_end(&mut buf);
+    }
+    let _ = child.wait();
+    String::from_utf8_lossy(&buf).chars().take(4096).collect()
+}
+
+#[cfg(target_os = "windows")]
+fn read_clipboard_text_native() -> String {
+    const CF_UNICODETEXT: u32 = 13;
+    const MAX_WCHARS: usize = 8192;
+    extern "system" {
+        fn OpenClipboard(hwnd_new_owner: *mut std::ffi::c_void) -> i32;
+        fn CloseClipboard() -> i32;
+        fn GetClipboardData(format: u32) -> *mut std::ffi::c_void;
+        fn GlobalLock(hmem: *mut std::ffi::c_void) -> *const u16;
+        fn GlobalUnlock(hmem: *mut std::ffi::c_void) -> i32;
+    }
+    struct ClipboardGuard;
+    impl Drop for ClipboardGuard {
+        fn drop(&mut self) {
+            unsafe {
+                CloseClipboard();
+            }
+        }
+    }
+    unsafe {
+        if OpenClipboard(std::ptr::null_mut()) == 0 {
+            return String::new();
+        }
+        let _guard = ClipboardGuard;
+        let handle = GetClipboardData(CF_UNICODETEXT);
+        if handle.is_null() {
+            return String::new();
+        }
+        let ptr = GlobalLock(handle);
+        if ptr.is_null() {
+            return String::new();
+        }
+        let mut len = 0usize;
+        while len < MAX_WCHARS && *ptr.add(len) != 0 {
+            len += 1;
+        }
+        let slice = std::slice::from_raw_parts(ptr, len);
+        let text = String::from_utf16_lossy(slice).chars().take(4096).collect();
+        GlobalUnlock(handle);
+        text
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+fn read_clipboard_text_native() -> String {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    let try_cmd = |bin: &str, args: &[&str]| -> Option<String> {
+        let mut child = Command::new(bin)
+            .args(args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()?;
+        let mut buf = Vec::new();
+        if let Some(stdout) = child.stdout.take() {
+            let _ = stdout.take(16 * 1024).read_to_end(&mut buf);
+        }
+        let status = child.wait().ok()?;
+        status
+            .success()
+            .then(|| String::from_utf8_lossy(&buf).chars().take(4096).collect())
+    };
+    if std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty()) {
+        if let Some(text) = try_cmd("wl-paste", &["--no-newline", "--type", "text/plain"]) {
+            return text;
+        }
+    }
+    try_cmd("xclip", &["-o", "-selection", "clipboard"])
+        .or_else(|| try_cmd("xsel", &["-ob"]))
+        .unwrap_or_default()
+}
+
 async fn qk_call_inner(
     window: &tauri::WebviewWindow,
     app: &tauri::AppHandle,
@@ -222,6 +314,17 @@ async fn qk_call_inner(
     if method == "app.quit" {
         app.exit(0);
         return Ok(Value::Null);
+    }
+    if method == "clipboard.readText" {
+        let text = tokio::time::timeout(
+            Duration::from_millis(600),
+            tokio::task::spawn_blocking(read_clipboard_text_native),
+        )
+        .await
+        .ok()
+        .and_then(|res| res.ok())
+        .unwrap_or_default();
+        return Ok(json!({ "text": text }));
     }
     if method == "app.openView" {
         if let Some(main_win) = app.get_webview_window("main") {

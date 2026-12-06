@@ -45,6 +45,7 @@ pub fn record_rpc(
     result: &Result<Value>,
 ) {
     if method.starts_with("dialog.")
+        || method == "clipboard.readText"
         || matches!(
             method,
             "hub.recordEvent" | "hub.sendTelemetry" | "hub.flushTelemetry"
@@ -80,7 +81,7 @@ pub fn record_rpc(
             );
         }
         Ok(_)
-            if duration >= 3000
+            if duration >= slow_call_threshold_ms(background)
                 && !matches!(
                     method,
                     "auth.login"
@@ -106,8 +107,26 @@ pub fn record_rpc(
     }
 }
 
+fn slow_call_threshold_ms(background: bool) -> u64 {
+    if background { 8000 } else { 3000 }
+}
+
 fn rpc_error_level(method: &str, background: bool, error: &crate::Error) -> &'static str {
     if (method == "auth.login" && error.code == "TIMEOUT")
+        || (method == "app.scheduleProfileMove" && error.code == "PROFILE_LOCATION")
+        || (method.starts_with("share.")
+            && matches!(
+                error.code.as_str(),
+                "SHARE_NEED_PASSCODE"
+                    | "SHARE_BAD_PASSCODE"
+                    | "SHARE_NOT_FOUND"
+                    | "SHARE_ILLEGAL"
+                    | "SHARE_EXPIRED"
+                    | "SHARE_AUDITING"
+                    | "SHARE_READER_LIMIT"
+                    | "SHARE_FORBIDDEN"
+                    | "SHARE_DIRECT_FORBIDDEN"
+            ))
         || (background
             && error.code == "TIMEOUT"
             && matches!(
@@ -159,6 +178,8 @@ pub fn cloud_category(category: &str) -> &'static str {
         "backup" => "backup",
         "archive" => "archive",
         "recycle" => "recycle",
+        "share" => "share",
+        "clipboard" => "ui",
         "agent" => "agent",
         "chat" => "chat",
         "dialog" => "dialog",
@@ -291,6 +312,11 @@ fn known_method(value: &str) -> bool {
             | "recycle.list"
             | "recycle.recover"
             | "recycle.remove"
+            | "share.parse"
+            | "share.token"
+            | "share.detail"
+            | "share.save"
+            | "clipboard.readText"
             | "settings.get"
             | "settings.set"
             | "transfer.list"
@@ -390,5 +416,11 @@ mod tests {
             assert_eq!(rpc_error_level(method, false, &auth_timeout), "error", "{method}");
         }
         assert_eq!(rpc_error_level("fs.list", true, &auth_timeout), "error");
+        let loc_err = crate::Error::new("PROFILE_LOCATION", "bad dir");
+        assert_eq!(rpc_error_level("app.scheduleProfileMove", false, &loc_err), "warn");
+        let share_pwd = crate::Error::new("SHARE_NEED_PASSCODE", "need pwd");
+        assert_eq!(rpc_error_level("share.token", false, &share_pwd), "warn");
+        assert_eq!(slow_call_threshold_ms(false), 3000);
+        assert_eq!(slow_call_threshold_ms(true), 8000);
     }
 }

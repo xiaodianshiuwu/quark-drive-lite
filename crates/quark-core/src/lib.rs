@@ -4,6 +4,7 @@ mod files;
 pub mod hot_ui;
 pub mod hub;
 mod session;
+mod share;
 mod store;
 pub mod tuning;
 
@@ -465,7 +466,7 @@ impl Core {
         }
     }
 
-    async fn fetch_avatar(&self, url: Url, timeout: Duration) -> Option<String> {
+    pub(crate) async fn fetch_avatar(&self, url: Url, timeout: Duration) -> Option<String> {
         // The client has no cookie jar and does not follow redirects.
         let mut response = self
             .inner
@@ -697,6 +698,7 @@ impl Core {
             {
                 self.files_call(method, params).await
             }
+            _ if method.starts_with("share.") => self.share_call(method, params).await,
             _ => Err(Error::new("INVALID_ARG", "未知核心方法")),
         }
     }
@@ -939,6 +941,29 @@ fn envelope_error(http_status: u16, env: &Value) -> Option<Error> {
         ("RATE_LIMIT", "同时进行的云解压任务数已达上限，请稍后再试")
     } else if biz == 32020 {
         ("FORBIDDEN", "当前账号免费云解压次数已用完（需会员权益）")
+    } else if biz == 41006 || biz == 41009 {
+        ("SHARE_NOT_FOUND", "分享链接不存在或已被删除")
+    } else if biz == 41007 {
+        ("SHARE_BAD_PASSCODE", "提取码不正确，请重新输入")
+    } else if biz == 41008 {
+        ("SHARE_NEED_PASSCODE", "该分享已加密，请输入提取码")
+    } else if biz == 41010 || biz == 41026 || biz == 41028 {
+        ("SHARE_ILLEGAL", "该分享内容违规，无法访问")
+    } else if biz == 41011 || biz == 41012 || biz == 41019 {
+        ("SHARE_EXPIRED", "分享链接已失效或被取消")
+    } else if biz == 41016 {
+        ("SHARE_STOKEN_EXPIRED", "分享访问凭证已过期，请重新解析")
+    } else if biz == 41022 || biz == 41023 {
+        ("SHARE_AUDITING", "该分享正在审核中，请稍后再试")
+    } else if biz == 41029 || biz == 41030 || biz == 41031 {
+        ("SHARE_FORBIDDEN", "当前分享受限，无法访问或保存")
+    } else if biz == 45058 {
+        ("SHARE_READER_LIMIT", "该私密分享已达访问人数上限")
+    } else if biz == 41060 {
+        (
+            "SHARE_DIRECT_FORBIDDEN",
+            "该分享不支持免转存直接下载，请先保存到网盘后再下载",
+        )
     } else if biz == 31001 || http_status == 401 || status == 401 {
         ("NEED_LOGIN", "登录状态已失效，请重新登录")
     } else if biz == 31002 || http_status == 403 || status == 403 {

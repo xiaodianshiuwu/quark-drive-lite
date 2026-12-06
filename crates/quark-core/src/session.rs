@@ -367,6 +367,7 @@ pub(crate) fn settings(doc: &Value) -> Value {
             "announcementTargeting":false,
             "serverPrompted":false,
             "tutorialSeen":false,
+            "clipboardShareDetect":true,
             "viewMode":"list",
             "sortBy":"file_type:asc,updated_at:desc"
         }),
@@ -443,6 +444,9 @@ pub(crate) fn merge_settings(mut base: Value, patch: Value) -> Value {
     }
     if let Some(tut) = p.get("tutorialSeen").and_then(Value::as_bool) {
         base["tutorialSeen"] = json!(tut);
+    }
+    if let Some(detect) = p.get("clipboardShareDetect").and_then(Value::as_bool) {
+        base["clipboardShareDetect"] = json!(detect);
     }
     if let Some(view_mode) = p
         .get("viewMode")

@@ -17,6 +17,11 @@ on:
       validated_beta:
         description: 'Version-matched Beta tag already validated for a stable release'
         required: false
+      allow_direct_stable:
+        description: 'Allow direct stable release without a separate prior Beta tag (keeps full CI/audit gates)'
+        type: boolean
+        required: false
+        default: false
       min_version:
         description: 'Optional minimum client version (omit to keep updates optional)'
         required: false
@@ -77,7 +82,7 @@ jobs:
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
 
       - name: Verify stable promotion comes from its tested Beta
-        if: steps.tag.outputs.channel == 'stable'
+        if: steps.tag.outputs.channel == 'stable' && inputs.allow_direct_stable != true
         env:
           TAG_NAME: ${{ steps.tag.outputs.name }}
           VALIDATED_BETA: ${{ inputs.validated_beta }}
@@ -649,6 +654,7 @@ jobs:
         env:
           CHANNEL: ${{ needs.release-source.outputs.channel }}
           VALIDATED_BETA: ${{ inputs.validated_beta }}
+          ALLOW_DIRECT_STABLE: ${{ inputs.allow_direct_stable }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           shopt -s nullglob
@@ -664,7 +670,7 @@ jobs:
           fi
           for receipt in "${receipts[@]}"; do cmp -s "$receipt" BUILD_INPUTS.sha256 || exit 1; done
           rm -- "${receipts[@]}"
-          if [[ "$CHANNEL" == stable ]]; then
+          if [[ "$CHANNEL" == stable && "$ALLOW_DIRECT_STABLE" != "true" ]]; then
             gh release download "$VALIDATED_BETA" --pattern BUILD_INPUTS.sha256 --output beta-inputs.sha256
             if ! cmp -s beta-inputs.sha256 BUILD_INPUTS.sha256; then
               echo 'The official engine or overlay changed since the validated Beta.'
@@ -727,12 +733,12 @@ jobs:
           ].join('\n');
 
           const badgeLine = isBeta
-            ? `> 🧪 **Beta 预发布** · 构建日期：\`${today}\` · 提前体验最新传输与体验优化`
-            : `> 🚀 **正式版发布** · 构建日期：\`${today}\` · 全平台 16 项自动化校验通过`;
+            ? `> 🧪 **Beta 预发布** · 构建日期：\`${today}\` · 提前体验最新传输与体验打磨`
+            : `> 🚀 **正式版发布** · 构建日期：\`${today}\` · 全平台 16 项自动化校验通过 · **Ed25519 + SHA-256 双重验签**`;
 
           const telemetryLine = isBeta
-            ? '- **Beta 遥测说明**：官方 Beta 固定启用脱敏运行、错误与传输性能诊断（应用内不可关闭），不包含文件内容、文件名、本地路径、文件 ID、直链、Cookie、Token、账号标识或客户端 IP 字段。'
-            : '- **正式版隐私承诺**：作者服务器连接默认完全关闭；仅在你手动开启后用于检查更新、公告与脱敏诊断，随时可一键关闭，且绝不采集任何文件内容、路径或账号凭据。';
+            ? '- **Beta 遥测说明**：官方 Beta 固定启用脱敏运行、错误与传输性能诊断（应用内不可关闭），绝不包含文件内容、文件名、本地路径、文件 ID、直链、Cookie、Token、提取码、账号标识或客户端 IP。'
+            : '- **正式版隐私承诺**：剪贴板检测仅在本地执行；作者服务器连接默认完全关闭，仅在你手动开启后用于更新、公告、反馈与脱敏诊断，绝不采集任何文件内容、路径或账号凭据。';
 
           const releaseBody = [
             `## ✨ 夸克网盘极简版 v${ver} · ${tier}`,
@@ -743,15 +749,16 @@ jobs:
             '',
             '---',
             '',
-            '### 📦 全平台下载与安装',
+            '### 📦 全平台安装包矩阵',
             '',
             table,
             '',
-            '### 🧭 升级与使用指引',
+            '### 🧭 升级提示与实用指引',
             '',
             isBeta
               ? '- **升级建议**：正式版用户可继续使用当前稳定版本；如需抢先体验，请先完全退出旧版客户端再启动 Beta，或直接在已开启更新服务的 Beta 端内一键升级。'
-              : '- **跨平台升级**：Windows / macOS / Linux 已启用更新服务的用户可直接应用内 **Ed25519 验签一键升级**；从 `v1.3.6` 及更早版本覆盖升级前，请先从托盘 / `⌘Q` 完全退出旧进程。',
+              : '- **应用内无感升级**：`v1.3.7+` 已启用更新服务的桌面用户可直接在应用内通过 **Ed25519 验签**一键升级重启（覆盖旧版前如提示文件占用，请先从托盘 / `⌘Q` 完全退出旧进程）。',
+            '- **Linux 无桌面 Web**：服务器 / NAS 下载对应 `-Web.tar.gz`，解压后执行 `./quark-web` 即可在浏览器使用包含外链导入与高速直下在内的全部核心能力。',
             '- **交流与反馈（自愿加入）**：QQ 群 **`1054152586`**（夸克网盘项目交流群），也可直接在应用内「反馈」页或 GitHub Issues 留言。',
             '- **macOS 首次启动**：未签名预编译包若提示「无法验证开发者」，拖入「应用程序」后执行一次即可：',
             '  ```sh',
@@ -761,7 +768,7 @@ jobs:
             '<details>',
             '<summary>🔐 完整性校验、开源授权与隐私说明（点击展开）</summary>',
             '',
-            `- **安装包校验**：所有发行资产均随附 \`SHA256SUMS.txt\`（\`sha256sum -c SHA256SUMS.txt\`）；应用内一键更新执行 **Ed25519 数字签名 + SHA-256** 双重校验。`,
+            `- **SHA-256 校验**：全部发行包随附 \`SHA256SUMS.txt\`（可执行 \`sha256sum -c SHA256SUMS.txt\` 核对）。`,
             `- **授权边界**：官方预编译完整发行版包含 AGPL-3.0-only 公开主体、专有高速传输引擎与可选官方在线组件，遵循 [\`docs/OFFICIAL_RELEASE_EULA.md\`](https://github.com/xiaodianshiuwu/quark-drive-lite/blob/main/docs/OFFICIAL_RELEASE_EULA.md)（非纯开源软件）；源码开源范围与核心引擎申请见 [\`LICENSING.md\`](https://github.com/xiaodianshiuwu/quark-drive-lite/blob/main/LICENSING.md)。`,
             telemetryLine,
             '',

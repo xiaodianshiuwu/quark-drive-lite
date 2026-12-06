@@ -39,7 +39,7 @@
   var platform = /Mac/i.test(global.navigator.platform) ? 'darwin' :
     (/Win/i.test(global.navigator.platform) ? 'win32' : 'linux');
   var api = {
-    auth: {}, fs: {}, archive: {}, recycle: {}, transfer: {}, dialog: {}, settings: {},
+    auth: {}, fs: {}, archive: {}, recycle: {}, share: {}, clipboard: {}, transfer: {}, dialog: {}, settings: {},
     agent: {}, chat: {}, hub: {},
     platform: platform, runtime: web ? 'web' : 'tauri',
     app: {
@@ -71,6 +71,8 @@
   ['preview', 'unarchive'].forEach(function (name) { api.archive[name] = method('archive.' + name); });
   api.archive.queryTask = method('archive.queryTask', 'taskId');
   ['list', 'recover', 'remove'].forEach(function (name) { api.recycle[name] = method('recycle.' + name); });
+  ['parse', 'token', 'detail', 'save'].forEach(function (name) { api.share[name] = method('share.' + name); });
+  api.clipboard.readText = method('clipboard.readText');
   ['list', 'sync', 'activity', 'upload', 'download'].forEach(function (name) { api.transfer[name] = method('transfer.' + name); });
   ['pause', 'resume', 'retry', 'cancel', 'openItem'].forEach(function (name) {
     api.transfer[name] = method('transfer.' + name, 'id');

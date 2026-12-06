@@ -578,6 +578,16 @@ impl RunTelemetry {
     }
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ShareDownloadContext {
+    pub pwd_id: String,
+    pub stoken: String,
+    pub share_fid_token: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passcode: Option<String>,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Task {
@@ -612,6 +622,8 @@ pub(crate) struct Task {
     pub account_key: Option<String>,
     #[serde(default)]
     pub rate_limit_bps: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub share_context: Option<ShareDownloadContext>,
     #[serde(skip)]
     pub sample: Option<(std::time::Instant, u64)>,
     #[serde(skip)]
@@ -1971,6 +1983,7 @@ impl TransferManager {
                                     t.transferred = t.size;
                                     t.eta = 0;
                                     t.checkpoint = compact_completed_checkpoint(&t.kind, &t.checkpoint);
+                                    t.share_context = None;
                                     outcome_opt = Some(("done", None));
                                 }
                             }
@@ -2177,6 +2190,7 @@ impl TransferManager {
                             checkpoint: json!({}),
                             account_key: Some(account_key.clone()),
                             rate_limit_bps: rate_limit,
+                            share_context: None,
                             sample: None,
                             view_revision: 0,
                             persistence_warning: false,
@@ -2257,11 +2271,52 @@ impl TransferManager {
                         }
                     }
                 } else {
+                    let share_base = if let Some(share) = params.get("share").and_then(Value::as_object) {
+                        let pwd_id = share
+                            .get("pwdId")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .ok_or_else(|| err("INVALID_ARG", "缺少分享 pwdId"))?
+                            .to_owned();
+                        let stoken = share
+                            .get("stoken")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .ok_or_else(|| err("INVALID_ARG", "缺少分享访问凭证 stoken"))?
+                            .to_owned();
+                        let passcode = share
+                            .get("passcode")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned);
+                        Some((pwd_id, stoken, passcode))
+                    } else {
+                        None
+                    };
                     for (index, item) in items.iter().enumerate() {
                         let value = item
                             .as_str()
                             .filter(|s| !s.is_empty())
                             .ok_or_else(|| err("INVALID_ARG", "文件参数无效"))?;
+                        let share_context = if let Some((pwd_id, stoken, passcode)) = &share_base {
+                            let share_fid_token = params["fidTokens"][index]
+                                .as_str()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .ok_or_else(|| err("INVALID_ARG", "缺少分享文件凭证，请刷新分享列表后重试"))?
+                                .to_owned();
+                            Some(ShareDownloadContext {
+                                pwd_id: pwd_id.clone(),
+                                stoken: stoken.clone(),
+                                share_fid_token,
+                                passcode: passcode.clone(),
+                            })
+                        } else {
+                            None
+                        };
                         let ts = now();
                         let id = Uuid::new_v4().to_string();
                         let base_local_dir = params["localDir"]
@@ -2300,11 +2355,12 @@ impl TransferManager {
                         };
                         let name =
                             crate::protocol::safe_name(params["names"][index].as_str().unwrap_or(value));
+                        let seeded_size = params["sizes"][index].as_u64().unwrap_or(0);
                         additions.push(Task {
                             id,
                             kind: "download".into(),
                             name,
-                            size: 0,
+                            size: seeded_size,
                             transferred: 0,
                             status: "pending".into(),
                             attempts: 0,
@@ -2321,6 +2377,7 @@ impl TransferManager {
                             checkpoint: json!({}),
                             account_key: Some(account_key.clone()),
                             rate_limit_bps: rate_limit,
+                            share_context,
                             sample: None,
                             view_revision: 0,
                             persistence_warning: false,
@@ -2494,6 +2551,7 @@ impl TransferManager {
                     t.status = if cancel { "canceled" } else { "paused" }.into();
                     if cancel {
                         t.checkpoint = json!({});
+                        t.share_context = None;
                     }
                     t.speed = 0;
                     t.eta = -1;
@@ -3058,6 +3116,7 @@ mod tests {
             checkpoint: cp,
             account_key: account.clone(),
             rate_limit_bps: 0,
+            share_context: None,
             sample: None,
             view_revision: 0,
             persistence_warning: false,
@@ -3133,6 +3192,7 @@ mod tests {
             checkpoint: json!({}),
             account_key: account.clone(),
             rate_limit_bps: 0,
+            share_context: None,
             sample: None,
             view_revision: 0,
             persistence_warning: false,
@@ -3591,5 +3651,52 @@ mod tests {
         assert_eq!(small_upload_concurrency_limit(2), 6);
         assert_eq!(small_upload_concurrency_limit(4), 12);
         assert_eq!(small_upload_concurrency_limit(6), 16);
+    }
+
+    #[tokio::test]
+    async fn share_download_enqueues_context_and_public_task_redacts_secrets() {
+        let temp = tempfile::tempdir().unwrap();
+        let core = Core::open_no_proxy(temp.path().join("profile")).unwrap();
+        core.replace_cookies(json!([{"name":"fixture","value":"synthetic","domain":"quark.cn"}]))
+            .unwrap();
+        let manager = TransferManager::open(core).unwrap();
+        let dl_dir = temp.path().join("downloads");
+        std::fs::create_dir_all(&dl_dir).unwrap();
+
+        let ids_val = manager
+            .call(
+                "transfer.download",
+                json!({
+                    "fids": ["share-fid-1"],
+                    "names": ["demo.pdf"],
+                    "sizes": [2048],
+                    "relDirs": [["Docs", "2026"]],
+                    "localDir": dl_dir.to_string_lossy(),
+                    "fidTokens": ["fid-tok-secret"],
+                    "share": {
+                        "pwdId": "sharePwd123",
+                        "stoken": "secret-stoken",
+                        "passcode": "abcd"
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+        let id = ids_val[0].as_str().unwrap().to_owned();
+        let internal = manager.task(&id).unwrap();
+        assert_eq!(internal.size, 2048);
+        let sc = internal.share_context.expect("share_context persisted internally");
+        assert_eq!(sc.pwd_id, "sharePwd123");
+        assert_eq!(sc.stoken, "secret-stoken");
+        assert_eq!(sc.share_fid_token, "fid-tok-secret");
+        assert_eq!(sc.passcode.as_deref(), Some("abcd"));
+
+        let public_serialized = manager.snapshot().to_string();
+        assert!(!public_serialized.contains("secret-stoken"));
+        assert!(!public_serialized.contains("fid-tok-secret"));
+        assert!(!public_serialized.contains("shareContext"));
+
+        manager.call("transfer.cancel", json!({"id": id})).await.unwrap();
+        assert!(manager.task(&id).unwrap().share_context.is_none());
     }
 }

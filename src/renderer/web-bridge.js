@@ -179,6 +179,15 @@
     if (channel !== 'qk_call') throw { code: 'UNAVAILABLE', message: 'Web 端不支持这个操作' };
     var method = message.method;
     var params = message.params || {};
+    if (method === 'clipboard.readText') {
+      try {
+        if (navigator.clipboard && typeof navigator.clipboard.readText === 'function') {
+          var clipText = await navigator.clipboard.readText();
+          return { text: String(clipText || '').slice(0, 4096) };
+        }
+      } catch (_) {}
+      return { text: '' };
+    }
     if (method === 'auth.login') {
       return await secret('登录夸克', '输入你自己的夸克登录 Cookie 或 Cookie JSON，服务端会校验后保存。', function (cookie) {
         return rpc(method, { cookie: cookie });

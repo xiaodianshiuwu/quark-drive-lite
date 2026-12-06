@@ -128,6 +128,11 @@
           <svg viewBox="0 0 24 24" class="ic" aria-hidden="true"><use href="#i-refresh"></use></svg>
         </button>
 
+        <button type="button" class="btn" id="btn-share-import" title="导入夸克分享链接（⌘⇧V / Ctrl+Shift+V）">
+          <svg viewBox="0 0 24 24" class="ic" aria-hidden="true"><use href="#i-link"></use></svg>
+          <span class="btn-label">导入外链</span>
+        </button>
+
         <button type="button" class="btn" id="btn-mkdir" title="在当前目录新建文件夹">
           <svg viewBox="0 0 24 24" class="ic" aria-hidden="true"><use href="#i-folder-plus"></use></svg>
           <span class="btn-label">新建文件夹</span>
@@ -469,6 +474,19 @@
             <div class="segmented" id="set-theme" role="radiogroup" aria-label="主题">
               <button type="button" class="seg" data-theme="light" role="radio" aria-checked="false">浅色</button>
               <button type="button" class="seg" data-theme="dark" role="radio" aria-checked="false">深色</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="setrow">
+          <div class="setlabel">
+            <div class="setname">剪贴板分享链接自动识别</div>
+            <div class="sethint">默认开启。切换回窗口时仅在本地检测剪贴板中的夸克分享链接并弹出快捷导入提示，绝不上传剪贴板内容。</div>
+          </div>
+          <div class="setcontrol">
+            <div class="segmented" id="set-clipboard-share-detect" role="radiogroup" aria-label="剪贴板分享链接自动识别">
+              <button type="button" class="seg" data-clipboard-share-detect="off" role="radio" aria-checked="false">关闭</button>
+              <button type="button" class="seg active" data-clipboard-share-detect="on" role="radio" aria-checked="true">开启</button>
             </div>
           </div>
         </div>
@@ -1001,6 +1019,7 @@
   <symbol id="i-chat" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4.5c4.7 0 8.5 3.1 8.5 7s-3.8 7-8.5 7c-.9 0-1.8-.11-2.6-.32a10.2 10.2 0 0 1-4.06 1.28.6.6 0 0 1-.6-.86c.4-.86.66-1.7.72-2.45C3.9 15.24 3.5 13.44 3.5 11.5c0-3.9 3.8-7 8.5-7z"/><path d="M8.5 10.5h7M8.5 13.5h4.5"/></symbol>
   <symbol id="i-feedback" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M4.5 5.8A2.3 2.3 0 0 1 6.8 3.5h10.4a2.3 2.3 0 0 1 2.3 2.3v8.4a2.3 2.3 0 0 1-2.3 2.3H11l-4.2 3.5v-3.5H6.8a2.3 2.3 0 0 1-2.3-2.3z"/><path d="M8.5 8.5h7M8.5 12h4.8"/></symbol>
   <symbol id="i-shield" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3.5 5 6.4v5.3c0 4.5 3 8.1 7 9.3 4-1.2 7-4.8 7-9.3V6.4z"/><path d="M9.2 12.2 11.2 14.2 15.2 9.8"/></symbol>
+  <symbol id="i-link" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M10 13a5 5 0 0 0 7.07 0l2.12-2.12a5 5 0 0 0-7.07-7.07L10.9 5.03"/><path d="M14 11a5 5 0 0 0-7.07 0L4.81 13.12a5 5 0 0 0 7.07 7.07l1.21-1.21"/></symbol>
   <symbol id="i-link-off" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M9.5 14.5 6.8 17.2a3.6 3.6 0 1 1-5-5l2.7-2.7"/><path d="M14.5 9.5l2.7-2.7a3.6 3.6 0 1 1 5 5l-2.7 2.7"/><path d="M4 4l16 16"/></symbol>
   <symbol id="i-restore" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4.5 10.5V5.5h5"/><path d="M5 10a7.5 7.5 0 1 1 1.7 8.4"/></symbol>
   <symbol id="i-history" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8"/><path d="M12 8v4.2l2.8 1.6"/></symbol>

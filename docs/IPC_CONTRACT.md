@@ -125,7 +125,7 @@ interface Settings { downloadDir: string; uploadConcurrency: number; downloadCon
 |---|---|---|
 | `list()` | `() => Promise<TransferTask[]>` | 当前全部传输任务快照 |
 | `upload(p)` | `({ localPaths: string[], pdirFid: string }) => Promise<string[]>` | 入队上传，返回任务 id 数组 |
-| `download(p)` | `({ fids: string[], localDir: string }) => Promise<string[]>` | 入队下载，返回任务 id 数组 |
+| `download(p)` | `({ fids: string[], localDir: string, names?: string[], sizes?: number[], relDirs?: (string \| string[])[], share?: { pwdId: string, stoken: string, passcode?: string }, fidTokens?: string[] }) => Promise<string[]>` | 入队下载（支持直连分享外链免转存下载；`share_context` 仅存于后端队列且完成/取消即清除），返回任务 id 数组 |
 | `pause(id)` | `(id: string) => Promise<void>` | 暂停并等待旧执行器退出 |
 | `resume(id)` | `(id: string) => Promise<void>` | 当前进程内继续，下载续用临时文件、上传续用已完成分片 |
 | `retry(id)` | `(id: string) => Promise<void>` | 失败重试 |
@@ -212,6 +212,16 @@ interface Settings { downloadDir: string; uploadConcurrency: number; downloadCon
 | `hub.logPreview` | `{}` | 返回内存环形缓冲区中的脱敏日志供用户发送前预览（纯本地读取） |
 
 正式版关闭连接时，上述网络命令均在 Rust 后端返回 `OPT_IN_REQUIRED`。官方 Beta 的连接和脱敏遥测固定开启，关闭请求返回 `BETA_TELEMETRY_REQUIRED`，正式版中保存的选择继续适用。
+
+## 网盘外链导入与本地剪贴板探测（`window.qk.share` / `window.qk.clipboard`，1.4.0 新增）
+
+| 命令 | 参数 | 说明 |
+|---|---|---|
+| `share.parse` | `{ text }` | 纯本地拆解分享文案中的所有 `pan.quark.cn/s/<pwdId>` 及提取码（不发起网络请求） |
+| `share.token` | `{ pwdId, passcode? }`（或 `{ text, passcode? }`） | 校验提取码换取 `stoken`，返回分享标题、数量、过期信息与分享者头像/昵称 |
+| `share.detail` | `{ pwdId, stoken, pdirFid?, page?, size?, sort? }` | 分页浏览分享目录并提取每条项目的 `shareFidToken` |
+| `share.save` | `{ pwdId, stoken, pdirFid, toPdirFid, fidList, fidTokenList }`（或 `{ saveAll: true, pdirFidToken, excludeFids }`） | 提交异步转存任务并返回 `{ taskId, done, tqGap }` |
+| `clipboard.readText` | `{}` | 只读获取本机剪贴板前 4 KiB 纯文本；严禁上报或持久化原文，支持在 `settings` 通过 `clipboardShareDetect` 关闭 |
 
 ### Agent 写操作结果语义
 

@@ -75,6 +75,7 @@
       announcementTargeting: false,
       serverPrompted: false,
       tutorialSeen: false,
+      clipboardShareDetect: true,
       viewMode: 'list',
       sortBy: DEFAULT_SORT
     },
@@ -564,6 +565,24 @@
     }
     if (code === 'CHECKPOINT_VERSION') {
       return '旧版断点记录不兼容，请取消该任务后重新下载（原文件已保留）';
+    }
+    if (code === 'SHARE_NEED_PASSCODE') {
+      return '该分享已加密，请输入提取码';
+    }
+    if (code === 'SHARE_BAD_PASSCODE') {
+      return '提取码不正确，请核对后重新输入';
+    }
+    if (code === 'SHARE_NOT_FOUND' || code === 'SHARE_EXPIRED') {
+      return rawMsg || '该分享链接不存在或已失效';
+    }
+    if (code === 'SHARE_ILLEGAL' || code === 'SHARE_AUDITING' || code === 'SHARE_FORBIDDEN' || code === 'SHARE_READER_LIMIT') {
+      return rawMsg || '当前分享暂不支持访问或转存';
+    }
+    if (code === 'SHARE_STOKEN_EXPIRED') {
+      return '分享访问凭证已过期，请点击重新解析';
+    }
+    if (code === 'SHARE_DIRECT_FORBIDDEN') {
+      return '该分享限制免转存直接下载，请点击「保存到网盘…」后再下载';
     }
     if (code === 'COMMIT_UNCERTAIN') {
       return '上次上传结果未确认，请先检查云盘目录是否已有该文件，再决定是否重新上传';
@@ -4484,6 +4503,744 @@
     });
   }
 
+  function extractQuarkShareLinks(rawText) {
+    var text = String(rawText || '').slice(0, 16384);
+    var re = /pan\.quark\.cn\/s\/([A-Za-z0-9_-]{6,64})/gi;
+    var hits = [];
+    var m;
+    while ((m = re.exec(text)) !== null) {
+      hits.push({ start: m.index, end: m.index + m[0].length, pwdId: m[1] });
+    }
+    var byId = Object.create(null);
+    var out = [];
+    var pickPwdFromQuery = function (tail) {
+      var seg = tail.split(/[\s"'()>\]]|[，。！]/)[0] || '';
+      var qm = seg.match(/[?&]pwd=([A-Za-z0-9]{4})(?![A-Za-z0-9])/i);
+      return qm ? qm[1] : '';
+    };
+    var pickPwdFromText = function (slice) {
+      var km = String(slice || '').match(/(?:提取码|访问码|密码|pwd|码)[\s:：=为是【\[（(]*([A-Za-z0-9]{4})(?![A-Za-z0-9])/i);
+      return km ? km[1] : '';
+    };
+    for (var i = 0; i < hits.length; i++) {
+      var h0 = hits[i];
+      var nextStart = (i + 1 < hits.length) ? hits[i + 1].start : text.length;
+      var tail = text.slice(h0.end);
+      var afterSlice = text.slice(h0.end, Math.min(nextStart, h0.end + 160));
+      var passcode = pickPwdFromQuery(tail) || pickPwdFromText(afterSlice);
+      if (!passcode && hits.length === 1 && h0.start > 0) {
+        passcode = pickPwdFromText(text.slice(Math.max(0, h0.start - 64), h0.start));
+      }
+      var key = h0.pwdId;
+      if (byId[key]) {
+        if (!byId[key].passcode && passcode) byId[key].passcode = passcode;
+        continue;
+      }
+      var entry = {
+        pwdId: h0.pwdId,
+        passcode: passcode || '',
+        url: 'https://pan.quark.cn/s/' + h0.pwdId
+      };
+      byId[key] = entry;
+      out.push(entry);
+    }
+    return out;
+  }
+
+  var clipboardShareSeen = new Set();
+  var clipboardCheckLastAt = 0;
+  var shareModalOpen = false;
+  var activeShareClipToast = null;
+
+  function dismissClipboardSharePrompt() {
+    if (activeShareClipToast && activeShareClipToast.parentNode) {
+      activeShareClipToast.classList.add('toast-out');
+      var target = activeShareClipToast;
+      setTimeout(function () { if (target.parentNode) target.parentNode.removeChild(target); }, 140);
+    }
+    activeShareClipToast = null;
+  }
+
+  function showClipboardSharePrompt(link) {
+    if (!link || !el.toasts) return;
+    dismissClipboardSharePrompt();
+    if (el.toasts.childElementCount >= 3) el.toasts.removeChild(el.toasts.firstChild);
+    var node = h('div', 'toast toast-info share-clip-toast');
+    node.setAttribute('role', 'status');
+    node.appendChild(icon('link', 'toast-ic'));
+    var body = h('div', 'toast-body');
+    body.appendChild(h('div', 'toast-title', '检测到夸克网盘分享链接'));
+    var desc = link.url + (link.passcode ? ' · 已自动识别提取码' : '');
+    body.appendChild(h('div', 'toast-msg', desc));
+    var actions = h('div', 'share-clip-actions');
+    var btnImport = h('button', 'btn btn-xs btn-primary', '立即导入');
+    btnImport.type = 'button';
+    btnImport.addEventListener('click', function () {
+      dismissClipboardSharePrompt();
+      openShareImportModal({ text: link.url, passcode: link.passcode, autoResolve: true });
+    });
+    var btnIgnore = h('button', 'btn btn-xs btn-ghost', '忽略');
+    btnIgnore.type = 'button';
+    btnIgnore.addEventListener('click', dismissClipboardSharePrompt);
+    actions.appendChild(btnImport);
+    actions.appendChild(btnIgnore);
+    body.appendChild(actions);
+    node.appendChild(body);
+    var close = h('button', 'toast-close');
+    close.type = 'button';
+    close.setAttribute('aria-label', '关闭提示');
+    close.appendChild(icon('close'));
+    close.addEventListener('click', dismissClipboardSharePrompt);
+    node.appendChild(close);
+    el.toasts.appendChild(node);
+    activeShareClipToast = node;
+    setTimeout(function () {
+      if (activeShareClipToast === node) dismissClipboardSharePrompt();
+    }, 12000);
+  }
+
+  async function checkClipboardForShareLink(force) {
+    if (!API.injected || !API.clipboard || typeof API.clipboard.readText !== 'function') return;
+    if (!state.account || !state.account.loggedIn || state.account.expired) return;
+    if (state.settings.clipboardShareDetect === false) return;
+    if (shareModalOpen || hasActiveOverlay()) return;
+    if (typeof document !== 'undefined' && document.hidden && !force) return;
+    var nowMs = Date.now();
+    if (!force && nowMs - clipboardCheckLastAt < 1500) return;
+    clipboardCheckLastAt = nowMs;
+    try {
+      var res = await API.clipboard.readText();
+      var raw = res && typeof res.text === 'string' ? res.text : '';
+      if (!raw || raw.indexOf('pan.quark.cn/s/') < 0) return;
+      var links = extractQuarkShareLinks(raw);
+      if (!links.length) return;
+      var fresh = null;
+      for (var i = 0; i < links.length; i++) {
+        var sig = links[i].pwdId + '|' + (links[i].passcode || '');
+        if (!clipboardShareSeen.has(sig)) {
+          fresh = links[i];
+          break;
+        }
+      }
+      if (!fresh) return;
+      clipboardShareSeen.add(fresh.pwdId + '|' + (fresh.passcode || ''));
+      showClipboardSharePrompt(fresh);
+    } catch (_) { /* 剪贴板权限或内容不可读时静默忽略 */ }
+  }
+
+  async function collectShareDownloadEntries(pwdId, stoken, selectedItems, signal) {
+    var entries = [];
+    var visitedDirs = 0;
+    var walkDir = async function (dirFid, relSegments, depth) {
+      if (signal && signal.aborted) return;
+      if (depth > 32) {
+        throw new Error('分享目录层级超过 32 层，请进入子目录后分批下载');
+      }
+      visitedDirs += 1;
+      var page = 1;
+      while (true) {
+        if (signal && signal.aborted) return;
+        var res = await API.share.detail({
+          pwdId: pwdId,
+          stoken: stoken,
+          pdirFid: dirFid,
+          page: page,
+          size: 100,
+          fetchShare: false
+        });
+        var list = Array.isArray(res && res.items) ? res.items : [];
+        for (var i = 0; i < list.length; i++) {
+          var item = list[i];
+          if (!item || !item.fid) continue;
+          if (item.dir) {
+            await walkDir(item.fid, relSegments.concat([item.name || '文件夹']), depth + 1);
+          } else {
+            entries.push({
+              fid: item.fid,
+              name: item.name || '未命名',
+              size: Number(item.size) || 0,
+              shareFidToken: item.shareFidToken || '',
+              relDir: relSegments.slice()
+            });
+          }
+        }
+        if (!res || !res.hasMore || !list.length) break;
+        page += 1;
+      }
+    };
+
+    for (var i = 0; i < selectedItems.length; i++) {
+      if (signal && signal.aborted) break;
+      var it = selectedItems[i];
+      if (!it || !it.fid) continue;
+      if (it.dir) {
+        await walkDir(it.fid, [it.name || '文件夹'], 1);
+      } else {
+        entries.push({
+          fid: it.fid,
+          name: it.name || '未命名',
+          size: Number(it.size) || 0,
+          shareFidToken: it.shareFidToken || '',
+          relDir: []
+        });
+      }
+    }
+    return { entries: entries, visitedDirs: visitedDirs };
+  }
+
+  async function openShareImportModal(initial) {
+    if (!ensureLoggedInForWrite('导入分享链接')) return;
+    if (!API.share || typeof API.share.token !== 'function') {
+      toast('warn', '当前桥接层暂不支持分享导入接口');
+      return;
+    }
+    var init = initial && typeof initial === 'object' ? initial : {};
+    var initialText = typeof init.text === 'string' ? init.text.trim() : '';
+    var initialPasscode = typeof init.passcode === 'string' ? init.passcode.trim() : '';
+    var autoResolve = !!init.autoResolve;
+    if (!initialText && API.clipboard && typeof API.clipboard.readText === 'function') {
+      try {
+        var clipRes = await API.clipboard.readText();
+        var clipRaw = clipRes && typeof clipRes.text === 'string' ? clipRes.text : '';
+        var parsedClip = extractQuarkShareLinks(clipRaw);
+        if (parsedClip.length) {
+          initialText = parsedClip[0].url;
+          if (!initialPasscode && parsedClip[0].passcode) initialPasscode = parsedClip[0].passcode;
+          autoResolve = true;
+          clipboardShareSeen.add(parsedClip[0].pwdId + '|' + (parsedClip[0].passcode || ''));
+        }
+      } catch (_) {}
+    }
+
+    dismissClipboardSharePrompt();
+    shareModalOpen = true;
+    var modalSeq = 0;
+    var activeDownloadAbort = null;
+    var session = {
+      parsedLinks: [],
+      activePwdId: '',
+      passcode: initialPasscode,
+      stoken: '',
+      info: null,
+      crumbs: [{ fid: '0', name: '全部文件' }],
+      pdirFid: '0',
+      page: 1,
+      hasMore: false,
+      total: 0,
+      items: [],
+      selected: new Map(),
+      loading: false,
+      busyText: ''
+    };
+
+    openOverlay(function (ui) {
+      ui.wrap.addEventListener('remove', function () { shareModalOpen = false; });
+      var origClose = ui.close;
+      ui.close = function (res) {
+        if (activeDownloadAbort) activeDownloadAbort.abort();
+        shareModalOpen = false;
+        return origClose(res);
+      };
+      ui.panel.classList.add('dlg-share');
+
+      var head = h('div', 'dlg-head');
+      head.appendChild(icon('link', 'dlg-ic'));
+      head.appendChild(h('h3', 'dlg-title', '导入夸克网盘外链'));
+      ui.panel.appendChild(head);
+
+      var body = h('div', 'dlg-body share-body');
+      var inputRow = h('div', 'share-input-row');
+      var linkInput = document.createElement('input');
+      linkInput.type = 'text';
+      linkInput.className = 'input share-link-input';
+      linkInput.placeholder = '粘贴夸克分享链接（https://pan.quark.cn/s/... 或含提取码口令）';
+      linkInput.value = initialText;
+      linkInput.setAttribute('aria-label', '夸克分享链接');
+      linkInput.setAttribute('data-autofocus', '1');
+      var pwdInput = document.createElement('input');
+      pwdInput.type = 'text';
+      pwdInput.className = 'input share-pwd-input';
+      pwdInput.maxLength = 32;
+      pwdInput.placeholder = '提取码（可选）';
+      pwdInput.value = initialPasscode;
+      pwdInput.setAttribute('aria-label', '提取码');
+      var btnResolve = h('button', 'btn btn-primary btn-sm', '解析链接');
+      btnResolve.type = 'button';
+      inputRow.appendChild(linkInput);
+      inputRow.appendChild(pwdInput);
+      inputRow.appendChild(btnResolve);
+      body.appendChild(inputRow);
+
+      var errorEl = h('p', 'dlg-error');
+      errorEl.hidden = true;
+      body.appendChild(errorEl);
+
+      var multiRow = h('div', 'share-multi-links');
+      multiRow.hidden = true;
+      body.appendChild(multiRow);
+
+      var authorCard = h('div', 'share-author');
+      authorCard.hidden = true;
+      body.appendChild(authorCard);
+
+      var toolbar = h('div', 'share-toolbar');
+      toolbar.hidden = true;
+      var crumbsEl = h('div', 'share-crumbs');
+      var selMeta = h('div', 'share-sel-meta');
+      var checkAllLabel = h('label', 'cb');
+      var checkAllInput = document.createElement('input');
+      checkAllInput.type = 'checkbox';
+      checkAllInput.setAttribute('aria-label', '全选分享目录项目');
+      checkAllLabel.appendChild(checkAllInput);
+      checkAllLabel.appendChild(h('i'));
+      var selCountEl = h('span', '', '已选 0 项');
+      selMeta.appendChild(checkAllLabel);
+      selMeta.appendChild(selCountEl);
+      toolbar.appendChild(crumbsEl);
+      toolbar.appendChild(selMeta);
+      body.appendChild(toolbar);
+
+      var listBox = h('div', 'share-list');
+      listBox.hidden = true;
+      body.appendChild(listBox);
+      ui.panel.appendChild(body);
+
+      var foot = h('div', 'dlg-foot share-footer');
+      var statusEl = h('span', 'share-footer-status', '支持直接转存到我的网盘，或免转存直接高速下载到本地');
+      var footActions = h('div', 'share-footer-actions');
+      var btnClose = h('button', 'btn btn-ghost btn-sm', '关闭');
+      btnClose.type = 'button';
+      btnClose.addEventListener('click', function () { ui.close(null); });
+      var btnSave = h('button', 'btn btn-sm', '保存到网盘…');
+      btnSave.type = 'button';
+      btnSave.disabled = true;
+      var btnDirect = h('button', 'btn btn-primary btn-sm', '直接下载到本地');
+      btnDirect.type = 'button';
+      btnDirect.disabled = true;
+      footActions.appendChild(btnClose);
+      footActions.appendChild(btnSave);
+      footActions.appendChild(btnDirect);
+      foot.appendChild(statusEl);
+      foot.appendChild(footActions);
+      ui.panel.appendChild(foot);
+
+      function setError(msg) {
+        errorEl.textContent = msg || '';
+        errorEl.hidden = !msg;
+      }
+
+      function renderFooterState() {
+        var count = session.selected.size;
+        selCountEl.textContent = '已选 ' + count + ' 项';
+        var busy = !!session.busyText || session.loading;
+        btnResolve.disabled = busy;
+        btnSave.disabled = busy || !session.stoken || count === 0;
+        btnDirect.disabled = busy || !session.stoken || count === 0;
+        checkAllInput.checked = session.items.length > 0 && session.items.every(function (it) { return session.selected.has(it.fid); });
+        if (session.busyText) {
+          statusEl.textContent = session.busyText;
+        } else if (session.stoken) {
+          statusEl.textContent = count > 0
+            ? ('已选择 ' + count + ' 个项目，可保存到网盘或直接下载到本地')
+            : '请勾选需要保存或下载的文件/文件夹';
+        } else {
+          statusEl.textContent = '支持直接转存到我的网盘，或免转存直接高速下载到本地';
+        }
+      }
+
+      function renderMultiLinks() {
+        while (multiRow.firstChild) multiRow.removeChild(multiRow.firstChild);
+        if (session.parsedLinks.length <= 1) {
+          multiRow.hidden = true;
+          return;
+        }
+        multiRow.hidden = false;
+        multiRow.appendChild(h('span', 'share-multi-label', '识别到多个链接：'));
+        session.parsedLinks.forEach(function (item, idx) {
+          var b = h('button', 'pill' + (item.pwdId === session.activePwdId ? ' active' : ''), '链接 ' + (idx + 1) + ' (' + item.pwdId.slice(0, 6) + ')');
+          b.type = 'button';
+          b.addEventListener('click', function () {
+            pwdInput.value = item.passcode || '';
+            resolveShare(item.pwdId, item.passcode || '');
+          });
+          multiRow.appendChild(b);
+        });
+      }
+
+      function renderAuthor() {
+        while (authorCard.firstChild) authorCard.removeChild(authorCard.firstChild);
+        if (!session.info) {
+          authorCard.hidden = true;
+          return;
+        }
+        authorCard.hidden = false;
+        var av = h('span', 'share-avatar');
+        var nick = (session.info.author && session.info.author.nickname) || '夸克用户';
+        var avatarData = (session.info.author && session.info.author.avatar) || '';
+        if (avatarData && /^data:image\//i.test(avatarData)) {
+          var img = document.createElement('img');
+          img.src = avatarData;
+          img.alt = '';
+          av.appendChild(img);
+        } else {
+          av.textContent = nick.slice(0, 1).toUpperCase();
+        }
+        authorCard.appendChild(av);
+        var meta = h('div', 'share-author-meta');
+        meta.appendChild(h('div', 'share-title-line', session.info.title || ('夸克分享 · ' + session.activePwdId)));
+        var subParts = ['分享者：' + nick];
+        if (session.info.fileNum > 0) subParts.push('共 ' + session.info.fileNum + ' 项');
+        if (session.info.isOwner) subParts.push('本人分享');
+        meta.appendChild(h('div', 'share-sub-line', subParts.join(' · ')));
+        authorCard.appendChild(meta);
+      }
+
+      function renderCrumbsBar() {
+        while (crumbsEl.firstChild) crumbsEl.removeChild(crumbsEl.firstChild);
+        session.crumbs.forEach(function (c, i) {
+          if (i > 0) crumbsEl.appendChild(h('span', 'crumb-sep', '/'));
+          var btn = h('button', 'crumb' + (i === session.crumbs.length - 1 ? ' active' : ''), c.name);
+          btn.type = 'button';
+          btn.addEventListener('click', function () {
+            if (i === session.crumbs.length - 1) return;
+            session.crumbs = session.crumbs.slice(0, i + 1);
+            loadShareDir(c.fid, 1, false);
+          });
+          crumbsEl.appendChild(btn);
+        });
+      }
+
+      function renderShareList() {
+        while (listBox.firstChild) listBox.removeChild(listBox.firstChild);
+        if (!session.stoken) {
+          listBox.hidden = true;
+          toolbar.hidden = true;
+          renderFooterState();
+          return;
+        }
+        toolbar.hidden = false;
+        listBox.hidden = false;
+        renderCrumbsBar();
+
+        if (session.loading && !session.items.length) {
+          listBox.appendChild(h('div', 'share-empty', '正在加载分享目录…'));
+          renderFooterState();
+          return;
+        }
+        if (!session.items.length) {
+          listBox.appendChild(h('div', 'share-empty', '该分享目录为空'));
+          renderFooterState();
+          return;
+        }
+
+        session.items.forEach(function (it) {
+          var selected = session.selected.has(it.fid);
+          var row = h('div', 'share-row' + (selected ? ' is-selected' : ''));
+          var cbLabel = h('label', 'cb');
+          var cb = document.createElement('input');
+          cb.type = 'checkbox';
+          cb.checked = selected;
+          cb.setAttribute('aria-label', '选择 ' + (it.name || '项目'));
+          cb.addEventListener('change', function () {
+            if (cb.checked) session.selected.set(it.fid, it);
+            else session.selected.delete(it.fid);
+            row.classList.toggle('is-selected', cb.checked);
+            renderFooterState();
+          });
+          cbLabel.appendChild(cb);
+          cbLabel.appendChild(h('i'));
+          row.appendChild(cbLabel);
+
+          var main = h('div', 'share-row-main');
+          main.appendChild(icon(iconFor(it), 'file-ic ' + (it.dir ? 'ic-folder' : 'ic-file')));
+          var nameBtn = h('button', 'share-row-name' + (it.dir ? ' is-dir' : ''), it.name || '未命名');
+          nameBtn.type = 'button';
+          nameBtn.addEventListener('click', function () {
+            if (it.dir) {
+              session.crumbs.push({ fid: it.fid, name: it.name || '文件夹' });
+              loadShareDir(it.fid, 1, false);
+            } else {
+              cb.checked = !cb.checked;
+              cb.dispatchEvent(new Event('change'));
+            }
+          });
+          main.appendChild(nameBtn);
+          row.appendChild(main);
+          row.appendChild(h('div', 'share-row-size', it.dir ? '文件夹' : fmtSize(it.size)));
+          row.appendChild(h('div', 'share-row-time', fmtTime(it.updatedAt)));
+          listBox.appendChild(row);
+        });
+
+        if (session.hasMore) {
+          var moreWrap = h('div', 'share-more-wrap');
+          var moreBtn = h('button', 'btn btn-xs', session.loading ? '正在加载…' : '加载更多');
+          moreBtn.type = 'button';
+          moreBtn.disabled = session.loading;
+          moreBtn.addEventListener('click', function () {
+            loadShareDir(session.pdirFid, session.page + 1, true);
+          });
+          moreWrap.appendChild(moreBtn);
+          listBox.appendChild(moreWrap);
+        }
+        renderFooterState();
+      }
+
+      checkAllInput.addEventListener('change', function () {
+        if (checkAllInput.checked) {
+          session.items.forEach(function (it) { session.selected.set(it.fid, it); });
+        } else {
+          session.items.forEach(function (it) { session.selected.delete(it.fid); });
+        }
+        renderShareList();
+      });
+
+      async function loadShareDir(pdirFid, page, append) {
+        var reqId = ++modalSeq;
+        session.loading = true;
+        session.pdirFid = pdirFid || '0';
+        session.page = page || 1;
+        if (!append) {
+          session.items = [];
+          session.selected.clear();
+        }
+        renderShareList();
+        try {
+          var detail = await API.share.detail({
+            pwdId: session.activePwdId,
+            stoken: session.stoken,
+            pdirFid: session.pdirFid,
+            page: session.page,
+            size: 100,
+            sort: state.sortBy || DEFAULT_SORT
+          });
+          if (reqId !== modalSeq) return;
+          var incoming = Array.isArray(detail && detail.items) ? detail.items : [];
+          session.items = append ? session.items.concat(incoming) : incoming;
+          session.hasMore = !!(detail && detail.hasMore);
+          session.total = Number(detail && detail.total) || session.items.length;
+          if (detail && detail.share && session.info) {
+            if (detail.share.title && !session.info.title) session.info.title = detail.share.title;
+            if (detail.share.fileNum > 0 && !session.info.fileNum) session.info.fileNum = detail.share.fileNum;
+            if (detail.share.isOwner) session.info.isOwner = true;
+            if (detail.share.authorNickname && session.info.author && !session.info.author.nickname) {
+              session.info.author.nickname = detail.share.authorNickname;
+            }
+            renderAuthor();
+          }
+          // 根目录仅有一条数据时贴心默认勾选，减少二次点击
+          if (!append && session.pdirFid === '0' && session.items.length === 1) {
+            session.selected.set(session.items[0].fid, session.items[0]);
+          }
+        } catch (err) {
+          if (reqId !== modalSeq) return;
+          var e = API.normalizeError(err, '读取分享目录失败');
+          setError(friendlyErrorMessage(e, '读取分享目录失败'));
+        } finally {
+          if (reqId === modalSeq) {
+            session.loading = false;
+            renderShareList();
+          }
+        }
+      }
+
+      async function resolveShare(explicitPwdId, explicitPwd) {
+        var reqId = ++modalSeq;
+        setError('');
+        var rawText = linkInput.value.trim();
+        var links = extractQuarkShareLinks(rawText);
+        session.parsedLinks = links;
+        var targetId = explicitPwdId || (links[0] && links[0].pwdId) || '';
+        var typedPwd = explicitPwd !== undefined ? String(explicitPwd).trim() : pwdInput.value.trim();
+        var autoPwd = (!typedPwd && links.length && links[0].pwdId === targetId) ? links[0].passcode : '';
+        var passcode = typedPwd || autoPwd || '';
+        if (passcode && !pwdInput.value.trim()) pwdInput.value = passcode;
+        if (!targetId) {
+          setError('请输入有效的夸克分享链接（例如 https://pan.quark.cn/s/...）');
+          linkInput.focus();
+          return;
+        }
+        session.activePwdId = targetId;
+        session.passcode = passcode;
+        session.stoken = '';
+        session.info = null;
+        session.items = [];
+        session.selected.clear();
+        session.crumbs = [{ fid: '0', name: '全部文件' }];
+        session.loading = true;
+        renderMultiLinks();
+        renderAuthor();
+        renderShareList();
+
+        try {
+          var tok = await API.share.token({ pwdId: targetId, passcode: passcode });
+          if (reqId !== modalSeq) return;
+          session.stoken = tok.stoken;
+          session.info = tok;
+          renderAuthor();
+          await loadShareDir('0', 1, false);
+        } catch (err) {
+          if (reqId !== modalSeq) return;
+          session.loading = false;
+          var e = API.normalizeError(err, '解析分享链接失败');
+          setError(friendlyErrorMessage(e, '解析分享链接失败'));
+          if (e.code === 'SHARE_NEED_PASSCODE' || e.code === 'SHARE_BAD_PASSCODE') {
+            pwdInput.focus();
+            if (typeof pwdInput.select === 'function') pwdInput.select();
+          }
+          renderShareList();
+        }
+      }
+
+      btnResolve.addEventListener('click', function () { resolveShare(); });
+      linkInput.addEventListener('keydown', function (e) {
+        if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); resolveShare(); }
+      });
+      pwdInput.addEventListener('keydown', function (e) {
+        if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); resolveShare(); }
+      });
+      linkInput.addEventListener('paste', function () {
+        setTimeout(function () {
+          var links = extractQuarkShareLinks(linkInput.value);
+          if (links.length) {
+            if (links[0].passcode && !pwdInput.value.trim()) pwdInput.value = links[0].passcode;
+            resolveShare(links[0].pwdId, pwdInput.value.trim() || links[0].passcode);
+          }
+        }, 0);
+      });
+
+      btnSave.addEventListener('click', async function () {
+        var picked = Array.from(session.selected.values());
+        if (!picked.length || !session.stoken) return;
+        setError('');
+        var targetFid = await pickDirDialog({
+          title: '选择保存到网盘的目标目录',
+          confirmText: '保存到此处',
+          defaultFid: state.view === 'files' && state.mode === 'browse' ? state.fid : ROOT_FID
+        });
+        if (targetFid === null || targetFid === undefined) return;
+        session.busyText = '正在转存到网盘…';
+        renderFooterState();
+        var sendSave = async function () {
+          return API.share.save({
+            pwdId: session.activePwdId,
+            stoken: session.stoken,
+            pdirFid: session.pdirFid || '0',
+            fidList: picked.map(function (i) { return i.fid; }),
+            fidTokenList: picked.map(function (i) { return i.shareFidToken || ''; }),
+            toPdirFid: String(targetFid)
+          });
+        };
+        try {
+          var accepted;
+          try {
+            accepted = await sendSave();
+          } catch (saveErr) {
+            var norm = API.normalizeError(saveErr);
+            if (norm.code === 'SHARE_STOKEN_EXPIRED') {
+              var refreshed = await API.share.token({ pwdId: session.activePwdId, passcode: session.passcode || '' });
+              session.stoken = refreshed.stoken;
+              accepted = await sendSave();
+            } else {
+              throw norm;
+            }
+          }
+          invalidateDirCache(String(targetFid));
+          toast('ok', '已提交保存到网盘：' + picked.length + ' 个项目');
+          awaitTask(accepted, '外链保存', String(targetFid), String(targetFid));
+          if (state.view === 'files' && state.mode === 'browse' && String(state.fid) === String(targetFid)) {
+            setTimeout(function () { reloadCurrent(); }, 600);
+          }
+          refreshQuota();
+          ui.close(true);
+        } catch (err) {
+          var e = API.normalizeError(err, '保存到网盘失败');
+          setError(friendlyErrorMessage(e, '保存到网盘失败'));
+        } finally {
+          session.busyText = '';
+          renderFooterState();
+        }
+      });
+
+      btnDirect.addEventListener('click', async function () {
+        var picked = Array.from(session.selected.values());
+        if (!picked.length || !session.stoken) return;
+        setError('');
+        var dir = state.settings.downloadDir;
+        if (state.settings.askDownloadDir || !dir) {
+          var hadDefault = !!dir;
+          try { dir = await API.dialog.saveDir(dir || undefined); }
+          catch (err) { setError(friendlyErrorMessage(API.normalizeError(err), '选择本地下载目录失败')); return; }
+          if (!dir) return;
+          if (!hadDefault) await saveSettings({ downloadDir: dir });
+        }
+        var hasDirs = picked.some(function (i) { return !!i.dir; });
+        var scanCtrl = hasDirs ? new AbortController() : null;
+        activeDownloadAbort = scanCtrl;
+        session.busyText = hasDirs ? '正在遍历分享目录结构…' : '正在加入高速下载队列…';
+        renderFooterState();
+        try {
+          var result = await collectShareDownloadEntries(
+            session.activePwdId,
+            session.stoken,
+            picked,
+            scanCtrl ? scanCtrl.signal : null
+          );
+          if (scanCtrl && scanCtrl.signal.aborted) return;
+          var entries = result.entries || [];
+          if (!entries.length) {
+            setError('所选分享目录中没有可下载的文件');
+            return;
+          }
+          var queued = 0;
+          for (var start = 0; start < entries.length;) {
+            var payload = {
+              fids: [],
+              names: [],
+              sizes: [],
+              fidTokens: [],
+              localDir: dir,
+              share: {
+                pwdId: session.activePwdId,
+                stoken: session.stoken,
+                passcode: session.passcode || ''
+              }
+            };
+            var relDirs = [];
+            var bytesEst = 0;
+            do {
+              var entry = entries[start++];
+              payload.fids.push(entry.fid);
+              payload.names.push(entry.name);
+              payload.sizes.push(entry.size);
+              payload.fidTokens.push(entry.shareFidToken);
+              relDirs.push(entry.relDir);
+              bytesEst += 3 * JSON.stringify(entry).length;
+            } while (start < entries.length && payload.fids.length < 1500 && bytesEst < 480 * 1024);
+            if (relDirs.some(function (segs) { return segs.length > 0; })) payload.relDirs = relDirs;
+            var ids = await API.transfer.download(payload);
+            queued += Array.isArray(ids) ? ids.length : payload.fids.length;
+          }
+          if (queued) {
+            toast('ok', '已将 ' + queued + ' 个分享文件加入高速下载队列（免转存）');
+            refreshTransfers();
+            ui.close(true);
+          }
+        } catch (err) {
+          var e = API.normalizeError(err, '提交分享下载失败');
+          setError(friendlyErrorMessage(e, '提交分享下载失败'));
+        } finally {
+          activeDownloadAbort = null;
+          session.busyText = '';
+          renderFooterState();
+        }
+      });
+
+      if (autoResolve && initialText) {
+        resolveShare();
+      }
+    });
+  }
+
   async function downloadItems(items, opts) {
     var o = opts || {};
     if (!ensureLoggedInForWrite('下载')) return;
@@ -6870,6 +7627,14 @@
   function applyFloatingSettings() {
     var ballOn = !!state.settings.floatingTransferBall;
     var unarchOn = !!state.settings.floatingUnarchiveWindow;
+    var clipOn = state.settings.clipboardShareDetect !== false;
+    if (el.setClipboardShareDetect) {
+      Array.prototype.forEach.call(el.setClipboardShareDetect.querySelectorAll('.seg'), function (b) {
+        var active = (b.dataset.clipboardShareDetect === 'on') === clipOn;
+        b.classList.toggle('active', active);
+        b.setAttribute('aria-checked', active ? 'true' : 'false');
+      });
+    }
     if (el.setFloatBall) {
       Array.prototype.forEach.call(el.setFloatBall.querySelectorAll('.seg'), function (b) {
         var active = (b.dataset.floatBall === 'on') === ballOn;
@@ -7015,6 +7780,7 @@
           announcementTargeting: s.announcementTargeting === true,
           serverPrompted: s.serverPrompted === true,
           tutorialSeen: s.tutorialSeen === true,
+          clipboardShareDetect: s.clipboardShareDetect !== false,
           viewMode: s.viewMode === 'grid' ? 'grid' : 'list',
           sortBy: typeof s.sortBy === 'string' && s.sortBy ? s.sortBy : DEFAULT_SORT
         };
@@ -8631,6 +9397,7 @@
     });
 
     // 顶部按钮
+    if (el.btnShareImport) el.btnShareImport.addEventListener('click', function () { openShareImportModal(); });
     el.btnUpload.addEventListener('click', onUploadClick);
     if (el.btnUploadDir) el.btnUploadDir.addEventListener('click', onUploadDirClick);
     el.btnMkdir.addEventListener('click', onMkdirClick);
@@ -9048,6 +9815,13 @@
       if (!b) return;
       saveSettings({ theme: b.dataset.theme });
     });
+    if (el.setClipboardShareDetect) {
+      el.setClipboardShareDetect.addEventListener('click', function (e) {
+        var b = e.target.closest ? e.target.closest('.seg') : null;
+        if (!b || !b.dataset.clipboardShareDetect) return;
+        saveSettings({ clipboardShareDetect: b.dataset.clipboardShareDetect === 'on' });
+      });
+    }
     if (el.setFloatBall) {
       el.setFloatBall.addEventListener('click', function (e) {
         var b = e.target.closest ? e.target.closest('.seg') : null;
@@ -9156,6 +9930,10 @@
         silentRefreshAccountAndQuota({ force: true });
       }
       if (hubPollTimer) pollHubInBackground();
+      checkClipboardForShareLink(false);
+    });
+    window.addEventListener('focus', function () {
+      checkClipboardForShareLink(false);
     });
 
     // 全局未捕获异常自动记录到脱敏诊断缓冲（含脚本基名与行号，不含本机路径或文件名），便于定位程序本身的问题
@@ -9248,6 +10026,13 @@
         if (state.view === 'files' && !typing && state.mode !== 'search') {
           e.preventDefault();
           onMkdir();
+          return;
+        }
+      }
+      if ((e.ctrlKey || e.metaKey) && e.shiftKey && (e.key === 'v' || e.key === 'V')) {
+        if (!typing) {
+          e.preventDefault();
+          openShareImportModal();
           return;
         }
       }
@@ -9419,6 +10204,7 @@
     el.searchKbd = $('search-kbd');
     el.searchClear = $('search-clear');
     el.btnRefresh = $('btn-refresh');
+    el.btnShareImport = $('btn-share-import');
     el.btnMkdir = $('btn-mkdir');
     el.btnUpload = $('btn-upload');
     el.btnUploadDir = $('btn-upload-dir');
@@ -9491,6 +10277,7 @@
     el.setPerfWarn = $('set-perf-warn');
     el.setPerfWarnText = $('set-perf-warn-text');
     el.themeSeg = $('set-theme');
+    el.setClipboardShareDetect = $('set-clipboard-share-detect');
     el.setFloatBall = $('set-float-ball');
     el.setFloatUnarchive = $('set-float-unarchive');
     el.btnCopyQq = $('btn-copy-qq');
@@ -9801,6 +10588,9 @@
       await showOnboardingTutorial();
     }
     startHub();
+    if (loggedIn) {
+      setTimeout(function () { checkClipboardForShareLink(true); }, 600);
+    }
   }
 
   if (document.readyState === 'loading') {
@@ -9830,8 +10620,11 @@
     setInspectorOpen: setInspectorOpen,
     openArchiveModal: openArchiveModal,
     openStorageDetailModal: openStorageDetailModal,
+    openShareImportModal: openShareImportModal,
+    extractQuarkShareLinks: extractQuarkShareLinks,
+    checkClipboardForShareLink: checkClipboardForShareLink,
     loadRecycle: loadRecycle,
     getRowCount: function () { return rowMap.size; },
-    version: '1.3.9-beta.2'
+    version: '1.4.0'
   };
 })();
