@@ -86,7 +86,12 @@ test('Web server serves the desktop renderer and protects its headless RPC', { t
   assert.deepEqual((await rpc('transfer.remove', {ids:['paused-fixture']})).result,
     {removed:1,skipped:0,cleanupFailed:0});
   const changed = (await rpc('transfer.sync', {after:initial.revision})).result;
-  assert.deepEqual(changed, {revision:changed.revision,full:true,tasks:[]});
+  assert.deepEqual(changed, {
+    revision: changed.revision,
+    full: true,
+    summary: { total: 0, active: 0, running: 0, pending: 0, paused: 0, failed: 0, finished: 0, downSpeed: 0, upSpeed: 0 },
+    tasks: [],
+  });
   assert.notEqual(changed.revision, initial.revision);
   assert.equal(await readFile(uploadSource, 'utf8'), 'source fixture');
   assert.equal((await rpc('hub.recordEvent',{level:'warn',category:'performance',code:'BOOT_TIMING',

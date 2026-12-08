@@ -7,14 +7,14 @@
 **极致轻量、高速直连、干净克制的夸克网盘跨平台客户端**  
 基于 **Tauri 2 + Rust** 原生内核 · Windows / macOS / Linux 桌面 + Linux 无桌面 Web 端
 
-[![Release](https://img.shields.io/github/v/release/xiaodianshiuwu/quark-drive-lite?style=flat-square&color=2F66F6&label=v1.4.0%20%E6%AD%A3%E5%BC%8F%E7%89%88)](https://github.com/xiaodianshiuwu/quark-drive-lite/releases/latest)
+[![Release](https://img.shields.io/github/v/release/xiaodianshiuwu/quark-drive-lite?style=flat-square&color=2F66F6&label=v1.4.1%20%E6%AD%A3%E5%BC%8F%E7%89%88)](https://github.com/xiaodianshiuwu/quark-drive-lite/releases/latest)
 [![Platform](https://img.shields.io/badge/支持平台-Win%20x64%20%7C%20macOS%20arm64%2Fx64%20%7C%20Linux%20%26%20Web-0ea5e9?style=flat-square)](https://github.com/xiaodianshiuwu/quark-drive-lite/releases/latest)
 [![Stack](https://img.shields.io/badge/架构-Tauri%202%20%2B%20Rust-f97316?style=flat-square)](#%EF%B8%8F-核心架构与隐私承诺)
 [![Privacy](https://img.shields.io/badge/默认隐私-严格零外传-10b981?style=flat-square)](#%EF%B8%8F-核心架构与隐私承诺)
 [![QQ Group](https://img.shields.io/badge/QQ交流群-1054152586-12B7F5?style=flat-square)](#-交流群与反馈)
 [![License](https://img.shields.io/badge/License-AGPL--3.0--only-2563eb?style=flat-square)](LICENSE)
 
-[**立即下载官方完整版**](https://github.com/xiaodianshiuwu/quark-drive-lite/releases/latest) · [**v1.4.0 核心亮点**](#-v140-核心亮点) · [**30 秒上手**](#-30-秒快速上手) · [**界面预览**](#-界面预览) · [**开源与授权说明**](#-开源范围核心引擎申请与许可说明) · [**更新日志**](CHANGELOG.md)
+[**立即下载官方完整版**](https://github.com/xiaodianshiuwu/quark-drive-lite/releases/latest) · [**v1.4.1 核心亮点**](#-v141-核心亮点) · [**30 秒上手**](#-30-秒快速上手) · [**界面预览**](#-界面预览) · [**开源与授权说明**](#-开源范围核心引擎申请与许可说明) · [**更新日志**](CHANGELOG.md)
 
 </div>
 
@@ -30,15 +30,15 @@
 
 ---
 
-## 🌟 v1.4.0 核心亮点
+## 🌟 v1.4.1 核心亮点
 
-告别臃肿客户端、广告弹窗与后台驻留进程。**v1.4.0** 在极简体验上迈出关键一步，带来全链路「外链导入 / 免转存高速直下」、更稳更快的自愈传输引擎与全平台一致性打磨：
+告别臃肿客户端、广告弹窗与后台驻留进程。**v1.4.1** 在 `v1.4.0`「外链导入 / 免转存高速直下」基础上进一步结合大规模生产实测打磨性能与稳定性：新增**小文件快车道并发、批量取链缓存与 0 字节秒出、千级任务队列节流渲染、HTTP Range 断点续传更新器**与全平台一致性优化：
 
 | 核心能力 | 说明与实际体验 |
 |---|---|
 | **🌐 顶栏外链导入 & 免转存直接下载** | 顶部工具栏一键打开「**导入外链**」（快捷键 `⌘⇧V` / `Ctrl+Shift+V`），支持粘贴分享文本或口令自动拆解 `pan.quark.cn/s/...` 与提取码、查看分享者头像/昵称、面包屑钻取子目录与批量勾选；同时提供**「保存到网盘…」**与**「直接下载到本地」**（免转存、不占个人网盘容量，直接调用高速分片直下与整目录递归保留层级；若资源受限还支持一键回落转存）。 |
 | **📋 本地剪贴板自动识别** | **默认开启（纯本地检测，绝不上传剪贴板原文）**：切回客户端窗口时自动探测剪贴板中的夸克分享链接与提取码，在右下角弹出轻量动作卡片一键直达导入，同一链接关闭或忽略后绝不重复打扰；可在 `设置` 中随时关闭。 |
-| **⚡ 整文件夹直传 & 超大文件自适应引擎**<sub>（官方完整版内置）</sub> | 支持**整文件夹一键上传与拖拽**（取消万级硬上限，同层并发建树 + 逐层流式开传）、**64 KiB–256 MiB 动态分片 + 单遍全盘哈希 + 自适应 900s PUT 超时**、**`>20 GiB` 超大文件 32 MiB 分片下载**；内置**任务级 15 秒滑窗 CDN 节点切换**、暂停/取消优先中断后台写入、短文件确认后并发爬坡、`<=4 MiB` 内存断点与普通用户防限流保护。 |
+| **⚡ 整文件夹直传 & 超大文件自适应引擎**<sub>（官方完整版内置）</sub> | 支持**整文件夹一键上传与拖拽**（取消万级硬上限，同层并发建树 + 逐层流式开传）、**64 KiB–256 MiB 动态分片 + 单遍全盘哈希 + 自适应 900s PUT 超时**、**`>20 GiB` 超大文件 32 MiB 分片下载**；内置**`< 2 MiB` 小文件最高 8 并发快车道、批量取链缓存、0 字节本地直出、累计卡顿强制换线**、暂停/取消优先中断后台写入与普通用户防限流保护。 |
 | **👤 账号资料 · 88VIP · 空间占用明细** | 准确获取昵称、HTTPS 内联头像与 **88VIP / SVIP** 会员等级；点击左下角空间卡片即时查看各类来源占用占比明细；支持在线**压缩包云解压**、历史版本恢复、**独立回收站**与目录操作云端最终一致性自动校对刷新。 |
 | **🖥️ 跨平台原生桌面 + Linux 无桌面 Web** | 覆盖 Windows（NSIS 安装版 / UTF-8 便携版）、macOS（Apple Silicon / Intel）、Linux（`.deb` / AppImage），并随版本发布 **Linux x64 / ARM64 无头 `quark-web`** 服务（同样完整支持外链导入、直接下载与高速引擎）；三端桌面支持 **Ed25519 + SHA-256** 双重验签一键原位升级。 |
 
@@ -92,18 +92,18 @@
 
 ### 1. 下载官方预编译完整版（推荐普通用户）
 
-前往 [**GitHub Releases（最新版 v1.4.0）**](https://github.com/xiaodianshiuwu/quark-drive-lite/releases/latest) 选择对应系统安装包：
+前往 [**GitHub Releases（最新版 v1.4.1）**](https://github.com/xiaodianshiuwu/quark-drive-lite/releases/latest) 选择对应系统安装包：
 
 | 平台 | 安装包文件 | 说明 |
 |---|---|---|
-| **Windows 10 / 11 (x64)** | `QuarkDriveLite-1.4.0-Windows-x64-Setup.exe` | **安装版**（NSIS LZMA 轻量安装，支持简中/英文、免管理员、干净卸载与一键升级） |
-| **Windows 10 / 11 (x64)** | `QuarkDriveLite-1.4.0-Windows-x64-Portable.zip` | **便携版**（UTF-8 编码兼容，解压即运行） |
-| **macOS Apple Silicon (arm64)** | `QuarkDriveLite-1.4.0-macOS-arm64.dmg` / `.zip` | M 系列 Mac，安装或解压拖入「应用程序」，支持应用内原位升级 |
-| **macOS Intel (x64)** | `QuarkDriveLite-1.4.0-macOS-x64.zip` | Intel 芯片 Mac，解压后拖入「应用程序」即可使用 |
-| **Linux x64（Debian / Ubuntu）** | `QuarkDriveLite-1.4.0-Linux-x64.deb` | 运行 `sudo apt install ./QuarkDriveLite-1.4.0-Linux-x64.deb` 安装 |
-| **Linux x64（通用便携版）** | `QuarkDriveLite-1.4.0-Linux-x64.AppImage` | `chmod +x` 赋权后直接运行，支持应用内原位升级 |
-| **Linux x64（无桌面 Web 端）** | `QuarkDriveLite-1.4.0-Linux-x64-Web.tar.gz` | 适用于服务器/NAS：`tar -xzf ... && ./quark-web`，浏览器凭访问密钥访问 |
-| **Linux ARM64（无桌面 Web 端）** | `QuarkDriveLite-1.4.0-Linux-arm64-Web.tar.gz` | 适用于树莓派/ARM 服务器：`tar -xzf ... && ./quark-web` |
+| **Windows 10 / 11 (x64)** | `QuarkDriveLite-1.4.1-Windows-x64-Setup.exe` | **安装版**（NSIS LZMA 轻量安装，支持简中/英文、免管理员、干净卸载与一键升级） |
+| **Windows 10 / 11 (x64)** | `QuarkDriveLite-1.4.1-Windows-x64-Portable.zip` | **便携版**（UTF-8 编码兼容，解压即运行） |
+| **macOS Apple Silicon (arm64)** | `QuarkDriveLite-1.4.1-macOS-arm64.dmg` / `.zip` | M 系列 Mac，安装或解压拖入「应用程序」，支持应用内原位升级 |
+| **macOS Intel (x64)** | `QuarkDriveLite-1.4.1-macOS-x64.zip` | Intel 芯片 Mac，解压后拖入「应用程序」即可使用 |
+| **Linux x64（Debian / Ubuntu）** | `QuarkDriveLite-1.4.1-Linux-x64.deb` | 运行 `sudo apt install ./QuarkDriveLite-1.4.1-Linux-x64.deb` 安装 |
+| **Linux x64（通用便携版）** | `QuarkDriveLite-1.4.1-Linux-x64.AppImage` | `chmod +x` 赋权后直接运行，支持应用内原位升级 |
+| **Linux x64（无桌面 Web 端）** | `QuarkDriveLite-1.4.1-Linux-x64-Web.tar.gz` | 适用于服务器/NAS：`tar -xzf ... && ./quark-web`，浏览器凭访问密钥访问 |
+| **Linux ARM64（无桌面 Web 端）** | `QuarkDriveLite-1.4.1-Linux-arm64-Web.tar.gz` | 适用于树莓派/ARM 服务器：`tar -xzf ... && ./quark-web` |
 
 > 💡 **安装与校验说明**：
 > - **完整性校验**：全部发行包随附 `SHA256SUMS.txt`；应用内一键升级内置 **Ed25519 数字签名 + SHA-256** 双重校验。

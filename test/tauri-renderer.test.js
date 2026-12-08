@@ -216,6 +216,7 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
     window.__fixtureCalls = [];
     window.__fixtureListeners = {};
     const hubBeforeAuth = new URLSearchParams(location.search).has('hubBeforeAuth');
+    const deltaTransfersOnBoot = new URLSearchParams(location.search).has('deltaTransfers');
     if (hubBeforeAuth) {
       window.__hubPollIntervals = new Map();
       const now = Date.now.bind(Date);
@@ -234,7 +235,7 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
     window.__fixture = {
       account:{loggedIn:true,expired:false,nickname:'Fixture',userId:'fixture-user'},
       settings:{downloadDir:'/fixture',askDownloadDir:false,uploadConcurrency:2,downloadConcurrency:2,downloadParallel:16,downloadStrategy:'auto',uploadPartConcurrency:3,theme:'light',aiBetaEnabled:false,serverOptIn:hubBeforeAuth,serverPrompted:true,tutorialSeen:true},
-      tasks:[], names:{}, serial:0, customSaveDir:null,
+      tasks:[], names:{}, serial:0, customSaveDir:null, deltaTransfers: deltaTransfersOnBoot,
       hubLatest:{
         ok:true,hasUpdate:true,currentVersion:'1.0.0',latestVersion:'1.0.1',
         channel:'stable',releaseDate:'2026-11-23',
@@ -263,7 +264,9 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
             if (hubBeforeAuth) await new Promise(resolve => { window.__completeBootAuth = resolve; });
             return snapshot(fixture.account);
           case 'auth.verify': return snapshot(fixture.account);
-          case 'auth.login': fixture.account={loggedIn:true,expired:false,nickname:'Fixture',userId:'fixture-user'};window.__fixtureEmit('qk:auth-changed',fixture.account);return snapshot(fixture.account);
+          case 'auth.login':
+            if (fixture.failLoginCode) throw {code:fixture.failLoginCode,message:'login timeout'};
+            fixture.account={loggedIn:true,expired:false,nickname:'Fixture',userId:'fixture-user'};window.__fixtureEmit('qk:auth-changed',fixture.account);return snapshot(fixture.account);
           case 'auth.logout': fixture.account={loggedIn:false,expired:false};window.__fixtureEmit('qk:auth-changed',fixture.account);return snapshot(fixture.account);
           case 'auth.quota':
             if (fixture.rejectQuota) throw new Error('Fixture quota unavailable');
@@ -562,8 +565,10 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
           case 'transfer.sync': {
             if (!fixture.deltaTransfers) throw {code:'INVALID_ARG',message:'legacy transfer backend'};
             const revision = fixture.transferRevision || 1;
-            if (p.after === revision) return {revision};
-            return {revision,full:p.after == null,tasks:snapshot(p.after == null ? fixture.tasks : fixture.changedTasks)};
+            if (p.after === revision) return fixture.transferSummary ? {revision,summary:snapshot(fixture.transferSummary)} : {revision};
+            const res = {revision,full:p.after == null,tasks:snapshot(p.after == null ? fixture.tasks : fixture.changedTasks)};
+            if (fixture.transferSummary) res.summary = snapshot(fixture.transferSummary);
+            return res;
           }
           case 'transfer.activity': return fixture.activity || { running: 0, pending: 0, done: 0, total: 0, transferred: 0, downloadSpeed: 0, uploadSpeed: 0 };
           case 'transfer.list': {
@@ -824,7 +829,7 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
   await t.test('download progress, pause/resume/cancel/retry, file reveal and record cleanup', async () => {
     await click('.row [data-op="download"]');
     await until('QKUI.state.transfers.length===1', 'download task');
-    assert.deepEqual(await evaluate('__fixtureCalls.find(call=>call.method==="transfer.download").params'), { fids: ['7000'], names: ['renamed.txt'], localDir: '/fixture' });
+    assert.deepEqual(await evaluate('__fixtureCalls.find(call=>call.method==="transfer.download").params'), { fids: ['7000'], names: ['renamed.txt'], localDir: '/fixture', sizes: [7000] });
     await click('[data-view="transfers"]');
     await evaluate('__fixture.tasks[0].transferred=50;__fixtureEmit("qk:transfer-update",__fixture.tasks)');
     assert.equal(await evaluate('document.querySelector(".tbar>i").style.width'), '50%');
@@ -1733,5 +1738,74 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
     assert.equal(saveCall.pwdId, 'saveDemo99');
     assert.deepEqual(saveCall.fidList, ['share-dir-1', 'share-file-1']);
     assert.deepEqual(saveCall.fidTokenList, ['sft_dir_1', 'sft_file_1']);
+  });
+
+  await t.test('P0-P2 telemetry polish: download sizes, summary throttling, login timeout no error, and shareMetrics', async () => {
+    await cdp('Page.navigate', { url: rendererUrl + '?deltaTransfers=1' });
+    await until('performance.getEntriesByName("qdl-ui-ready").length > 0 && !QKUI.state.loading', 'boot ready for optimization checks');
+
+    // 1) Regular downloadItems sends integer sizes
+    await evaluate('__fixtureCalls.length = 0; QKUI.state.selected.clear();');
+    const firstFileFid = await evaluate('QKUI.state.items.find(i => !i.dir).fid');
+    await click('.row[data-fid="' + firstFileFid + '"] [data-op="download"]');
+    await until('__fixtureCalls.some(c => c.method === "transfer.download")', 'regular download queued');
+    const regDl = await evaluate('__fixtureCalls.filter(c => c.method === "transfer.download").at(-1).params');
+    assert.ok(Array.isArray(regDl.sizes) && regDl.sizes.length === regDl.fids.length, 'regular download must include sizes array');
+    assert.ok(regDl.sizes.every(s => Number.isInteger(s) && s >= 0), 'sizes must contain non-negative integers');
+
+    // 2) transfer.sync summary + burst throttled transfer rendering
+    await evaluate(`
+      __fixture.transferRevision = 10;
+      __fixture.tasks = [{ id: 't-sum-1', kind: 'download', name: 'fast.bin', size: 1024, transferred: 512, status: 'running', speed: 2048, eta: 1 }];
+      __fixture.changedTasks = __fixture.tasks;
+      __fixture.transferSummary = { total: 2444, active: 2400, running: 6, pending: 2394, paused: 10, failed: 0, finished: 34, downSpeed: 2048, upSpeed: 0 };
+      QKUI.setView('transfers');
+      window.__fixtureEmit('qk:transfer-revision', 10);
+    `);
+    await until('document.getElementById("transfers-summary").textContent.includes("2444")', 'summary rendered from transfer.sync');
+    assert.ok((await evaluate('document.getElementById("transfers-summary").textContent')).includes('进行中 2400'));
+
+    // Burst updates throttle smoothly and settle to final revision
+    await evaluate(`
+      __fixture.transferRevision = 11;
+      __fixture.changedTasks = [{ id: 't-sum-1', kind: 'download', name: 'fast.bin', size: 1024, transferred: 1024, status: 'done', speed: 0, eta: 0 }];
+      __fixture.transferSummary = { total: 2444, active: 0, running: 0, pending: 0, paused: 0, failed: 0, finished: 2444, downSpeed: 0, upSpeed: 0 };
+      window.__fixtureEmit('qk:transfer-revision', 11);
+      __fixture.transferRevision = 12;
+      window.__fixtureEmit('qk:transfer-revision', 12);
+    `);
+    await until('document.getElementById("transfers-summary").textContent.includes("已结束 2444")', 'burst transfer updates settled cleanly');
+
+    // 3) auth.login TIMEOUT produces no error diagnostic
+    await evaluate(`
+      __fixture.failLoginCode = 'TIMEOUT';
+      __fixture.account = { loggedIn: false, expired: false };
+      window.__fixtureEmit('qk:auth-changed', __fixture.account);
+      __fixtureCalls.length = 0;
+    `);
+    await click('#account .btn');
+    await until('__fixtureCalls.some(c => c.method === "auth.login")', 'auth.login attempted');
+    await until('Array.from(document.querySelectorAll(".toast-msg")).some(n => n.textContent.includes("超时"))', 'warn toast shown for timeout');
+    const loginErrDiag = await evaluate('__fixtureCalls.filter(c => c.method === "hub.recordDiag" && c.params && c.params.level === "error").length');
+    assert.equal(loginErrDiag, 0, 'auth.login TIMEOUT must not log duplicate frontend error');
+    await evaluate('__fixture.failLoginCode = "";');
+
+    // 4) Zero-PII shareMetrics counters propagate into sendTelemetry appMetrics
+    await evaluate(`
+      QKUI.state.shareMetrics.shareParseOk = 2;
+      QKUI.state.shareMetrics.shareSaveOk = 1;
+      QKUI.state.shareMetrics.shareDirectDlOk = 1;
+      QKUI.state.shareMetrics.clipboardAutoDetect = 3;
+      __fixtureCalls.length = 0;
+      QKUI.setView('settings');
+    `);
+    await click('#set-hub-optin [data-hub-optin="on"]');
+    await until('__fixtureCalls.some(c => c.method === "hub.sendTelemetry")', 'telemetry sent on opt-in');
+    const telCall = await evaluate('__fixtureCalls.filter(c => c.method === "hub.sendTelemetry").at(-1).params');
+    assert.equal(telCall.appMetrics.clipboardShareDetect, true);
+    assert.equal(telCall.appMetrics.shareParseOk, 2);
+    assert.equal(telCall.appMetrics.shareSaveOk, 1);
+    assert.equal(telCall.appMetrics.shareDirectDlOk, 1);
+    assert.equal(telCall.appMetrics.clipboardAutoDetect, 3);
   });
 });

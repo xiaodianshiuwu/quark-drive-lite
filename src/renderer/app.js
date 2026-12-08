@@ -100,6 +100,14 @@
     transfersLoaded: false,
     transferFilter: 'all',         // all | active | paused | done | error
     transfersDirty: false,
+    transferSummary: null,
+    shareMetrics: {
+      shareParseOk: 0,
+      shareParseErr: 0,
+      shareSaveOk: 0,
+      shareDirectDlOk: 0,
+      clipboardAutoDetect: 0
+    },
     recycle: {
       items: [],
       selected: new Set(),
@@ -700,7 +708,12 @@
       refreshQuota();
       reloadCurrent();
     } catch (err) {
-      reportError(err, '登录失败');
+      var e = API.normalizeError(err, '登录失败');
+      if (e.code === 'TIMEOUT') {
+        toast('warn', friendlyErrorMessage(e, '登录等待超时，请重新点击登录'));
+      } else {
+        reportError(err, '登录失败');
+      }
     }
   }
 
@@ -4435,7 +4448,12 @@
 
     items.filter(function (item) { return item && item.fid; }).forEach(function (item) {
       if (item.dir) addFolder(item, []);
-      else entries.push({ fid: String(item.fid), name: item.name || String(item.fid), relDir: [] });
+      else entries.push({
+        fid: String(item.fid),
+        name: item.name || String(item.fid),
+        size: (typeof item.size === 'number' && Number.isFinite(item.size) && item.size >= 0) ? Math.floor(item.size) : null,
+        relDir: []
+      });
     });
 
     return new Promise(function (resolve, reject) {
@@ -4469,7 +4487,12 @@
             if (item.dir) addFolder(item, job.relDir);
             else if (!job.files.has(fid)) {
               job.files.add(fid);
-              entries.push({ fid: fid, name: item.name || fid, relDir: job.relDir });
+              entries.push({
+                fid: fid,
+                name: item.name || fid,
+                size: (typeof item.size === 'number' && Number.isFinite(item.size) && item.size >= 0) ? Math.floor(item.size) : null,
+                relDir: job.relDir
+              });
             }
           });
           if (response.hasMore && list.length) {
@@ -4624,6 +4647,7 @@
       }
       if (!fresh) return;
       clipboardShareSeen.add(fresh.pwdId + '|' + (fresh.passcode || ''));
+      state.shareMetrics.clipboardAutoDetect += 1;
       showClipboardSharePrompt(fresh);
     } catch (_) { /* 剪贴板权限或内容不可读时静默忽略 */ }
   }
@@ -5074,12 +5098,14 @@
         try {
           var tok = await API.share.token({ pwdId: targetId, passcode: passcode });
           if (reqId !== modalSeq) return;
+          state.shareMetrics.shareParseOk += 1;
           session.stoken = tok.stoken;
           session.info = tok;
           renderAuthor();
           await loadShareDir('0', 1, false);
         } catch (err) {
           if (reqId !== modalSeq) return;
+          state.shareMetrics.shareParseErr += 1;
           session.loading = false;
           var e = API.normalizeError(err, '解析分享链接失败');
           setError(friendlyErrorMessage(e, '解析分享链接失败'));
@@ -5145,6 +5171,7 @@
             }
           }
           invalidateDirCache(String(targetFid));
+          state.shareMetrics.shareSaveOk += 1;
           toast('ok', '已提交保存到网盘：' + picked.length + ' 个项目');
           awaitTask(accepted, '外链保存', String(targetFid), String(targetFid));
           if (state.view === 'files' && state.mode === 'browse' && String(state.fid) === String(targetFid)) {
@@ -5221,6 +5248,7 @@
             queued += Array.isArray(ids) ? ids.length : payload.fids.length;
           }
           if (queued) {
+            state.shareMetrics.shareDirectDlOk += 1;
             toast('ok', '已将 ' + queued + ' 个分享文件加入高速下载队列（免转存）');
             refreshTransfers();
             ui.close(true);
@@ -5301,19 +5329,27 @@
           if (!confirmed) return;
         }
       } else {
-        entries = selected.map(function (file) { return { fid: file.fid, name: file.name, relDir: [] }; });
+        entries = selected.map(function (file) {
+          return {
+            fid: file.fid,
+            name: file.name,
+            size: (typeof file.size === 'number' && Number.isFinite(file.size) && file.size >= 0) ? Math.floor(file.size) : null,
+            relDir: []
+          };
+        });
       }
 
       // Keep IPC requests below the Web request-body budget while allowing any number of files.
       for (var start = 0; start < entries.length;) {
         if (!sameAccountSession(account)) break;
-        var payload = { fids: [], localDir: dir, names: [] };
+        var payload = { fids: [], localDir: dir, names: [], sizes: [] };
         var relDirs = [];
         var estimatedBytes = 0;
         do {
           var file = entries[start++];
           payload.fids.push(file.fid);
           payload.names.push(file.name);
+          payload.sizes.push(typeof file.size === 'number' ? file.size : null);
           relDirs.push(file.relDir);
           estimatedBytes += 3 * JSON.stringify(file).length;
         } while (start < entries.length && payload.fids.length < 2000 && estimatedBytes < 512 * 1024);
@@ -5890,7 +5926,40 @@
     });
   }
 
+  var transferRenderTimer = null;
+  var transferRenderLastAt = 0;
+  var transferRenderPendingForce = false;
+
+  function scheduleRenderTransfers(forceDom) {
+    transferRenderPendingForce = transferRenderPendingForce || !!forceDom;
+    var sumTotal = (state.transferSummary && typeof state.transferSummary.total === 'number')
+      ? state.transferSummary.total
+      : 0;
+    var queueLen = Math.max((state.transfers || []).length, sumTotal);
+    var elapsed = Date.now() - transferRenderLastAt;
+    if (queueLen < 100 || (!transferRenderTimer && elapsed >= 180)) {
+      var immediateForce = transferRenderPendingForce;
+      transferRenderPendingForce = false;
+      renderTransfers(immediateForce);
+      return;
+    }
+    if (transferRenderTimer) return;
+    var delay = Math.max(20, 180 - elapsed);
+    transferRenderTimer = setTimeout(function () {
+      transferRenderTimer = null;
+      var runForce = transferRenderPendingForce;
+      transferRenderPendingForce = false;
+      renderTransfers(runForce);
+    }, delay);
+  }
+
   function renderTransfers(forceDom) {
+    if (transferRenderTimer) {
+      clearTimeout(transferRenderTimer);
+      transferRenderTimer = null;
+      transferRenderPendingForce = false;
+    }
+    transferRenderLastAt = Date.now();
     updateTransferBadgesOnly();
     if (!forceDom && state.view !== 'transfers') {
       state.transfersDirty = true;
@@ -5940,26 +6009,38 @@
       }
     });
 
+    var sum = state.transferSummary;
+    var totalCount = list.length;
     var active = 0, paused = 0, failed = 0, finished = 0, downSpeed = 0, upSpeed = 0;
-    for (var i = 0; i < list.length; i++) {
-      var st = list[i].status;
-      if (st === 'running' || st === 'pending') {
-        active += 1;
-        if (st === 'running' && list[i].speed > 0) {
-          if (list[i].kind === 'upload') upSpeed += Number(list[i].speed) || 0;
-          else downSpeed += Number(list[i].speed) || 0;
+    if (sum && typeof sum === 'object' && typeof sum.active === 'number') {
+      totalCount = Number(sum.total) || list.length;
+      active = Number(sum.active) || 0;
+      paused = Number(sum.paused) || 0;
+      failed = Number(sum.failed) || 0;
+      finished = Number(sum.finished) || 0;
+      downSpeed = Number(sum.downSpeed) || 0;
+      upSpeed = Number(sum.upSpeed) || 0;
+    } else {
+      for (var i = 0; i < list.length; i++) {
+        var st = list[i].status;
+        if (st === 'running' || st === 'pending') {
+          active += 1;
+          if (st === 'running' && list[i].speed > 0) {
+            if (list[i].kind === 'upload') upSpeed += Number(list[i].speed) || 0;
+            else downSpeed += Number(list[i].speed) || 0;
+          }
+        } else if (st === 'paused') {
+          paused += 1;
+        } else if (st === 'error') {
+          failed += 1;
+        } else if (st === 'done' || st === 'canceled') {
+          finished += 1;
         }
-      } else if (st === 'paused') {
-        paused += 1;
-      } else if (st === 'error') {
-        failed += 1;
-      } else if (st === 'done' || st === 'canceled') {
-        finished += 1;
       }
     }
 
-    el.transfersSummary.textContent = list.length
-      ? ('共 ' + list.length + ' 个任务'
+    el.transfersSummary.textContent = totalCount
+      ? ('共 ' + totalCount + ' 个任务'
         + (active ? '，进行中 ' + active + ' 个' : '')
         + (paused ? '，已暂停 ' + paused + ' 个' : '')
         + (failed ? '，失败 ' + failed + ' 个' : '')
@@ -5981,8 +6062,8 @@
       if (!el.tlist.querySelector('.empty')) {
         var box = h('div', 'empty');
         box.appendChild(icon('transfer', 'empty-ic'));
-        box.appendChild(h('div', 'empty-title', list.length ? '当前筛选下没有任务' : '暂无传输任务'));
-        box.appendChild(h('div', 'empty-sub', list.length ? '切换上方筛选标签可查看其他状态的任务。' : '上传或下载文件后，任务会显示在这里。'));
+        box.appendChild(h('div', 'empty-title', totalCount ? '当前筛选下没有任务' : '暂无传输任务'));
+        box.appendChild(h('div', 'empty-sub', totalCount ? '切换上方筛选标签可查看其他状态的任务。' : '上传或下载文件后，任务会显示在这里。'));
         el.tlist.appendChild(box);
       }
     }
@@ -5991,27 +6072,37 @@
   function syncTransferSelection(list, matching) {
     if (!el.transferSelection || !API.has('transfer', 'remove')) return;
     if (transferSelected.size) {
-      var eligible = new Set(list.filter(canRemoveTransfer).map(function (task) { return task.id; }));
+      var eligible = new Set();
+      for (var i = 0; i < list.length; i++) {
+        if (canRemoveTransfer(list[i])) eligible.add(list[i].id);
+      }
       transferSelected.forEach(function (id) { if (!eligible.has(id)) transferSelected.delete(id); });
     }
-    var selectable = matching.filter(canRemoveTransfer);
-    var checked = selectable.filter(function (task) { return transferSelected.has(task.id); }).length;
-    el.transferSelection.hidden = !selectable.length && !transferSelected.size;
-    el.transferSelectAll.disabled = !selectable.length;
-    el.transferSelectAll.checked = !!selectable.length && checked === selectable.length;
-    el.transferSelectAll.indeterminate = checked > 0 && checked < selectable.length;
+    var selectableCount = 0;
+    var checkedCount = 0;
+    for (var j = 0; j < matching.length; j++) {
+      var task = matching[j];
+      if (!canRemoveTransfer(task)) continue;
+      selectableCount += 1;
+      if (transferSelected.has(task.id)) checkedCount += 1;
+    }
+    el.transferSelection.hidden = !selectableCount && !transferSelected.size;
+    el.transferSelectAll.disabled = !selectableCount;
+    el.transferSelectAll.checked = !!selectableCount && checkedCount === selectableCount;
+    el.transferSelectAll.indeterminate = checkedCount > 0 && checkedCount < selectableCount;
     el.btnTransferRemove.disabled = !transferSelected.size;
     el.btnTransferRemove.textContent = transferSelected.size
       ? '移除选中任务 (' + transferSelected.size + ')' : '移除选中任务';
   }
 
-  function receiveTransferRows(rows, full) {
+  function receiveTransferRows(rows, full, summary) {
     if (full) transferCache.clear();
     rows.forEach(function (task) { if (task && task.id) transferCache.set(task.id, task); });
     state.transfers = Array.from(transferCache.values());
     state.transfersLoaded = true;
+    state.transferSummary = (summary && typeof summary === 'object') ? summary : null;
     handleTransferCompletionRefresh(state.transfers);
-    renderTransfers(state.view === 'transfers');
+    scheduleRenderTransfers(state.view === 'transfers');
   }
 
   function resetTransferView() {
@@ -6022,6 +6113,7 @@
     transferPage = 1;
     state.transfers = [];
     state.transfersLoaded = false;
+    state.transferSummary = null;
     renderTransfers(true);
   }
 
@@ -6041,7 +6133,10 @@
               if (seq !== transferSeq) continue;
               if (batch && Number.isSafeInteger(batch.revision)) {
                 transferRevision = batch.revision;
-                if (Array.isArray(batch.tasks)) receiveTransferRows(batch.tasks, batch.full === true);
+                if (Array.isArray(batch.tasks)) receiveTransferRows(batch.tasks, batch.full === true, batch.summary);
+                else if (batch.summary && typeof batch.summary === 'object') {
+                  state.transferSummary = batch.summary;
+                }
                 continue;
               }
               transferSyncSupported = false;
@@ -8648,6 +8743,12 @@
           floatingBall: !!state.settings.floatingTransferBall,
           floatingUnarchive: !!state.settings.floatingUnarchiveWindow,
           aiBeta: !!state.settings.aiBetaEnabled,
+          clipboardShareDetect: state.settings.clipboardShareDetect !== false,
+          shareParseOk: state.shareMetrics.shareParseOk,
+          shareParseErr: state.shareMetrics.shareParseErr,
+          shareSaveOk: state.shareMetrics.shareSaveOk,
+          shareDirectDlOk: state.shareMetrics.shareDirectDlOk,
+          clipboardAutoDetect: state.shareMetrics.clipboardAutoDetect,
           screenBucket: screenBucket
         }
       });

@@ -1,6 +1,6 @@
 [package]
 name = "quark-drive-lite-tauri"
-version = "1.4.0"
+version = "1.4.1"
 edition = "2021"
 license = "AGPL-3.0-only"
 default-run = "quark-drive-lite-tauri"

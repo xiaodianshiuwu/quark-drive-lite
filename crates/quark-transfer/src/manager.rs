@@ -595,6 +595,8 @@ pub(crate) struct Task {
     pub kind: String,
     pub name: String,
     pub size: u64,
+    #[serde(default)]
+    pub(crate) size_known: bool,
     pub transferred: u64,
     pub status: String,
     pub attempts: u32,
@@ -639,6 +641,7 @@ struct Active {
     done: Arc<Notify>,
     kind: String,
     is_large_upload: bool,
+    is_large_download: bool,
 }
 #[derive(Clone, Default)]
 struct UploadPrepState {
@@ -764,10 +767,19 @@ pub(crate) fn atomic_json(path: &Path, value: &impl Serialize) -> Result<()> {
 const MAX_UPLOAD_DIR_DEPTH: usize = 64;
 const CLOUD_DIR_PREP_CONCURRENCY: usize = 6;
 const SMALL_UPLOAD_CONCURRENCY_THRESHOLD_BYTES: u64 = 256 * 1024;
+pub(crate) const SMALL_DOWNLOAD_CONCURRENCY_THRESHOLD_BYTES: u64 = 2 * 1024 * 1024;
 
 fn small_upload_concurrency_limit(base_limit: usize) -> usize {
     if base_limit >= 2 {
         (base_limit * 3).min(16)
+    } else {
+        1
+    }
+}
+
+fn small_download_concurrency_limit(base_limit: usize) -> usize {
+    if base_limit >= 2 {
+        (base_limit * 3).min(8)
     } else {
         1
     }
@@ -1204,6 +1216,42 @@ where
     Ok(out)
 }
 
+fn compute_transfer_summary(tasks: &[Task]) -> Value {
+    let (mut running, mut pending, mut paused, mut failed, mut finished) =
+        (0_u64, 0_u64, 0_u64, 0_u64, 0_u64);
+    let (mut down_speed, mut up_speed) = (0_u64, 0_u64);
+    for t in tasks {
+        match t.status.as_str() {
+            "running" => {
+                running += 1;
+                if t.speed > 0 {
+                    if t.kind == "upload" {
+                        up_speed = up_speed.saturating_add(t.speed);
+                    } else {
+                        down_speed = down_speed.saturating_add(t.speed);
+                    }
+                }
+            }
+            "pending" => pending += 1,
+            "paused" => paused += 1,
+            "error" => failed += 1,
+            "done" | "canceled" => finished += 1,
+            _ => {}
+        }
+    }
+    json!({
+        "total": tasks.len(),
+        "active": running + pending,
+        "running": running,
+        "pending": pending,
+        "paused": paused,
+        "failed": failed,
+        "finished": finished,
+        "downSpeed": down_speed,
+        "upSpeed": up_speed,
+    })
+}
+
 impl TransferManager {
     pub fn open(core: Core) -> Result<Self> {
         let path = core.profile_dir().join("transfer-tasks.json");
@@ -1358,15 +1406,50 @@ impl TransferManager {
             *guard = Some(observer);
         }
     }
-    pub(crate) fn active_download_count(&self) -> usize {
+    #[allow(dead_code)]
+    pub(crate) fn active_large_download_count(&self) -> usize {
         self.inner
             .active
             .lock()
             .unwrap()
             .values()
-            .filter(|a| a.kind == "download")
+            .filter(|a| a.kind == "download" && a.is_large_download)
             .count()
             .max(1)
+    }
+    #[allow(dead_code)]
+    pub(crate) fn small_regular_download_fids(&self, exclude_fid: &str, limit: usize) -> Vec<String> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        let account = self.inner.core.account_key();
+        let tasks = self.inner.tasks.lock().unwrap();
+        let mut seen = HashSet::with_capacity(limit + 1);
+        seen.insert(exclude_fid.to_owned());
+        let mut out = Vec::with_capacity(limit);
+        let is_eligible = |t: &Task| {
+            t.kind == "download"
+                && t.share_context.is_none()
+                && t.account_key == account
+                && t.size_known
+                && t.size > 0
+                && t.size <= SMALL_DOWNLOAD_CONCURRENCY_THRESHOLD_BYTES
+                && t.checkpoint.as_object().is_none_or(|m| m.is_empty())
+        };
+        // Prioritize already-dispatched peers waiting on the batch lock, then pending head items.
+        for status_target in ["running", "pending"] {
+            for t in tasks.iter().filter(|t| t.status == status_target && is_eligible(t)) {
+                if let Some(fid) = t.fid.as_deref().filter(|s| !s.is_empty()) {
+                    if seen.insert(fid.to_owned()) {
+                        out.push(fid.to_owned());
+                        if out.len() >= limit {
+                            return out;
+                        }
+                    }
+                }
+            }
+        }
+        out
     }
     pub(crate) fn emit_telemetry(&self, sample: Value) {
         let cb = self.inner.observer.lock().ok().and_then(|g| g.clone());
@@ -1560,6 +1643,7 @@ impl TransferManager {
         if after == Some(revision) {
             return json!({ "revision": revision });
         }
+        let summary = compute_transfer_summary(&tasks);
         let reset = self.inner.reset_revision.load(Ordering::Acquire);
         let full = after.is_none_or(|after| after < reset || after > revision);
         let tasks: Vec<_> = tasks
@@ -1567,7 +1651,7 @@ impl TransferManager {
             .filter(|task| full || task.view_revision > after.unwrap_or_default())
             .map(public_task)
             .collect();
-        json!({ "revision": revision, "full": full, "tasks": tasks })
+        json!({ "revision": revision, "full": full, "summary": summary, "tasks": tasks })
     }
 
     pub fn activity(&self) -> Value {
@@ -1892,10 +1976,15 @@ impl TransferManager {
             .filter(|worker| worker.kind == "upload" && worker.is_large_upload)
             .count();
         let mut active_downloads = active.len() - active_uploads;
+        let mut active_large_downloads = active
+            .values()
+            .filter(|worker| worker.kind == "download" && worker.is_large_download)
+            .count();
         let queue_depth = tasks.len();
         let upload_base_limit = settings["uploadConcurrency"].as_u64().unwrap_or(2).max(1) as usize;
         let upload_small_limit = small_upload_concurrency_limit(upload_base_limit);
         let download_limit = settings["downloadConcurrency"].as_u64().unwrap_or(2).max(1) as usize;
+        let download_small_limit = small_download_concurrency_limit(download_limit);
         for task in tasks.iter_mut().filter(|t| t.status == "pending") {
             if account.is_none() || task.account_key != account {
                 task.status = "paused".into();
@@ -1909,7 +1998,7 @@ impl TransferManager {
             if active.contains_key(&task.id) {
                 continue;
             }
-            let (limit, is_large_upload) = if task.kind == "upload" {
+            let (limit, is_large_upload, is_large_download) = if task.kind == "upload" {
                 let is_large = task.size > SMALL_UPLOAD_CONCURRENCY_THRESHOLD_BYTES;
                 if active_uploads >= upload_small_limit
                     || (is_large && active_large_uploads >= upload_base_limit)
@@ -1920,13 +2009,19 @@ impl TransferManager {
                 if is_large {
                     active_large_uploads += 1;
                 }
-                (upload_base_limit, is_large)
+                (upload_base_limit, is_large, false)
             } else {
-                if active_downloads >= download_limit {
+                let is_large = !task.size_known || task.size > SMALL_DOWNLOAD_CONCURRENCY_THRESHOLD_BYTES;
+                if active_downloads >= download_small_limit
+                    || (is_large && active_large_downloads >= download_limit)
+                {
                     continue;
                 }
                 active_downloads += 1;
-                (download_limit, false)
+                if is_large {
+                    active_large_downloads += 1;
+                }
+                (download_limit, false, is_large)
             };
             let dispatch_at = now();
             let wait_ms = dispatch_at.saturating_sub(task.updated_at);
@@ -1948,6 +2043,7 @@ impl TransferManager {
                     done: done.clone(),
                     kind: task.kind.clone(),
                     is_large_upload,
+                    is_large_download,
                 },
             );
             let manager = Self {
@@ -2174,6 +2270,7 @@ impl TransferManager {
                             kind: "upload".into(),
                             name,
                             size: entry.size,
+                            size_known: true,
                             transferred: 0,
                             status: "pending".into(),
                             attempts: 0,
@@ -2355,12 +2452,14 @@ impl TransferManager {
                         };
                         let name =
                             crate::protocol::safe_name(params["names"][index].as_str().unwrap_or(value));
-                        let seeded_size = params["sizes"][index].as_u64().unwrap_or(0);
+                        let seeded_size_opt = params["sizes"].get(index).and_then(Value::as_u64);
+                        let seeded_size = seeded_size_opt.unwrap_or(0);
                         additions.push(Task {
                             id,
                             kind: "download".into(),
                             name,
                             size: seeded_size,
+                            size_known: seeded_size_opt.is_some(),
                             transferred: 0,
                             status: "pending".into(),
                             attempts: 0,
@@ -2950,7 +3049,7 @@ mod tests {
             let token = CancellationToken::new();
             let done = Arc::new(Notify::new());
             manager.inner.active.lock().unwrap().insert(id.clone(), Active {
-                token: token.clone(), done: done.clone(), kind: "download".into(), is_large_upload: false,
+                token: token.clone(), done: done.clone(), kind: "download".into(), is_large_upload: false, is_large_download: false,
             });
             std::fs::rename(&manager.inner.path, dir.path().join("saved-queue.json")).unwrap();
             std::fs::create_dir(&manager.inner.path).unwrap();
@@ -3100,6 +3199,7 @@ mod tests {
             kind: "upload".into(),
             name: "doc.txt".into(),
             size: size1,
+            size_known: true,
             transferred: 0,
             status: status.into(),
             attempts: 1,
@@ -3176,6 +3276,7 @@ mod tests {
             kind: "download".into(),
             name: format!("{id}.bin"),
             size: 100,
+            size_known: true,
             transferred: 10,
             status: status.into(),
             attempts: 1,
@@ -3698,5 +3799,71 @@ mod tests {
 
         manager.call("transfer.cancel", json!({"id": id})).await.unwrap();
         assert!(manager.task(&id).unwrap().share_context.is_none());
+    }
+
+    #[tokio::test]
+    async fn small_download_fast_lane_summary_and_batch_fid_lookup_work() {
+        let temp = tempfile::tempdir().unwrap();
+        let core = Core::open_no_proxy(temp.path().join("profile")).unwrap();
+        core.replace_cookies(json!([{"name":"fixture","value":"synthetic","domain":"quark.cn"}]))
+            .unwrap();
+        let manager = TransferManager::open(core.clone()).unwrap();
+        let account = core.account_key();
+        let dl_dir = temp.path().join("downloads");
+        std::fs::create_dir_all(&dl_dir).unwrap();
+
+        assert_eq!(small_download_concurrency_limit(1), 1);
+        assert_eq!(small_download_concurrency_limit(2), 6);
+        assert_eq!(small_download_concurrency_limit(3), 8);
+        assert_eq!(small_download_concurrency_limit(4), 8);
+
+        let mk_dl = |id: &str, size: u64, size_known: bool, status: &str, speed: u64| Task {
+            id: id.into(),
+            kind: "download".into(),
+            name: format!("{id}.bin"),
+            size,
+            size_known,
+            transferred: 0,
+            status: status.into(),
+            attempts: 0,
+            created_at: now(),
+            updated_at: now(),
+            local_path: None,
+            local_dir: Some(dl_dir.to_string_lossy().into()),
+            fid: Some(format!("fid-{id}")),
+            pdir_fid: None,
+            error: None,
+            error_code: None,
+            speed,
+            eta: -1,
+            checkpoint: json!({}),
+            account_key: account.clone(),
+            rate_limit_bps: 0,
+            share_context: None,
+            sample: None,
+            view_revision: 0,
+            persistence_warning: false,
+        };
+
+        {
+            let mut list = manager.inner.tasks.lock().unwrap();
+            list.push(mk_dl("zero", 0, true, "pending", 0));
+            list.push(mk_dl("small-1", 1024, true, "running", 512));
+            list.push(mk_dl("small-2", 4096, true, "pending", 0));
+            list.push(mk_dl("unknown", 0, false, "pending", 0));
+            list.push(mk_dl("big", 5 * 1024 * 1024, true, "paused", 0));
+        }
+
+        let fids = manager.small_regular_download_fids("fid-small-1", 10);
+        assert_eq!(fids, vec!["fid-small-2".to_string()]);
+
+        let sync = manager.snapshot_since(None);
+        assert_eq!(sync["summary"]["total"], 5);
+        assert_eq!(sync["summary"]["active"], 4);
+        assert_eq!(sync["summary"]["running"], 1);
+        assert_eq!(sync["summary"]["pending"], 3);
+        assert_eq!(sync["summary"]["paused"], 1);
+        assert_eq!(sync["summary"]["downSpeed"], 512);
+        assert_eq!(sync["summary"]["upSpeed"], 0);
     }
 }

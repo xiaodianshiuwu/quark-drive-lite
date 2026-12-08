@@ -128,15 +128,15 @@ fn rpc_error_level(method: &str, background: bool, error: &crate::Error) -> &'st
                     | "SHARE_DIRECT_FORBIDDEN"
             ))
         || (background
-            && error.code == "TIMEOUT"
-            && matches!(
-                method,
-                "auth.quota"
-                    | "auth.getUserInfo"
-                    | "fs.dirDetail"
-                    | "hub.checkUpdate"
-                    | "hub.listFeedback"
-            ))
+            && ((matches!(
+                error.code.as_str(),
+                "TIMEOUT" | "HTTP" | "NETWORK"
+            ) && matches!(method, "hub.checkUpdate" | "hub.listFeedback"))
+                || (error.code == "TIMEOUT"
+                    && matches!(
+                        method,
+                        "auth.quota" | "auth.getUserInfo" | "fs.dirDetail"
+                    ))))
         || (background
             && method == "fs.dirDetail"
             && error.code == "SERVER"
@@ -414,6 +414,13 @@ mod tests {
         ] {
             assert_eq!(rpc_error_level(method, true, &auth_timeout), "warn", "{method}");
             assert_eq!(rpc_error_level(method, false, &auth_timeout), "error", "{method}");
+        }
+        let hub_http = crate::Error::new("HTTP", "502");
+        let hub_net = crate::Error::new("NETWORK", "eof");
+        for method in ["hub.checkUpdate", "hub.listFeedback"] {
+            assert_eq!(rpc_error_level(method, true, &hub_http), "warn", "{method}");
+            assert_eq!(rpc_error_level(method, true, &hub_net), "warn", "{method}");
+            assert_eq!(rpc_error_level(method, false, &hub_http), "error", "{method}");
         }
         assert_eq!(rpc_error_level("fs.list", true, &auth_timeout), "error");
         let loc_err = crate::Error::new("PROFILE_LOCATION", "bad dir");
