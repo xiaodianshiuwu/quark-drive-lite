@@ -85,7 +85,7 @@ impl ToolShared {
     }
 
     fn remember(&self, fid: &str, parent_fid: &str, name: &str, dir: bool) {
-        let mut map = self.recent.lock().unwrap();
+        let mut map = self.recent.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let now = crate::journal::now_ms();
         let seq = self.recent_seq.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         // 新增 key 且已满：先清过期，再按插入序淘汰最旧（更新已有 key 不触发淘汰）。
@@ -115,7 +115,7 @@ impl ToolShared {
     }
 
     fn recall(&self, fid: &str) -> Option<RecentObject> {
-        let mut map = self.recent.lock().unwrap();
+        let mut map = self.recent.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let now = crate::journal::now_ms();
         match map.get(fid) {
             Some(v) if now - v.at <= RECENT_TTL_MS => Some(v.clone()),
@@ -128,7 +128,7 @@ impl ToolShared {
     }
 
     pub fn forget_all(&self) {
-        self.recent.lock().unwrap().clear();
+        self.recent.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
     }
 }
 
@@ -293,7 +293,7 @@ impl ToolEnv {
                 "updatedAt": 0, "createdAt": 0, "category": 0, "ext": "", "pdirFid": "",
             }));
         }
-        if let Some(cached) = self.info_cache.lock().unwrap().get(fid) {
+        if let Some(cached) = self.info_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(fid) {
             return Ok(cached.clone());
         }
         let mut last_err: Option<AgentToolError> = None;
@@ -307,7 +307,7 @@ impl ToolEnv {
                     // wraps it in {item}. Accept both, but never trust another fid.
                     let item=env.get("item").unwrap_or(&env);
                     if item["fid"].as_str()==Some(fid) {
-                        self.info_cache.lock().unwrap().insert(fid.to_string(), item.clone());
+                        self.info_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(fid.to_string(), item.clone());
                         return Ok(item.clone());
                     }
                     // 形状异常按 transient 处理
@@ -346,7 +346,7 @@ impl ToolEnv {
     pub async fn list_dir_page(&self, parent: &str, page: i64, size: i64, use_cache: bool) -> Result<Value, AgentToolError> {
         let key = format!("list:{parent}:{page}:{size}");
         if use_cache {
-            if let Some(c) = self.list_cache.lock().unwrap().get(&key) {
+            if let Some(c) = self.list_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&key) {
                 return Ok(c.clone());
             }
         }
@@ -356,7 +356,7 @@ impl ToolEnv {
             &json!({ "pdirFid": parent, "page": page, "size": size }),
         ).await?;
         if use_cache {
-            self.list_cache.lock().unwrap().insert(key, res.clone());
+            self.list_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(key, res.clone());
         }
         Ok(res)
     }
@@ -575,7 +575,7 @@ pub fn map_core_error(e: &crate::policy::AgentToolError) -> AgentToolError {
 pub fn upstream_passthrough(code: &str, message: &str, biz: Option<i64>) -> AgentToolError {
     let mut e = AgentToolError::from_upstream(code, message, None);
     if let Some(b) = biz {
-        e.upstream_code = Some(json!(b));
+        e.upstream_code = Some(Box::new(json!(b)));
     }
     e
 }
@@ -1295,7 +1295,7 @@ impl QuarkTools {
         }
         env.assert_writable("重命名")?;
         let accepted = env.deps.core_call(env.generation, "fs.rename", &json!({ "fid": fid, "name": name })).await?;
-        env.info_cache.lock().unwrap().clear();
+        env.info_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
         let after = env.safe_info(&fid).await.ok();
         let observed = after.as_ref().and_then(|x| x.get("name").and_then(|v| v.as_str())).map(|s| s.to_string());
         Ok(json!({
@@ -1809,7 +1809,7 @@ fn group_of(file: &Value, by: &str, groups: &std::collections::HashMap<String, V
             let ext = file.get("ext").and_then(|v| v.as_str()).unwrap_or("").to_lowercase();
             if !ext.is_empty() {
                 if let Some(list) = groups.get("__custom")
-                    .or_else(|| None)
+                    .or(None)
                 {
                     let _ = list;
                 }
@@ -2342,8 +2342,8 @@ impl QuarkTools {
         // 删除是写操作：核对必须新鲜读取（清掉本次调用内的旧缓存）。
         // 批量轮询：每轮同时查所有未确认 fid，最多 15 轮 × 2s（最坏 30s）——
         // 50 个 fid 若逐个串行最坏 25 分钟，会超出 MCP 适配器 15 分钟超时。
-        env.info_cache.lock().unwrap().clear();
-        env.list_cache.lock().unwrap().clear();
+        env.info_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
+        env.list_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
         let mut pending: Vec<(String, String)> =
             current.iter().map(|(f, n, _)| (f.clone(), n.clone())).collect();
         let mut results: Vec<Value> = Vec::new();

@@ -113,6 +113,9 @@ fn slow_call_threshold_ms(background: bool) -> u64 {
 
 fn rpc_error_level(method: &str, background: bool, error: &crate::Error) -> &'static str {
     if (method == "auth.login" && error.code == "TIMEOUT")
+        || (method == "auth.keepalive"
+            && matches!(error.code.as_str(), "TIMEOUT" | "NETWORK" | "SERVER"))
+        || (method.starts_with("coupon.") && error.code == "COUPON_UNQUALIFIED")
         || (method == "app.scheduleProfileMove" && error.code == "PROFILE_LOCATION")
         || (method.starts_with("share.")
             && matches!(
@@ -290,6 +293,11 @@ fn known_method(value: &str) -> bool {
             | "auth.logout"
             | "auth.quota"
             | "auth.getUserInfo"
+            | "auth.qrStart"
+            | "auth.qrPoll"
+            | "auth.keepalive"
+            | "coupon.check"
+            | "coupon.consume"
             | "fs.list"
             | "fs.search"
             | "fs.info"

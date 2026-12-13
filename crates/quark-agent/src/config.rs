@@ -80,8 +80,10 @@ impl AgentConfig {
     }
 
     fn from_json(v: &Value) -> Self {
-        let mut c = Self::default();
-        c.enabled = v.get("enabled").and_then(|x| x.as_bool()).unwrap_or(false);
+        let mut c = Self {
+            enabled: v.get("enabled").and_then(|x| x.as_bool()).unwrap_or(false),
+            ..Self::default()
+        };
         let wm = v.get("writeMode").and_then(|x| x.as_str()).unwrap_or("");
         if WRITE_MODES.contains(&wm) {
             c.write_mode = wm.to_string();
@@ -168,7 +170,7 @@ pub(crate) fn encrypt_to_file(key: &[u8; 32], path: &Path, plaintext: &Value) ->
             Nonce::from_slice(&nonce_bytes),
             Payload { msg: plaintext.to_string().as_bytes(), aad },
         )
-        .map_err(|_| std::io::Error::new(std::io::ErrorKind::Other, "encrypt failed"))?;
+        .map_err(|_| std::io::Error::other("encrypt failed"))?;
     let mut buf = Vec::with_capacity(4 + 4 + 12 + 16 + ct.len());
     buf.extend_from_slice(b"QCK2");
     buf.extend_from_slice(&1u32.to_be_bytes());
@@ -270,7 +272,7 @@ impl AgentConfigManager {
         let cfg = (|| -> std::io::Result<AgentConfig> {
             let key = read_key(&self.key_path)?;
             let v = decrypt_from_file(&key, &self.access_path)?;
-            Ok(AgentConfig::from_json(&v.get("data").unwrap_or(&Value::Null)))
+            Ok(AgentConfig::from_json(v.get("data").unwrap_or(&Value::Null)))
         })()
         .unwrap_or_default();
         self.cache = Some(cfg.clone());

@@ -71,7 +71,7 @@ fn cookie_header_matching(doc: &Value, request_host: &str, request_path: &str) -
         .as_array()
         .into_iter()
         .flatten()
-        .filter(|c| c["expires"].as_i64().map_or(true, |v| v > now))
+        .filter(|c| c["expires"].as_i64().is_none_or(|v| v > now))
         .filter(|c| {
             let Some(name) = c["name"].as_str() else {
                 return false;
@@ -101,26 +101,70 @@ fn cookie_header_matching(doc: &Value, request_host: &str, request_path: &str) -
     cookies.sort_by_key(|c| std::cmp::Reverse(c["path"].as_str().unwrap_or("/").len()));
     cookies
         .iter()
-        .map(|c| {
-            format!(
-                "{}={}",
-                c["name"].as_str().unwrap(),
-                c["value"].as_str().unwrap()
-            )
-        })
+        // The upstream filter already guarantees both fields are strings; going through
+        // `filter_map` means a future change to that filter degrades to "cookie omitted"
+        // rather than a panic on the request path.
+        .filter_map(|c| Some(format!("{}={}", c["name"].as_str()?, c["value"].as_str()?)))
         .collect::<Vec<_>>()
         .join("; ")
 }
+pub(crate) fn earliest_critical_cookie_expiry_ms(doc: &Value) -> Option<i64> {
+    let now = now_ms();
+    doc["cookies"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|c| {
+            let name = c["name"].as_str().unwrap_or("");
+            matches!(name, "__pus" | "__kp" | "__kps" | "__uid" | "__puus")
+        })
+        .filter_map(|c| c["expires"].as_i64())
+        .filter(|&exp| exp > now)
+        .min()
+}
+
+pub(crate) fn aux_creds_present(doc: &Value) -> bool {
+    let aux = &doc["auxAuth"];
+    aux["ticket"].as_str().is_some_and(|s| !s.is_empty())
+        && aux["uid"].as_str().is_some_and(|s| !s.is_empty())
+        && aux["nick"].as_str().is_some_and(|s| !s.is_empty())
+}
+
+pub(crate) fn device_id_or_new(doc: &Value) -> String {
+    if let Some(existing) = doc["auxAuth"]["did"].as_str().filter(|s| !s.is_empty()) {
+        return existing.to_owned();
+    }
+    uuid::Uuid::new_v4().simple().to_string()
+}
+
+pub(crate) fn save_aux_auth(doc: &mut Value, ticket: &str, uid: &str, nick: &str) {
+    let did = device_id_or_new(doc);
+    doc["auxAuth"] = json!({
+        "ticket": ticket,
+        "uid": uid,
+        "nick": nick,
+        "did": did,
+    });
+}
+
+pub(crate) fn clear_aux_auth(doc: &mut Value) {
+    if let Some(obj) = doc.as_object_mut() {
+        obj.remove("auxAuth");
+    }
+}
+
 pub(crate) fn account_state(doc: &Value) -> Value {
     let account = &doc["account"];
+    let logged_in = !cookie_header(doc).is_empty() && doc["expired"] != true;
     json!({
-        "loggedIn": !cookie_header(doc).is_empty() && doc["expired"] != true,
+        "loggedIn": logged_in,
         "expired": doc["expired"] == true && doc["cookies"].as_array().is_some_and(|a| !a.is_empty()),
         "nickname": account["nickname"].as_str().unwrap_or(""),
         "avatar": inline_avatar(&account["avatar"]).unwrap_or(""),
         "memberLabel": member_label(account),
         "memberTier": normalized_member_tier_token(account["memberTier"].as_str().unwrap_or("")),
-        "userId": account["userId"].as_str().unwrap_or("")
+        "userId": account["userId"].as_str().unwrap_or(""),
+        "fastCredReady": logged_in && aux_creds_present(doc)
     })
 }
 pub(crate) fn member_label(account: &Value) -> &str {
@@ -351,12 +395,13 @@ pub(crate) fn settings(doc: &Value) -> Value {
         json!({
             "downloadDir":dirs::download_dir().unwrap_or_else(std::env::temp_dir).to_string_lossy(),
             "askDownloadDir":false,
-            "uploadConcurrency":2,
+            "uploadConcurrency":3,
             "downloadConcurrency":2,
+            "downloadChannel":"fast",
             "downloadParallel":16,
             "backgroundMetadataTimeoutSeconds":6,
             "downloadStrategy":"auto",
-            "uploadPartConcurrency":3,
+            "uploadPartConcurrency":4,
             "theme":"light",
             "aiBetaEnabled":false,
             "floatingTransferBall":false,
@@ -414,6 +459,13 @@ pub(crate) fn merge_settings(mut base: Value, patch: Value) -> Value {
         .filter(|s| ["auto", "sequential", "parallel"].contains(s))
     {
         base["downloadStrategy"] = json!(strategy);
+    }
+    if let Some(ch) = p
+        .get("downloadChannel")
+        .and_then(Value::as_str)
+        .filter(|s| ["fast", "standard"].contains(s))
+    {
+        base["downloadChannel"] = json!(ch);
     }
     if let Some(theme) = p.get("theme") {
         base["theme"] = json!(if theme == "dark" { "dark" } else { "light" });
@@ -732,7 +784,9 @@ mod tests {
     fn settings_strategies_and_stable_identity_have_no_credential_fallback() {
         let defaults = settings(&json!({}));
         assert_eq!(defaults["downloadParallel"], 16);
-        assert_eq!(defaults["uploadPartConcurrency"], 3);
+        assert_eq!(defaults["uploadConcurrency"], 3);
+        assert_eq!(defaults["uploadPartConcurrency"], 4);
+        assert_eq!(defaults["downloadChannel"], "fast");
         assert_eq!(defaults["downloadStrategy"], "auto");
         let patched = merge_settings(defaults, json!({"downloadStrategy":"parallel"}));
         assert_eq!(patched["downloadStrategy"], "parallel");

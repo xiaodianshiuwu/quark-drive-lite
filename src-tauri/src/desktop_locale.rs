@@ -61,32 +61,6 @@ pub fn macos_text(table: &str, key: &str, fallback: &str) -> String {
     )
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn system_language_order_and_chinese_scripts() {
-        assert_eq!(catalog_locale(["fr-CA", "zh-CN"]), "fr");
-        assert_eq!(catalog_locale(["sv-SE", "ja-JP", "en"]), "ja");
-        assert_eq!(catalog_locale(["zh_HK"]), "zh-hant");
-        assert_eq!(catalog_locale(["zh-Hans-SG"]), "zh-hans");
-        assert_eq!(catalog_locale(["C.UTF-8"]), "en");
-    }
-
-    #[test]
-    fn every_locale_has_all_desktop_messages() {
-        let rows = catalog().as_object().unwrap();
-        let english = rows["en"].as_object().unwrap();
-        for row in rows.values() {
-            let row = row.as_object().unwrap();
-            assert_eq!(row.len(), english.len());
-            assert!(english
-                .keys()
-                .all(|key| row[key].as_str().is_some_and(|value| !value.is_empty())));
-        }
-    }
-}
 
 pub fn pick_dirs_title(params: &serde_json::Value) -> &'static str {
     let key = if params["purpose"].as_str() == Some("upload") {
@@ -122,5 +96,32 @@ pub fn confirmation(params: &serde_json::Value) -> (&str, &str, &str) {
             params["message"].as_str().unwrap_or(""),
             params["detail"].as_str().unwrap_or(""),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn system_language_order_and_chinese_scripts() {
+        assert_eq!(catalog_locale(["fr-CA", "zh-CN"]), "fr");
+        assert_eq!(catalog_locale(["sv-SE", "ja-JP", "en"]), "ja");
+        assert_eq!(catalog_locale(["zh_HK"]), "zh-hant");
+        assert_eq!(catalog_locale(["zh-Hans-SG"]), "zh-hans");
+        assert_eq!(catalog_locale(["C.UTF-8"]), "en");
+    }
+
+    #[test]
+    fn every_locale_has_all_desktop_messages() {
+        let rows = catalog().as_object().unwrap();
+        let english = rows["en"].as_object().unwrap();
+        for row in rows.values() {
+            let row = row.as_object().unwrap();
+            assert_eq!(row.len(), english.len());
+            assert!(english
+                .keys()
+                .all(|key| row[key].as_str().is_some_and(|value| !value.is_empty())));
+        }
     }
 }

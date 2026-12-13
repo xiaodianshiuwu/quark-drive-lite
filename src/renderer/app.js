@@ -61,12 +61,13 @@
     settings: {
       downloadDir: '',
       askDownloadDir: false,
-      uploadConcurrency: 2,
+      uploadConcurrency: 3,
       downloadConcurrency: 2,
       downloadParallel: 16,
       downloadStrategy: 'auto',
+      downloadChannel: 'fast',
       backgroundMetadataTimeoutSeconds: 6,
-      uploadPartConcurrency: 3,
+      uploadPartConcurrency: 4,
       theme: 'light',
       aiBetaEnabled: false,
       serverOptIn: false,
@@ -107,6 +108,13 @@
       shareSaveOk: 0,
       shareDirectDlOk: 0,
       clipboardAutoDetect: 0
+    },
+    betaMetrics: {
+      qrLoginAttempts: 0,
+      qrLoginOk: 0,
+      channelSwitches: 0,
+      couponChecks: 0,
+      couponConsumes: 0
     },
     recycle: {
       items: [],
@@ -698,6 +706,9 @@
   }
 
   async function doLogin() {
+    if (API.runtime === 'web' && API.has('auth', 'qrStart') && API.has('auth', 'qrPoll')) {
+      return doQrLogin();
+    }
     try {
       var s = await API.auth.login();
       if (s && s.loginPending) return;
@@ -714,6 +725,166 @@
       } else {
         reportError(err, '登录失败');
       }
+    }
+  }
+
+  async function doQrLogin() {
+    if (!API.has('auth', 'qrStart') || !API.has('auth', 'qrPoll')) {
+      return doLogin();
+    }
+    state.betaMetrics.qrLoginAttempts += 1;
+    var closed = false;
+    var timer = null;
+    var activeToken = '';
+    var activeReqId = '';
+
+    await new Promise(function (resolve) {
+      openOverlay(function (ui) {
+        function stopPoll() {
+          closed = true;
+          if (timer) { clearTimeout(timer); timer = null; }
+        }
+        ui.setResolve(function (v) { stopPoll(); resolve(v); });
+        var head = h('div', 'dlg-head');
+        head.appendChild(icon('user', 'dlg-ic'));
+        head.appendChild(h('h3', 'dlg-title', '夸克 App 扫码登录'));
+        ui.panel.appendChild(head);
+
+        var box = h('div', 'qr-modal-box');
+        var svgWrap = h('div', 'qr-svg-wrap');
+        svgWrap.textContent = '正在生成二维码…';
+        var statusEl = h('div', 'qr-status-text', '请使用夸克手机 App 扫描二维码（可自动激活快传通道）');
+        box.appendChild(svgWrap);
+        box.appendChild(statusEl);
+        ui.panel.appendChild(box);
+
+        var foot = h('div', 'dlg-foot');
+        var refreshBtn = h('button', 'btn btn-sm', '刷新二维码');
+        refreshBtn.type = 'button';
+        var closeBtn = h('button', 'btn btn-sm btn-ghost', '关闭');
+        closeBtn.type = 'button';
+        closeBtn.addEventListener('click', function () { ui.close(false); });
+        foot.appendChild(refreshBtn);
+        foot.appendChild(closeBtn);
+        ui.panel.appendChild(foot);
+
+        function mountSvg(svgText) {
+          svgWrap.textContent = '';
+          try {
+            var doc = new DOMParser().parseFromString(String(svgText || ''), 'image/svg+xml');
+            var svg = doc && doc.documentElement;
+            if (svg && svg.nodeName && svg.nodeName.toLowerCase() === 'svg') {
+              svgWrap.appendChild(document.importNode(svg, true));
+              return;
+            }
+          } catch (_) {}
+          svgWrap.textContent = '二维码渲染失败，请点击刷新';
+        }
+
+        async function startQr() {
+          if (timer) { clearTimeout(timer); timer = null; }
+          statusEl.textContent = '正在获取扫码令牌…';
+          refreshBtn.disabled = true;
+          try {
+            var res = await API.auth.qrStart();
+            if (closed) return;
+            activeToken = res && res.token ? String(res.token) : '';
+            activeReqId = res && res.requestId ? String(res.requestId) : '';
+            mountSvg(res && res.qrSvg ? res.qrSvg : '');
+            statusEl.textContent = '请使用夸克 App 扫码并在手机上确认登录';
+            refreshBtn.disabled = false;
+            schedulePoll();
+          } catch (err) {
+            if (closed) return;
+            refreshBtn.disabled = false;
+            statusEl.textContent = friendlyErrorMessage(API.normalizeError(err, '获取二维码失败'), '获取二维码失败，请重试');
+          }
+        }
+
+        function schedulePoll() {
+          if (closed || !activeToken) return;
+          timer = setTimeout(async function () {
+            if (closed || !activeToken) return;
+            try {
+              var p = await API.auth.qrPoll({ token: activeToken, requestId: activeReqId });
+              if (closed) return;
+              if (p && p.state === 'ok') {
+                state.betaMetrics.qrLoginOk += 1;
+                invalidateDirCache();
+                applyAccount(p.account || { loggedIn: true, expired: false, fastCredReady: true });
+                clearExpiredBanner();
+                toast('ok', '扫码登录成功，快传通道已就绪');
+                refreshQuota();
+                if (state.view === 'files') reloadCurrent();
+                else pendingFilesRefresh = true;
+                ui.close(true);
+                return;
+              }
+              if (p && p.state === 'expired') {
+                statusEl.textContent = '二维码已过期，请点击“刷新二维码”重新扫码';
+                return;
+              }
+              schedulePoll();
+            } catch (err) {
+              if (closed) return;
+              statusEl.textContent = friendlyErrorMessage(API.normalizeError(err, '扫码状态检查失败'), '轮询失败，请点击刷新重试');
+            }
+          }, 2000);
+        }
+
+        refreshBtn.addEventListener('click', startQr);
+        startQr();
+      });
+    });
+  }
+
+  async function maybeOfferCouponBanner(maxSizeBytes) {
+    if (!maxSizeBytes || maxSizeBytes < 50 * 1024 * 1024) return;
+    if (!API.has('coupon', 'check') || !API.has('coupon', 'consume')) return;
+    var tier = (state.account && state.account.memberTier) ? String(state.account.memberTier).toUpperCase() : 'UNKNOWN';
+    if (tier !== 'NORMAL' && tier !== 'UNKNOWN') return;
+    state.betaMetrics.couponChecks += 1;
+    try {
+      var res = await API.coupon.check();
+      if (!res || !res.available || !res.productId) return;
+      var dur = Number(res.durationSec) || 30;
+      banner('coupon', 'info', '检测到可用 ' + dur + ' 秒极速下载体验券（一次性约 2 倍提速），是否立即激活？', [
+        {
+          label: '立即激活加速券',
+          primary: true,
+          onClick: async function () {
+            clearBanner('coupon');
+            try {
+              state.betaMetrics.couponConsumes += 1;
+              await API.coupon.consume({ productId: res.productId, durationSec: dur });
+              toast('ok', '加速体验券已激活（' + dur + ' 秒），当前大文件下载将享受加速');
+            } catch (err) {
+              reportError(err, '激活加速体验券失败');
+            }
+          }
+        },
+        {
+          label: '暂不使用',
+          onClick: function () { clearBanner('coupon'); }
+        }
+      ]);
+    } catch (_) {}
+  }
+
+  function renderFastChannelBanner() {
+    if (!el.transferFastBanner) return;
+    var ch = state.settings.downloadChannel || 'fast';
+    if (ch !== 'fast') {
+      el.transferFastBanner.hidden = true;
+      return;
+    }
+    el.transferFastBanner.hidden = false;
+    var needsQr = !!(state.account && state.account.loggedIn && state.account.fastCredReady === false);
+    if (el.btnBannerQrActivate) el.btnBannerQrActivate.hidden = !needsQr;
+    if (el.transferFastBannerText) {
+      el.transferFastBannerText.textContent = needsQr
+        ? '当前登录态来自旧版网页登录，重新扫码即可激活快传通道（目前自动使用普通通道下载）。'
+        : '当前下载默认优先使用快传通道（Beta 全账号统一测试）。VIP 如感觉快传偏慢，可一键切回普通通道。';
     }
   }
 
@@ -5245,6 +5416,11 @@
             } while (start < entries.length && payload.fids.length < 1500 && bytesEst < 480 * 1024);
             if (relDirs.some(function (segs) { return segs.length > 0; })) payload.relDirs = relDirs;
             var ids = await API.transfer.download(payload);
+            var maxSz = 0;
+            for (var si = 0; si < payload.sizes.length; si++) {
+              if (Number(payload.sizes[si]) > maxSz) maxSz = Number(payload.sizes[si]);
+            }
+            maybeOfferCouponBanner(maxSz);
             queued += Array.isArray(ids) ? ids.length : payload.fids.length;
           }
           if (queued) {
@@ -5358,6 +5534,12 @@
         queued += Array.isArray(ids) ? ids.length : payload.fids.length;
       }
       if (queued) {
+        var maxDownloadSz = 0;
+        for (var ei = 0; ei < entries.length; ei++) {
+          var esz = Number(entries[ei] && entries[ei].size);
+          if (esz > maxDownloadSz) maxDownloadSz = esz;
+        }
+        maybeOfferCouponBanner(maxDownloadSz);
         toast(queued === entries.length ? 'ok' : 'warn', '已将 ' + queued + ' 个文件加入下载队列'
           + (queued < entries.length ? '，其余文件尚未入队' : ''));
       }
@@ -5688,7 +5870,7 @@
   }
 
   function transferRowSig(t) {
-    return [t.status, t.transferred, t.size, t.speed, t.eta, t.error || '', t.errorCode || '', t.attempts || 0, t.name || '', t.localDir || '', !!t.persistenceWarning].join('|');
+    return [t.status, t.transferred, t.size, t.speed, t.eta, t.error || '', t.errorCode || '', t.attempts || 0, t.name || '', t.localDir || '', !!t.persistenceWarning, t.channel || '', t.fallbackReason || ''].join('|');
   }
 
   function createTransferRow(t) {
@@ -5708,6 +5890,9 @@
     tname.title = t.name;
     line1.appendChild(tname);
     line1.appendChild(h('span', 'tdir ' + (t.kind === 'upload' ? 'up' : 'down'), t.kind === 'upload' ? '上传' : '下载'));
+    var tchannel = h('span', 'tchannel', '');
+    tchannel.hidden = true;
+    line1.appendChild(tchannel);
     var tpct = h('span', 'tpct', '');
     line1.appendChild(tpct);
     info.appendChild(line1);
@@ -5743,6 +5928,7 @@
     row._refs = {
       select: select,
       tname: tname,
+      tchannel: tchannel,
       tpct: tpct,
       barFill: barFill,
       stateEl: stateEl,
@@ -5769,6 +5955,26 @@
     }
     var pctLabel = Math.round(pct) + '%';
     if (r.tpct.textContent !== pctLabel) r.tpct.textContent = pctLabel;
+    if (r.tchannel) {
+      if (t.kind === 'download' && t.channel === 'fast') {
+        r.tchannel.hidden = false;
+        r.tchannel.className = 'tchannel tchannel-fast';
+        r.tchannel.textContent = '快传';
+        r.tchannel.title = '当前任务走快传通道';
+      } else if (t.kind === 'download' && t.channel === 'standard' && t.fallbackReason && t.fallbackReason !== 'user_standard' && t.fallbackReason !== 'share_direct') {
+        r.tchannel.hidden = false;
+        r.tchannel.className = 'tchannel tchannel-fallback';
+        r.tchannel.textContent = '已回退普通';
+        r.tchannel.title = '快传暂不可用，已自动无感回退普通通道（' + t.fallbackReason + '）';
+      } else if (t.kind === 'download' && t.channel === 'standard') {
+        r.tchannel.hidden = false;
+        r.tchannel.className = 'tchannel tchannel-standard';
+        r.tchannel.textContent = '普通';
+        r.tchannel.title = '当前任务走普通通道';
+      } else {
+        r.tchannel.hidden = true;
+      }
+    }
     var fullTitle = t.name + (t.localDir ? (' — ' + t.localDir) : '');
     if (r.tname.textContent !== t.name) r.tname.textContent = t.name;
     if (r.tname.title !== fullTitle) r.tname.title = fullTitle;
@@ -5966,6 +6172,7 @@
       return;
     }
     state.transfersDirty = false;
+    renderFastChannelBanner();
     var list = state.transfers || [];
     var matching = list.filter(matchTransferFilter);
     var pageCount = Math.max(1, Math.ceil(matching.length / TRANSFER_PAGE_SIZE));
@@ -7861,12 +8068,13 @@
         state.settings = {
           downloadDir: s.downloadDir || '',
           askDownloadDir: s.askDownloadDir === true,
-          uploadConcurrency: Math.max(1, Number(s.uploadConcurrency) || 2),
+          uploadConcurrency: Math.max(1, Number(s.uploadConcurrency) || 3),
           downloadConcurrency: Math.max(1, Number(s.downloadConcurrency) || 2),
           downloadParallel: Math.max(1, Number(s.downloadParallel) || 16),
           backgroundMetadataTimeoutSeconds: s.backgroundMetadataTimeoutSeconds == null ? 6 : minInt(s.backgroundMetadataTimeoutSeconds, 0, 6),
           downloadStrategy: ['auto', 'sequential', 'parallel'].indexOf(s.downloadStrategy) >= 0 ? s.downloadStrategy : 'auto',
-          uploadPartConcurrency: Math.max(1, Number(s.uploadPartConcurrency) || 3),
+          downloadChannel: s.downloadChannel === 'standard' ? 'standard' : 'fast',
+          uploadPartConcurrency: Math.max(1, Number(s.uploadPartConcurrency) || 4),
           theme: s.theme === 'dark' ? 'dark' : 'light',
           aiBetaEnabled: s.aiBetaEnabled === true,
           serverOptIn: s.serverOptIn === true,
@@ -7908,6 +8116,8 @@
     if (el.upPart) el.upPart.value = state.settings.uploadPartConcurrency;
     if (el.downParallel) el.downParallel.value = state.settings.downloadParallel;
     if (el.downStrategy) el.downStrategy.value = state.settings.downloadStrategy;
+    if (el.downChannel) el.downChannel.value = state.settings.downloadChannel || 'fast';
+    renderFastChannelBanner();
     var manualParallel = $('manual-download-parallel');
     if (manualParallel) manualParallel.hidden = state.settings.downloadStrategy !== 'parallel';
     if (el.metadataTimeout) el.metadataTimeout.value = state.settings.backgroundMetadataTimeoutSeconds;
@@ -8737,9 +8947,15 @@
           theme: state.settings.theme === 'dark' ? 'dark' : 'light',
           viewMode: state.settings.viewMode === 'grid' ? 'grid' : 'list',
           downloadStrategy: state.settings.downloadStrategy || 'auto',
+          downloadChannel: state.settings.downloadChannel || 'fast',
           downloadParallel: Number(state.settings.downloadParallel) || 16,
           downloadConcurrency: Number(state.settings.downloadConcurrency) || 2,
-          uploadPartConcurrency: Number(state.settings.uploadPartConcurrency) || 3,
+          uploadPartConcurrency: Number(state.settings.uploadPartConcurrency) || 4,
+          qrLoginAttempts: state.betaMetrics.qrLoginAttempts,
+          qrLoginOk: state.betaMetrics.qrLoginOk,
+          channelSwitches: state.betaMetrics.channelSwitches,
+          couponChecks: state.betaMetrics.couponChecks,
+          couponConsumes: state.betaMetrics.couponConsumes,
           floatingBall: !!state.settings.floatingTransferBall,
           floatingUnarchive: !!state.settings.floatingUnarchiveWindow,
           aiBeta: !!state.settings.aiBetaEnabled,
@@ -9227,7 +9443,14 @@
         updateCrumbScrollBtns();
       }
       scheduleRows();
-      if (pendingFilesRefresh) silentRefreshFiles();
+      if (pendingFilesRefresh) {
+        if (!state.items.length && state.account.loggedIn && !state.loading) {
+          pendingFilesRefresh = false;
+          reloadCurrent();
+        } else {
+          silentRefreshFiles();
+        }
+      }
     }
     if (view === 'recycle') {
       var hadPendingRecycle = pendingRecycleRefresh;
@@ -9858,6 +10081,19 @@
     if (el.downStrategy) el.downStrategy.addEventListener('change', function () {
       saveSettings({ downloadStrategy: el.downStrategy.value });
     });
+    if (el.downChannel) el.downChannel.addEventListener('change', function () {
+      state.betaMetrics.channelSwitches += 1;
+      saveSettings({ downloadChannel: el.downChannel.value });
+      renderFastChannelBanner();
+    });
+    if (el.btnSwitchStandard) el.btnSwitchStandard.addEventListener('click', async function () {
+      state.betaMetrics.channelSwitches += 1;
+      await saveSettings({ downloadChannel: 'standard' });
+      renderFastChannelBanner();
+      toast('ok', '已切换为普通下载通道，新任务及恢复任务生效');
+    });
+    if (el.btnBannerQrActivate) el.btnBannerQrActivate.addEventListener('click', doQrLogin);
+    if (el.btnQrLogin2) el.btnQrLogin2.addEventListener('click', doQrLogin);
     if (el.setHubOptIn) {
       el.setHubOptIn.addEventListener('click', function (e) {
         var b = e.target.closest ? e.target.closest('.seg') : null;
@@ -10026,7 +10262,14 @@
     window.addEventListener('blur', function () { closeCtx(); closeCrumbMenu(); });
     document.addEventListener('visibilitychange', function () {
       if (document.hidden) return;
-      if (pendingFilesRefresh) silentRefreshFiles();
+      if (pendingFilesRefresh) {
+        if (!state.items.length && state.account.loggedIn && !state.loading) {
+          pendingFilesRefresh = false;
+          reloadCurrent();
+        } else {
+          silentRefreshFiles();
+        }
+      }
       if (Date.now() - lastQuotaAttemptAt >= QUOTA_REFRESH_MS) {
         silentRefreshAccountAndQuota({ force: true });
       }
@@ -10375,6 +10618,12 @@
     el.downParallel = $('set-down-parallel');
     el.metadataTimeout = $('set-metadata-timeout');
     el.downStrategy = $('set-down-strategy');
+    el.downChannel = $('set-down-channel');
+    el.transferFastBanner = $('transfer-fast-banner');
+    el.transferFastBannerText = $('transfer-fast-banner-text');
+    el.btnSwitchStandard = $('btn-switch-standard');
+    el.btnBannerQrActivate = $('btn-banner-qr-activate');
+    el.btnQrLogin2 = $('btn-qr-login-2');
     el.setPerfWarn = $('set-perf-warn');
     el.setPerfWarnText = $('set-perf-warn-text');
     el.themeSeg = $('set-theme');

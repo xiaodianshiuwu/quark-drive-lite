@@ -3,6 +3,7 @@ pub mod diagnostics;
 mod files;
 pub mod hot_ui;
 pub mod hub;
+pub mod qr;
 mod session;
 mod share;
 mod store;
@@ -71,6 +72,95 @@ fn fresh_binding() -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// Zeroizing snapshot of auxiliary auth fields captured during native QR login.
+pub struct AuxAuthSnapshot {
+    pub ticket: String,
+    pub uid: String,
+    pub nick: String,
+    pub device_id: String,
+}
+
+impl Drop for AuxAuthSnapshot {
+    fn drop(&mut self) {
+        fn wipe(s: &mut String) {
+            // SAFETY: String's backing buffer is valid writable memory of len bytes.
+            unsafe {
+                let bytes = s.as_bytes_mut();
+                for b in bytes.iter_mut() {
+                    std::ptr::write_volatile(b, 0);
+                }
+            }
+            s.clear();
+        }
+        wipe(&mut self.ticket);
+        wipe(&mut self.uid);
+        wipe(&mut self.nick);
+        wipe(&mut self.device_id);
+    }
+}
+
+/// Decides whether a free-tier download is large enough to justify offering a 30s speed coupon.
+pub fn worth_consuming_coupon(size_bytes: u64, member_tier: &str) -> bool {
+    member_tier == "NORMAL" && size_bytes >= 50 * 1024 * 1024
+}
+
+/// Lightweight background scheduler that refreshes session cookies before critical expiry.
+pub struct KeepaliveScheduler {
+    last_attempt_ms: std::sync::atomic::AtomicI64,
+    last_success_ms: std::sync::atomic::AtomicI64,
+}
+
+impl Default for KeepaliveScheduler {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl KeepaliveScheduler {
+    const NORMAL_INTERVAL_MS: i64 = 4 * 60 * 60 * 1000;
+    const EXPIRY_LEAD_MS: i64 = 24 * 60 * 60 * 1000;
+    const RETRY_COOLDOWN_MS: i64 = 5 * 60 * 1000;
+
+    pub fn new() -> Self {
+        Self {
+            last_attempt_ms: std::sync::atomic::AtomicI64::new(0),
+            last_success_ms: std::sync::atomic::AtomicI64::new(0),
+        }
+    }
+
+    pub fn should_run(&self, now_ms: i64, earliest_expiry_ms: Option<i64>) -> bool {
+        use std::sync::atomic::Ordering;
+        let last_attempt = self.last_attempt_ms.load(Ordering::Relaxed);
+        if last_attempt > 0 && now_ms.saturating_sub(last_attempt) < Self::RETRY_COOLDOWN_MS {
+            return false;
+        }
+        if let Some(exp) = earliest_expiry_ms {
+            if exp > now_ms && exp.saturating_sub(now_ms) <= Self::EXPIRY_LEAD_MS {
+                return true;
+            }
+        }
+        let last_ok = self.last_success_ms.load(Ordering::Relaxed);
+        last_ok == 0 || now_ms.saturating_sub(last_ok) >= Self::NORMAL_INTERVAL_MS
+    }
+
+    pub async fn tick(&self, core: &Core) -> Option<Result<Value>> {
+        use std::sync::atomic::Ordering;
+        core.account_key()?;
+        let now = session::now_ms();
+        let earliest = core.earliest_critical_cookie_expiry_ms();
+        if !self.should_run(now, earliest) {
+            return None;
+        }
+        self.last_attempt_ms.store(now, Ordering::Relaxed);
+        let res = core.flush_session_keepalive().await;
+        if res.is_ok() {
+            self.last_success_ms
+                .store(session::now_ms(), Ordering::Relaxed);
+        }
+        Some(res)
+    }
+}
+
 #[derive(Clone)]
 pub struct Core {
     inner: Arc<Inner>,
@@ -89,6 +179,7 @@ struct State {
     session_generation: u64,
     member_requests: [Weak<MemberRequest>; 2],
     tuning: tuning::TuningProfile,
+    qr_cookies: std::collections::HashMap<String, (std::time::Instant, String)>,
 }
 
 impl Core {
@@ -129,16 +220,23 @@ impl Core {
                     session_generation: 0,
                     member_requests: Default::default(),
                     tuning,
+                    qr_cookies: std::collections::HashMap::new(),
                 }),
             }),
         })
     }
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, State> {
+        self.inner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
     pub fn tuning(&self) -> tuning::TuningProfile {
-        self.inner.state.lock().unwrap().tuning.clone()
+        self.lock_state().tuning.clone()
     }
     pub fn apply_tuning(&self, patch: &Value) -> Result<tuning::TuningProfile> {
         let next = {
-            let mut state = self.inner.state.lock().unwrap();
+            let mut state = self.lock_state();
             let merged = tuning::TuningProfile::from_patch(&state.tuning, patch)?;
             if merged != state.tuning {
                 merged.save_to_dir(&self.inner.profile)?;
@@ -150,7 +248,7 @@ impl Core {
     }
     pub fn reset_tuning(&self) -> Result<tuning::TuningProfile> {
         let defaults = tuning::TuningProfile::default();
-        let mut state = self.inner.state.lock().unwrap();
+        let mut state = self.lock_state();
         defaults.save_to_dir(&self.inner.profile)?;
         state.tuning = defaults.clone();
         Ok(defaults)
@@ -163,7 +261,7 @@ impl Core {
     }
     /// Strictly zero-PII normalized membership speed tier cached from `/1/clouddrive/member`.
     pub fn member_tier(&self) -> String {
-        let state = self.inner.state.lock().unwrap();
+        let state = self.lock_state();
         session::normalized_member_tier_token(
             state.document["account"]["memberTier"]
                 .as_str()
@@ -175,17 +273,47 @@ impl Core {
         self.inner.profile.clone()
     }
     pub fn cookie_header(&self) -> String {
-        session::cookie_header(&self.inner.state.lock().unwrap().document)
+        session::cookie_header(&self.lock_state().document)
     }
     /// A CDN may receive only Cookies whose original host/domain and path match.
     /// HTTP, external hosts and URL userinfo always receive an empty header.
     pub fn cookie_header_for_url(&self, url: &Url) -> String {
-        session::cookie_header_for_url(&self.inner.state.lock().unwrap().document, url)
+        session::cookie_header_for_url(&self.lock_state().document, url)
+    }
+    pub fn earliest_critical_cookie_expiry_ms(&self) -> Option<i64> {
+        session::earliest_critical_cookie_expiry_ms(&self.lock_state().document)
+    }
+    pub fn aux_auth(&self) -> Option<AuxAuthSnapshot> {
+        let state = self.lock_state();
+        if !session::aux_creds_present(&state.document) {
+            return None;
+        }
+        let aux = &state.document["auxAuth"];
+        Some(AuxAuthSnapshot {
+            ticket: aux["ticket"].as_str()?.to_owned(),
+            uid: aux["uid"].as_str()?.to_owned(),
+            nick: aux["nick"].as_str()?.to_owned(),
+            device_id: session::device_id_or_new(&state.document),
+        })
+    }
+    pub async fn flush_session_keepalive(&self) -> Result<Value> {
+        let generation = self.session_generation();
+        if self.cookie_header().is_empty() {
+            return Ok(json!({ "ok": false, "refreshed": false }));
+        }
+        let _ = self
+            .get_in_session(generation, "/1/clouddrive/config", &[])
+            .await?;
+        Ok(json!({
+            "ok": true,
+            "refreshed": true,
+            "nextExpiryMs": self.earliest_critical_cookie_expiry_ms(),
+        }))
     }
     /// A generation is valid only for this running Core instance. It changes on
     /// successful login replacement/logout, never during ordinary Cookie rotation.
     pub fn session_generation(&self) -> u64 {
-        self.inner.state.lock().unwrap().session_generation
+        self.lock_state().session_generation
     }
     pub fn ensure_session(&self, generation: u64) -> Result<()> {
         if self.session_generation() != generation {
@@ -197,7 +325,7 @@ impl Core {
     /// Durable login binding. It survives process restarts and Cookie rotation;
     /// replacing a login intentionally prevents old tasks from crossing accounts.
     pub fn account_key(&self) -> Option<String> {
-        let state = self.inner.state.lock().unwrap();
+        let state = self.lock_state();
         if session::account_state(&state.document)["loggedIn"] != true {
             return None;
         }
@@ -219,7 +347,7 @@ impl Core {
         Ok(session::cookie_header(&json!({"cookies": normalized})))
     }
     pub fn settings(&self) -> Value {
-        session::settings(&self.inner.state.lock().unwrap().document)
+        session::settings(&self.lock_state().document)
     }
     pub fn set_settings(&self, patch: Value) -> Result<Value> {
         if !patch.is_object() {
@@ -245,6 +373,7 @@ impl Core {
             doc["expired"] = json!(false);
             doc["account"] = Value::Null;
             doc["accountBinding"] = json!(fresh_binding());
+            session::clear_aux_auth(doc);
         })
     }
     fn update(&self, change: impl FnOnce(&mut Value)) -> Result<()> {
@@ -259,7 +388,7 @@ impl Core {
         generation: u64,
         change: impl FnOnce(&mut Value) -> bool,
     ) -> Result<bool> {
-        let mut state = self.inner.state.lock().unwrap();
+        let mut state = self.lock_state();
         if generation != state.session_generation {
             return Err(Error::new("ABORTED", "账号已切换，请重新执行操作"));
         }
@@ -278,7 +407,7 @@ impl Core {
         replace_session: bool,
         change: impl FnOnce(&mut Value),
     ) -> Result<()> {
-        let mut state = self.inner.state.lock().unwrap();
+        let mut state = self.lock_state();
         if expected.is_some_and(|g| g != state.session_generation) {
             return Err(Error::new("ABORTED", "账号已切换，请重新执行操作"));
         }
@@ -334,7 +463,7 @@ impl Core {
         fetch: impl FnOnce() -> F,
     ) -> Result<Value> {
         let request = {
-            let mut state = self.inner.state.lock().unwrap();
+            let mut state = self.lock_state();
             if state.session_generation != generation {
                 return Err(Error::new("ABORTED", "账号已切换，请重新执行操作"));
             }
@@ -382,7 +511,7 @@ impl Core {
     ) -> Result<Value> {
         let url = Url::parse(url_str).unwrap();
         let cookie = {
-            let state = self.inner.state.lock().unwrap();
+            let state = self.lock_state();
             if generation != state.session_generation {
                 return Err(Error::new("ABORTED", "账号已切换，请重新执行操作"));
             }
@@ -517,7 +646,7 @@ impl Core {
             {
                 return result;
             }
-            tokio::time::sleep(Duration::from_millis(300 * (1u64 << attempt))).await;
+            tokio::time::sleep(Duration::from_millis(400 * (1u64 << (attempt * 2).min(4)))).await;
         }
         unreachable!()
     }
@@ -530,7 +659,7 @@ impl Core {
         timeout: Duration,
     ) -> Result<Value> {
         let cookie = {
-            let state = self.inner.state.lock().unwrap();
+            let state = self.lock_state();
             if state.session_generation != generation {
                 return Err(Error::new("ABORTED", "账号已切换，请重新执行操作"));
             }
@@ -610,9 +739,12 @@ impl Core {
     }
     pub async fn call(&self, method: &str, params: Value) -> Result<Value> {
         match method {
-            "auth.status" => Ok(session::account_state(
-                &self.inner.state.lock().unwrap().document,
-            )),
+            "auth.status" => Ok(session::account_state(&self.lock_state().document)),
+            "auth.qrStart" => self.qr_start().await,
+            "auth.qrPoll" => self.qr_poll(&params).await,
+            "auth.keepalive" => self.flush_session_keepalive().await,
+            "coupon.check" => self.coupon_check().await,
+            "coupon.consume" => self.coupon_consume(&params).await,
             "auth.verify" => {
                 let generation = self.session_generation();
                 let state = self.call_status();
@@ -650,6 +782,7 @@ impl Core {
                     doc["expired"] = json!(false);
                     doc["account"] = Value::Null;
                     doc["accountBinding"] = Value::Null;
+                    session::clear_aux_auth(doc);
                 })?;
                 Ok(Value::Null)
             }
@@ -710,7 +843,7 @@ impl Core {
             let max = Duration::from_secs(5);
             timeout.map_or(max, |t| t.saturating_sub(started.elapsed()).min(max))
         };
-        let cached = self.inner.state.lock().unwrap().document["account"].clone();
+        let cached = self.lock_state().document["account"].clone();
         let browser_profile = async {
             let env = self.browser_account_info(generation, timeout).await?;
             let mut profile = json!({});
@@ -794,9 +927,34 @@ impl Core {
                 account["avatarSource"] = json!(source);
             }
             if doc["account"] == account {
-                return false;
+                let mut aux_dirty = false;
+                if let Some(aux) = doc.get_mut("auxAuth").and_then(Value::as_object_mut) {
+                    if let Some(nick) = info["nickname"].as_str().filter(|s| !s.is_empty()) {
+                        if aux.get("nick").and_then(Value::as_str) != Some(nick) {
+                            aux.insert("nick".into(), json!(nick));
+                            aux_dirty = true;
+                        }
+                    }
+                    if aux.get("uid").and_then(Value::as_str).is_none_or(str::is_empty) {
+                        if let Some(uid) = info["userId"].as_str().filter(|s| !s.is_empty()) {
+                            aux.insert("uid".into(), json!(uid));
+                            aux_dirty = true;
+                        }
+                    }
+                }
+                return aux_dirty;
             }
             doc["account"] = account;
+            if let Some(aux) = doc.get_mut("auxAuth").and_then(Value::as_object_mut) {
+                if let Some(nick) = info["nickname"].as_str().filter(|s| !s.is_empty()) {
+                    aux.insert("nick".into(), json!(nick));
+                }
+                if aux.get("uid").and_then(Value::as_str).is_none_or(str::is_empty) {
+                    if let Some(uid) = info["userId"].as_str().filter(|s| !s.is_empty()) {
+                        aux.insert("uid".into(), json!(uid));
+                    }
+                }
+            }
             true
         })?;
         Ok(info)
@@ -827,7 +985,351 @@ impl Core {
     }
 
     fn call_status(&self) -> Value {
-        session::account_state(&self.inner.state.lock().unwrap().document)
+        session::account_state(&self.lock_state().document)
+    }
+
+    async fn qr_start(&self) -> Result<Value> {
+        let request_id = uuid::Uuid::new_v4().to_string();
+        let mut url = Url::parse("https://uop.quark.cn/cas/ajax/getTokenForQrcodeLogin")
+            .map_err(|_| Error::new("SERVER", "登录服务地址无效"))?;
+        url.query_pairs_mut()
+            .append_pair("client_id", "532")
+            .append_pair("v", "1.2")
+            .append_pair("request_id", &request_id);
+        let resp = self
+            .inner
+            .client
+            .get(url)
+            .header(header::REFERER, "https://pan.quark.cn/")
+            .header(header::ORIGIN, "https://pan.quark.cn")
+            .header(header::ACCEPT, "application/json, text/plain, */*")
+            .timeout(Duration::from_secs(15))
+            .send()
+            .await
+            .map_err(network_error)?;
+        if !resp.status().is_success() {
+            return Err(Error::new("SERVER", "无法获取扫码登录令牌，请稍后重试"));
+        }
+        let uop_cookie = resp
+            .headers()
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .filter_map(|h| h.to_str().ok())
+            .filter_map(|raw| cookie::Cookie::parse(raw).ok())
+            .filter(|c| !c.value().is_empty())
+            .map(|c| format!("{}={}", c.name(), c.value()))
+            .collect::<Vec<_>>()
+            .join("; ");
+        let body: Value = resp
+            .json()
+            .await
+            .map_err(|_| Error::new("SERVER", "扫码登录服务返回了无效响应"))?;
+        let token = body["data"]["members"]["token"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| Error::new("SERVER", "无法解析扫码登录令牌"))?;
+        if !uop_cookie.is_empty() {
+            let mut state = self.lock_state();
+            let now = std::time::Instant::now();
+            state
+                .qr_cookies
+                .retain(|_, (ts, _)| now.saturating_duration_since(*ts) < Duration::from_secs(600));
+            if state.qr_cookies.len() >= 8 {
+                if let Some(oldest) = state
+                    .qr_cookies
+                    .iter()
+                    .min_by_key(|(_, (ts, _))| *ts)
+                    .map(|(k, _)| k.clone())
+                {
+                    state.qr_cookies.remove(&oldest);
+                }
+            }
+            state.qr_cookies.insert(token.to_owned(), (now, uop_cookie));
+        }
+        let mut qr_url = Url::parse("https://su.quark.cn/4_eMHBJ")
+            .map_err(|_| Error::new("SERVER", "二维码链接构造失败"))?;
+        qr_url
+            .query_pairs_mut()
+            .append_pair("token", token)
+            .append_pair("client_id", "532")
+            .append_pair("ssb", "weblogin")
+            .append_pair("uc_param_str", "")
+            .append_pair(
+                "uc_biz_str",
+                "S:custom|OPT:SAREA@0|OPT:IMMERSIVE@1|OPT:BACK_BTN_STYLE@0",
+            );
+        let svg = qr::render_svg(qr_url.as_str())
+            .map_err(|_| Error::new("SERVER", "二维码渲染失败"))?;
+        Ok(json!({
+            "token": token,
+            "requestId": request_id,
+            "qrSvg": svg,
+            "expiresInSec": 180,
+        }))
+    }
+
+    async fn qr_poll(&self, params: &Value) -> Result<Value> {
+        let token = params["token"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.len() <= 256)
+            .ok_or_else(|| Error::new("INVALID_ARG", "缺少有效的扫码登录令牌"))?;
+        let request_id = params["requestId"]
+            .as_str()
+            .filter(|s| !s.is_empty() && s.len() <= 128)
+            .map(str::to_owned)
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        let mut url = Url::parse("https://uop.quark.cn/cas/ajax/getServiceTicketByQrcodeToken")
+            .map_err(|_| Error::new("SERVER", "登录服务地址无效"))?;
+        url.query_pairs_mut()
+            .append_pair("client_id", "532")
+            .append_pair("v", "1.2")
+            .append_pair("token", token)
+            .append_pair("request_id", &request_id);
+        let uop_cookie = {
+            let mut state = self.lock_state();
+            let now = std::time::Instant::now();
+            state
+                .qr_cookies
+                .retain(|_, (ts, _)| now.saturating_duration_since(*ts) < Duration::from_secs(600));
+            state.qr_cookies.get(token).map(|(_, c)| c.clone())
+        };
+        let mut req = self
+            .inner
+            .client
+            .get(url)
+            .header(header::REFERER, "https://pan.quark.cn/")
+            .header(header::ORIGIN, "https://pan.quark.cn")
+            .header(header::ACCEPT, "application/json, text/plain, */*")
+            .timeout(Duration::from_secs(15));
+        if let Some(ck) = uop_cookie.as_deref().filter(|s| !s.is_empty()) {
+            if let Ok(mut hv) = header::HeaderValue::from_str(ck) {
+                hv.set_sensitive(true);
+                req = req.header(header::COOKIE, hv);
+            }
+        }
+        let resp = req.send().await.map_err(network_error)?;
+        if !resp.status().is_success() {
+            return Err(Error::new("SERVER", "轮询扫码状态失败，请稍后重试"));
+        }
+        let body: Value = resp
+            .json()
+            .await
+            .map_err(|_| Error::new("SERVER", "扫码状态响应无效"))?;
+        let status_code = body["status"].as_i64().unwrap_or(0);
+        match status_code {
+            50004001 => return Ok(json!({ "state": "waiting" })),
+            50004002..=50004004 => {
+                self.lock_state().qr_cookies.remove(token);
+                return Ok(json!({ "state": "expired" }));
+            }
+            2000000 => {
+                self.lock_state().qr_cookies.remove(token);
+            }
+            _ => {
+                return Ok(json!({ "state": "waiting" }));
+            }
+        }
+        let st = body["data"]["members"]["service_ticket"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| Error::new("SERVER", "扫码确认成功但缺少服务票据"))?;
+        let mut info_url = Url::parse("https://pan.quark.cn/account/info")
+            .map_err(|_| Error::new("SERVER", "账号交换地址无效"))?;
+        info_url
+            .query_pairs_mut()
+            .append_pair("st", st)
+            .append_pair("lw", "scan");
+        let info_resp = self
+            .inner
+            .client
+            .get(info_url)
+            .header(header::REFERER, "https://pan.quark.cn/")
+            .header(header::ORIGIN, "https://pan.quark.cn")
+            .header(header::ACCEPT, "application/json, text/plain, */*")
+            .timeout(Duration::from_secs(20))
+            .send()
+            .await
+            .map_err(network_error)?;
+        if !info_resp.status().is_success() {
+            return Err(Error::new("SERVER", "扫码凭证交换失败，请重新扫码"));
+        }
+        let set_cookies: Vec<String> = info_resp
+            .headers()
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .filter_map(|h| h.to_str().ok().map(str::to_owned))
+            .collect();
+        let info_body: Value = info_resp
+            .json()
+            .await
+            .map_err(|_| Error::new("SERVER", "扫码账号响应无效"))?;
+        let mut parsed_cookies = Vec::new();
+        for raw in &set_cookies {
+            if let Ok(c) = cookie::Cookie::parse(raw.as_str()) {
+                let domain = c
+                    .domain()
+                    .unwrap_or("quark.cn")
+                    .trim_start_matches('.')
+                    .to_ascii_lowercase();
+                let expires = if let Some(age) = c.max_age() {
+                    Some(session::now_ms().saturating_add(age.whole_seconds().saturating_mul(1000)))
+                } else {
+                    c.expires_datetime()
+                        .map(|d| (d.unix_timestamp_nanos() / 1_000_000) as i64)
+                };
+                parsed_cookies.push(json!({
+                    "name": c.name(),
+                    "value": c.value(),
+                    "domain": domain,
+                    "path": c.path().unwrap_or("/"),
+                    "expires": expires,
+                    "hostOnly": c.domain().is_none(),
+                    "httpOnly": c.http_only().unwrap_or(false),
+                    "secure": c.secure().unwrap_or(false),
+                }));
+            }
+        }
+        let normalized = session::normalize_external(Value::Array(parsed_cookies))?;
+        if session::cookie_header(&json!({ "cookies": &normalized })).is_empty() {
+            return Err(Error::new(
+                "NEED_LOGIN",
+                "扫码登录未获得有效网盘 Cookie，请重试",
+            ));
+        }
+        let uid = ["uid", "ucid", "userId", "originUid"]
+            .iter()
+            .find_map(|k| {
+                info_body["data"][*k]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .or_else(|| info_body["data"][*k].as_u64().map(|n| n.to_string()))
+            })
+            .or_else(|| {
+                normalized
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .find(|c| c["name"] == "__uid")
+                    .and_then(|c| c["value"].as_str())
+                    .map(str::to_owned)
+            })
+            .unwrap_or_default();
+        let nick = ["nickname", "nickName", "name"]
+            .iter()
+            .find_map(|k| {
+                info_body["data"][*k]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            })
+            .unwrap_or_else(|| "quark".to_owned());
+        self.update_state(None, true, |doc| {
+            doc["cookies"] = normalized;
+            doc["expired"] = json!(false);
+            doc["account"] = Value::Null;
+            doc["accountBinding"] = json!(fresh_binding());
+            if !uid.is_empty() {
+                session::save_aux_auth(doc, st, &uid, &nick);
+            } else {
+                session::clear_aux_auth(doc);
+            }
+        })?;
+        let _ = self
+            .get_in_session(self.session_generation(), "/1/clouddrive/config", &[])
+            .await;
+        Ok(json!({
+            "state": "ok",
+            "account": self.call_status(),
+        }))
+    }
+
+    async fn coupon_check(&self) -> Result<Value> {
+        let tier = self.member_tier();
+        if tier != "NORMAL" && tier != "UNKNOWN" {
+            return Ok(json!({
+                "available": false,
+                "effective": false,
+                "status": "ALREADY_VIP",
+                "durationSec": 0,
+            }));
+        }
+        let env = self
+            .post("/1/clouddrive/dl_accel_coupon/qualification", json!({}))
+            .await;
+        match env {
+            Ok(v) => {
+                let d = &v["data"];
+                let status = d["qualification_status"]
+                    .as_str()
+                    .unwrap_or("UNQUALIFIED")
+                    .to_ascii_uppercase();
+                let coupon = &d["coupon"];
+                let product_id = coupon["product_id"].as_str().unwrap_or("").trim();
+                let duration_sec = files::number(&coupon["product_last"], 30).max(0);
+                let expired_left_ms = files::number(&coupon["expired_left"], 0).max(0);
+                let remaining_sec = expired_left_ms / 1000;
+                let accel_ratio = files::number(&d["accel_ratio"], 0).max(0);
+                let available = status == "QUALIFIED" && !product_id.is_empty();
+                let effective = status == "EFFECTIVE";
+                Ok(json!({
+                    "available": available,
+                    "effective": effective,
+                    "status": status,
+                    "productId": product_id,
+                    "durationSec": if available || effective { duration_sec } else { 0 },
+                    "remainingSec": if effective { remaining_sec } else { 0 },
+                    "accelRatio": accel_ratio,
+                }))
+            }
+            Err(e)
+                if matches!(
+                    e.code.as_str(),
+                    "COUPON_UNQUALIFIED" | "COUPON_EXPIRED" | "NOT_FOUND" | "FORBIDDEN"
+                ) =>
+            {
+                Ok(json!({
+                    "available": false,
+                    "effective": false,
+                    "status": "UNQUALIFIED",
+                    "durationSec": 0,
+                }))
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    async fn coupon_consume(&self, params: &Value) -> Result<Value> {
+        let product_id = params["productId"]
+            .as_str()
+            .or_else(|| params["product_id"].as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.len() <= 128)
+            .ok_or_else(|| Error::new("INVALID_ARG", "缺少有效的加速体验券编号"))?;
+        let duration_sec = params["durationSec"]
+            .as_i64()
+            .or_else(|| params["product_last"].as_i64())
+            .filter(|&v| v > 0 && v <= 3600)
+            .unwrap_or(30);
+        let env = self
+            .post(
+                "/1/clouddrive/dl_accel_coupon/consume",
+                json!({
+                    "product_id": product_id,
+                    "product_last": duration_sec,
+                }),
+            )
+            .await?;
+        let d = &env["data"];
+        let accel_ratio = files::number(&d["accel_ratio"], 0).max(0);
+        Ok(json!({
+            "consumed": true,
+            "durationSec": duration_sec,
+            "accelRatio": accel_ratio,
+        }))
     }
 }
 
@@ -964,17 +1466,48 @@ fn envelope_error(http_status: u16, env: &Value) -> Option<Error> {
             "SHARE_DIRECT_FORBIDDEN",
             "该分享不支持免转存直接下载，请先保存到网盘后再下载",
         )
-    } else if biz == 31001 || http_status == 401 || status == 401 {
+    } else if biz == 43004 {
+        ("INVALID_ARG", "本地系统时间偏差较大，请校准系统时间后重试")
+    } else if biz == 33303 || biz == 33310 || biz == 33401 {
+        ("COUPON_UNQUALIFIED", "当前账号暂无可用的加速体验券")
+    } else if biz == 33403 || biz == 33404 {
+        ("COUPON_EXPIRED", "加速体验券已失效或已用完")
+    } else if matches!(
+        biz,
+        14002 | 14003 | 14005 | 14007 | 14008 | 14009 | 14010 | 23001 | 23005 | 23010
+    ) {
+        ("SERVER", "服务暂时繁忙，请稍后重试")
+    } else if matches!(biz, 14004 | 14006 | 14013 | 23004) {
+        ("NOT_FOUND", "云端文件或任务不存在")
+    } else if biz == 14012 || biz == 25005 {
+        ("INVALID_ARG", "文件名或请求参数格式无效")
+    } else if biz == 14014 {
+        ("FORBIDDEN", "文字信息涉及违规")
+    } else if biz == 24005 || biz == 23006 || biz == 23018 {
+        ("CONFLICT", "文件或文件夹状态已更新，请刷新重试")
+    } else if biz == 25004 || biz == 32004 {
+        ("NO_SPACE", "文件大小超出网盘限制")
+    } else if biz == 28001 || biz == 32005 {
+        ("FORBIDDEN", "已超出账号操作次数限制")
+    } else if biz == 23027 || biz == 23035 || biz == 23039 {
+        ("FORBIDDEN", "该文件受系统保护或状态异常，无法操作")
+    } else if biz == 31001 || biz == 31003 || biz == 31004 || http_status == 401 || status == 401 {
         ("NEED_LOGIN", "登录状态已失效，请重新登录")
-    } else if biz == 31002 || http_status == 403 || status == 403 {
-        ("FORBIDDEN", "没有权限执行该操作")
+    } else if biz == 31005 || biz == 31006 || biz == 31007 {
+        ("RATE_LIMIT", "账号触发安全风控校验，请稍后再试")
+    } else if biz == 32001 || biz == 32002 || biz == 32006 {
+        ("QUOTA_EXCEEDED", "超出单次操作数量或容量限制")
+    } else if biz == 41001 || biz == 41002 || biz == 41004 || biz == 41005 {
+        ("SHARE_INVALID", "分享参数无效或链接格式不正确")
+    } else if biz == 41013 || biz == 41015 || biz == 41020 || biz == 41033 {
+        ("SHARE_FORBIDDEN", "该分享暂不可转存或下载")
     } else if biz == 22001 {
         ("FORBIDDEN", "该文件包含违规信息，无法下载或访问")
-    } else if biz == 23004 {
-        ("NOT_FOUND", "云端文件已被删除")
+    } else if biz == 31002 || http_status == 403 || status == 403 {
+        ("FORBIDDEN", "没有权限执行该操作")
     } else if biz == 21001 || http_status == 404 || status == 404 {
         ("NOT_FOUND", "资源不存在")
-    } else if http_status == 429 || status == 429 {
+    } else if http_status == 412 || status == 412 || http_status == 429 || status == 429 {
         ("RATE_LIMIT", "请求过于频繁，请稍后再试")
     } else if http_status == 409 || status == 409 {
         ("CONFLICT", "目标位置已存在同名文件或目录")
@@ -1373,5 +1906,74 @@ mod tests {
             assert_eq!(core.cookie_header(), "test_only=new");
             assert_eq!(core.call_status()["expired"], false);
         }
+    }
+
+    #[test]
+    fn envelope_error_maps_specific_biz_codes_before_generic_http_fallbacks() {
+        assert_eq!(
+            envelope_error(403, &json!({"status": 403, "code": 43004}))
+                .unwrap()
+                .code,
+            "INVALID_ARG"
+        );
+        assert_eq!(
+            envelope_error(403, &json!({"status": 403, "code": 33401}))
+                .unwrap()
+                .code,
+            "COUPON_UNQUALIFIED"
+        );
+        assert_eq!(
+            envelope_error(400, &json!({"status": 400, "code": 33303}))
+                .unwrap()
+                .code,
+            "COUPON_UNQUALIFIED"
+        );
+        assert_eq!(
+            envelope_error(400, &json!({"status": 400, "code": 33404}))
+                .unwrap()
+                .code,
+            "COUPON_EXPIRED"
+        );
+        assert_eq!(
+            envelope_error(400, &json!({"status": 400, "code": 14002}))
+                .unwrap()
+                .code,
+            "SERVER"
+        );
+        assert_eq!(
+            envelope_error(412, &json!({"status": 412, "code": 0}))
+                .unwrap()
+                .code,
+            "RATE_LIMIT"
+        );
+    }
+
+    #[test]
+    fn keepalive_scheduler_and_coupon_heuristic_behave_as_expected() {
+        let sched = KeepaliveScheduler::new();
+        let now = 1_800_000_000_000_i64;
+        assert!(sched.should_run(now, None));
+        assert!(worth_consuming_coupon(100 * 1024 * 1024, "NORMAL"));
+        assert!(!worth_consuming_coupon(10 * 1024 * 1024, "NORMAL"));
+        assert!(!worth_consuming_coupon(100 * 1024 * 1024, "SUPER_VIP"));
+    }
+
+    #[test]
+    fn aux_auth_snapshot_roundtrips_and_clears_on_replace_cookies() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = Core::open(dir.path()).unwrap();
+        core.update(|doc| {
+            session::save_aux_auth(doc, "st-token-123", "uid-42", "tester");
+        })
+        .unwrap();
+        let snap = core.aux_auth().expect("aux auth should exist");
+        assert_eq!(snap.ticket, "st-token-123");
+        assert_eq!(snap.uid, "uid-42");
+        assert_eq!(snap.nick, "tester");
+        assert!(!snap.device_id.is_empty());
+        drop(snap);
+        core.replace_cookies(json!([{"name":"__pus","value":"abc","domain":"quark.cn"}]))
+            .unwrap();
+        assert!(core.aux_auth().is_none());
     }
 }

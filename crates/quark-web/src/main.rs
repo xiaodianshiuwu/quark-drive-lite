@@ -1,5 +1,6 @@
 use futures_util::TryStreamExt;
 use http_body_util::{combinators::UnsyncBoxBody, BodyExt, Full, Limited, StreamBody};
+use hyper::header::HeaderValue;
 use hyper::{
     body::{Bytes, Frame, Incoming},
     header,
@@ -138,6 +139,29 @@ async fn main() -> HostResult<()> {
         observer.record_transfer_sample(sample)
     }));
     tokio::spawn(hub.clone().run_telemetry_flusher_loop(VERSION));
+    {
+        let keepalive_core = core.clone();
+        let keepalive_hub = hub.clone();
+        tokio::spawn(async move {
+            let scheduler = quark_core::KeepaliveScheduler::new();
+            let mut ticker = tokio::time::interval(Duration::from_secs(60));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            ticker.tick().await;
+            loop {
+                ticker.tick().await;
+                let started = std::time::Instant::now();
+                if let Some(res) = scheduler.tick(&keepalive_core).await {
+                    quark_core::diagnostics::record_rpc(
+                        &keepalive_hub,
+                        "auth.keepalive",
+                        true,
+                        started.elapsed(),
+                        &res,
+                    );
+                }
+            }
+        });
+    }
     transfers.call("transfer.list", Value::Null).await?;
     let generation = core.clone();
     let agent = AgentRuntime::new(
@@ -206,7 +230,12 @@ fn response(status: StatusCode, content_type: &'static str, body: Body) -> Reply
         .header("x-content-type-options", "nosniff")
         .header("referrer-policy", "no-referrer")
         .header("content-security-policy", "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
-        .body(body).unwrap()
+        .body(body)
+        .unwrap_or_else(|_| {
+            let mut fallback = Response::new(bytes("内部错误"));
+            *fallback.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
+            fallback
+        })
 }
 
 fn bytes(body: impl Into<Bytes>) -> Body {
@@ -340,7 +369,7 @@ async fn route(state: Arc<State>, request: Request<Incoming>) -> Reply {
                 state.session
             )
             .parse()
-            .unwrap(),
+            .unwrap_or_else(|_| HeaderValue::from_static(""))
         );
         return reply;
     }
@@ -378,7 +407,7 @@ async fn route(state: Arc<State>, request: Request<Incoming>) -> Reply {
             let after = query.split('&').find_map(|part| part.strip_prefix("after="))
                 .and_then(|value| value.parse::<u64>().ok()).unwrap_or(0);
             let mut result = {
-                let events = state.events.lock().unwrap();
+                let events = state.events.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 json!({
                     "after": events.0, "chat": events.1.iter().filter(|(index, _)| *index > after)
                         .map(|(_, event)| event).collect::<Vec<_>>(),
@@ -419,6 +448,16 @@ impl State {
                 "arch": std::env::consts::ARCH, "engineKind": self.transfers.engine_kind(),
             })),
             "app.profileInfo" => Ok(json!({"path": self.core.profile_dir(), "managed": false})),
+            "auth.qrPoll" => {
+                let result = self.core.call(method, params).await?;
+                if result["state"].as_str() == Some("ok") {
+                    let _guard = self.account.write().await;
+                    let _ = self.transfers.pause_all().await;
+                    self.agent.reset_for_account_change();
+                    self.transfers.notify_change();
+                }
+                Ok(result)
+            }
             "auth.login" | "auth.logout" => {
                 let _guard = self.account.write().await;
                 self.transfers.pause_all().await?;
@@ -549,7 +588,7 @@ impl State {
             _ if method.starts_with("agent.") || method.starts_with("chat.") => {
                 let state = self.clone();
                 let record = Arc::new(move |event| {
-                    let mut events = state.events.lock().unwrap();
+                    let mut events = state.events.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                     events.0 += 1;
                     let index = events.0;
                     events.1.push_back((index, event));
@@ -571,7 +610,15 @@ impl State {
             }
             _ if matches!(
                 method,
-                "auth.status" | "auth.verify" | "auth.quota" | "auth.getUserInfo" | "settings.get"
+                "auth.status"
+                    | "auth.verify"
+                    | "auth.quota"
+                    | "auth.getUserInfo"
+                    | "auth.qrStart"
+                    | "auth.keepalive"
+                    | "coupon.check"
+                    | "coupon.consume"
+                    | "settings.get"
             ) || method.starts_with("fs.")
                 || method.starts_with("archive.")
                 || method.starts_with("recycle.")
@@ -731,9 +778,88 @@ async fn download(state: &State, query: &str) -> Reply {
         .insert(header::CONTENT_LENGTH, meta.len().into());
     response.headers_mut().insert(
         header::CONTENT_DISPOSITION,
+        // A crafted file name can make the header value invalid; fall back to a plain
+        // ASCII attachment disposition instead of panicking the response path.
         format!("attachment; filename*=UTF-8''{name}")
             .parse()
-            .unwrap(),
+            .unwrap_or_else(|_| HeaderValue::from_static("attachment")),
     );
     response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct TempDir(PathBuf);
+    impl TempDir {
+        fn new() -> Self {
+            let p = std::env::temp_dir().join(format!("qdl-web-test-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&p).unwrap();
+            Self(p)
+        }
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn test_state(dir: &Path) -> Arc<State> {
+        let core = Core::open_no_proxy(dir).unwrap();
+        let transfers = TransferManager::open(core.clone()).unwrap();
+        #[allow(clippy::default_constructed_unit_structs)]
+        let hub = HubClient::new(core.clone(), HubConfig::from_env_or_default()).unwrap();
+        let gen_core = core.clone();
+        let agent = AgentRuntime::new(
+            dir.to_path_buf(),
+            ToolHost::new(core.clone(), transfers.clone()),
+            Arc::new(move || gen_core.session_generation()),
+        )
+        .unwrap();
+        let lock_path = dir.join("test.lock");
+        let lock = std::fs::File::create(lock_path).unwrap();
+        Arc::new(State {
+            core,
+            transfers,
+            hub,
+            agent,
+            key: "0".repeat(64),
+            session: "1".repeat(64),
+            uploads: dir.join("uploads"),
+            events: Mutex::new((0, VecDeque::new())),
+            account: tokio::sync::RwLock::new(()),
+            _lock: lock,
+        })
+    }
+
+    #[tokio::test]
+    async fn web_rpc_exposes_dec13_settings_defaults() {
+        let dir = TempDir::new();
+        let state = test_state(dir.path());
+        let s = state.call("settings.get", Value::Null).await.unwrap();
+        assert_eq!(s["downloadChannel"], "fast");
+        assert_eq!(s["uploadConcurrency"], 3);
+        assert_eq!(s["uploadPartConcurrency"], 4);
+    }
+
+    #[tokio::test]
+    async fn web_rpc_keepalive_reports_not_refreshed_when_logged_out() {
+        let dir = TempDir::new();
+        let state = test_state(dir.path());
+        let out = state.call("auth.keepalive", Value::Null).await.unwrap();
+        assert_eq!(out["ok"], false);
+        assert_eq!(out["refreshed"], false);
+    }
+
+    #[tokio::test]
+    async fn web_rpc_qr_poll_rejects_missing_token() {
+        let dir = TempDir::new();
+        let state = test_state(dir.path());
+        let err = state.call("auth.qrPoll", json!({})).await.unwrap_err();
+        assert_eq!(err.code, "INVALID_ARG");
+    }
 }

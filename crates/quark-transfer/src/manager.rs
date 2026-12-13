@@ -160,6 +160,14 @@ pub(crate) struct RunTelemetry {
     pub io_kind: Mutex<Option<String>>,
     pub os_errno: Mutex<Option<i32>>,
     upstream_biz_code: Mutex<Option<i64>>,
+    download_channel: Mutex<Option<&'static str>>,
+    delivery_dfi: Mutex<Option<String>>,
+    fallback_reason: Mutex<Option<String>>,
+    token_ms: AtomicU64,
+    http_412_count: AtomicU64,
+    fast_ramp_hit: AtomicBool,
+    coupon_used: AtomicBool,
+    coupon_ratio_milli: AtomicU64,
 }
 
 pub(crate) struct ActiveDownloadResponse<'a> {
@@ -239,7 +247,53 @@ impl RunTelemetry {
             io_kind: Mutex::new(None),
             os_errno: Mutex::new(None),
             upstream_biz_code: Mutex::new(None),
+            download_channel: Mutex::new(None),
+            delivery_dfi: Mutex::new(None),
+            fallback_reason: Mutex::new(None),
+            token_ms: AtomicU64::new(0),
+            http_412_count: AtomicU64::new(0),
+            fast_ramp_hit: AtomicBool::new(false),
+            coupon_used: AtomicBool::new(false),
+            coupon_ratio_milli: AtomicU64::new(0),
         })
+    }
+    pub(crate) fn set_download_channel(&self, channel: &'static str) {
+        if let Ok(mut g) = self.download_channel.lock() {
+            *g = Some(channel);
+        }
+    }
+    pub(crate) fn set_delivery_dfi(&self, dfi: &str) {
+        if dfi.is_empty() {
+            return;
+        }
+        if let Ok(mut g) = self.delivery_dfi.lock() {
+            *g = Some(dfi.to_string());
+        }
+    }
+    pub(crate) fn set_fallback_reason(&self, reason: &str) {
+        if reason.is_empty() {
+            return;
+        }
+        if let Ok(mut g) = self.fallback_reason.lock() {
+            *g = Some(reason.to_string());
+        }
+    }
+    pub(crate) fn set_token_ms(&self, ms: u64) {
+        self.token_ms.store(ms, Ordering::Relaxed);
+    }
+    pub(crate) fn inc_http_412(&self) {
+        self.http_412_count.fetch_add(1, Ordering::Relaxed);
+    }
+    pub(crate) fn mark_fast_ramp_hit(&self) {
+        self.fast_ramp_hit.store(true, Ordering::Relaxed);
+    }
+    #[allow(dead_code)]
+    pub(crate) fn set_coupon_used(&self, used: bool, ratio: Option<f64>) {
+        self.coupon_used.store(used, Ordering::Relaxed);
+        if let Some(r) = ratio.filter(|v| v.is_finite() && *v > 0.0) {
+            self.coupon_ratio_milli
+                .store((r * 1000.0).round() as u64, Ordering::Relaxed);
+        }
     }
     pub(crate) fn set_member_tier(&self, tier: &str) {
         if let Ok(mut g) = self.member_tier.lock() {
@@ -490,12 +544,29 @@ impl RunTelemetry {
             4 => "BYPASS",
             _ => "MIXED",
         });
+        let download_channel = self.download_channel.lock().ok().and_then(|g| *g);
+        let delivery_dfi = self.delivery_dfi.lock().ok().and_then(|g| g.clone());
+        let fallback_reason = self.fallback_reason.lock().ok().and_then(|g| g.clone());
+        let token_ms = self.token_ms.load(Ordering::Relaxed);
+        let http_412_count = self.http_412_count.load(Ordering::Relaxed);
+        let fast_ramp_hit = self.fast_ramp_hit.load(Ordering::Relaxed);
+        let coupon_used = self.coupon_used.load(Ordering::Relaxed);
+        let coupon_ratio_milli = self.coupon_ratio_milli.load(Ordering::Relaxed);
         let diag_extra = json!({
             "memberTier": member_tier,
             "cdnHostClass": (kind == "download").then_some(cdn_host_class).flatten(),
             "cdnCacheStatus": cdn_cache_status,
             "stallRestarts": (kind == "download").then(|| self.stall_restarts.load(Ordering::Relaxed)),
             "cdnNodeSwitches": (kind == "download").then(|| self.cdn_node_switches.load(Ordering::Relaxed)),
+            "downloadChannel": (kind == "download").then_some(download_channel).flatten(),
+            "deliveryDfi": (kind == "download").then_some(delivery_dfi).flatten(),
+            "fallbackReason": (kind == "download").then_some(fallback_reason).flatten(),
+            "tokenMs": (kind == "download" && token_ms > 0).then_some(token_ms),
+            "http412Count": (kind == "download").then_some(http_412_count),
+            "fastRampHit": (kind == "download").then_some(fast_ramp_hit),
+            "couponUsed": (kind == "download").then_some(coupon_used),
+            "couponRatio": (kind == "download" && coupon_ratio_milli > 0)
+                .then(|| (coupon_ratio_milli as f64) / 1000.0),
         });
         let first_byte = self.download_first_byte_us.load(Ordering::Relaxed);
         let probe_attempts = self.download_probe_attempts.load(Ordering::Relaxed);
@@ -626,6 +697,10 @@ pub(crate) struct Task {
     pub rate_limit_bps: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub share_context: Option<ShareDownloadContext>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_reason: Option<String>,
     #[serde(skip)]
     pub sample: Option<(std::time::Instant, u64)>,
     #[serde(skip)]
@@ -1855,6 +1930,49 @@ impl TransferManager {
         Ok(())
     }
 
+    pub(crate) fn set_task_channel(
+        &self,
+        id: &str,
+        channel: Option<&str>,
+        fallback_reason: Option<&str>,
+    ) {
+        let _ = self.update(
+            id,
+            |t| {
+                t.channel = channel.map(str::to_owned);
+                t.fallback_reason = fallback_reason.map(str::to_owned);
+            },
+            false,
+        );
+    }
+
+    pub(crate) fn pause_pending_downloads_on_disk_full(&self) -> usize {
+        let mut paused = 0usize;
+        {
+            let mut tasks = self
+                .inner
+                .tasks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let ts = now();
+            let rev = self.next_revision();
+            for t in tasks.iter_mut() {
+                if t.kind == "download" && t.status == "pending" {
+                    t.status = "paused".into();
+                    t.updated_at = ts;
+                    t.view_revision = rev;
+                    paused += 1;
+                }
+            }
+        }
+        if paused > 0 {
+            let seq = self.mark_dirty();
+            self.inner.changed.notify_waiters();
+            let _ = self.persist_group_at(seq);
+        }
+        paused
+    }
+
     pub(crate) fn reset_sample(&self, id: &str) {
         if let Ok(mut tasks) = self.inner.tasks.lock() {
             if let Some(t) = tasks.iter_mut().find(|t| t.id == id) {
@@ -1896,7 +2014,12 @@ impl TransferManager {
             t.size = total;
             t.transferred = bytes;
             t.eta = if t.speed > 0 {
-                (total.saturating_sub(bytes) / t.speed) as i64
+                // `checked_div` keeps the guard and the division in one expression, which
+                // is also what makes the intent obvious to a reader.
+                total
+                    .saturating_sub(bytes)
+                    .checked_div(t.speed)
+                    .unwrap_or(0) as i64
             } else {
                 -1
             };
@@ -2070,7 +2193,13 @@ impl TransferManager {
                     let tel = timing;
                     let started = std::time::Instant::now();
                     let mut outcome_opt: Option<(&'static str, Option<String>)> = None;
+                    let disk_full_download = matches!(
+                        &result,
+                        Err(e) if e.io_kind.as_deref() == Some("StorageFull")
+                    );
+                    let mut is_download_task = false;
                     let saved_seq = manager.update_returning_seq(&id, |t| {
+                        is_download_task = t.kind == "download";
                         match &result {
                             Ok(()) => {
                                 // Even if pause raced right after final publication, never lose a completed transfer.
@@ -2111,6 +2240,9 @@ impl TransferManager {
                         }
                         t.speed = 0;
                     });
+                    if disk_full_download && is_download_task {
+                        manager.pause_pending_downloads_on_disk_full();
+                    }
                     let has_more_work = {
                         let active_cnt = manager.inner.active.lock().unwrap().len();
                         let pending_cnt = manager
@@ -2288,6 +2420,8 @@ impl TransferManager {
                             account_key: Some(account_key.clone()),
                             rate_limit_bps: rate_limit,
                             share_context: None,
+                            channel: None,
+                            fallback_reason: None,
                             sample: None,
                             view_revision: 0,
                             persistence_warning: false,
@@ -2477,6 +2611,8 @@ impl TransferManager {
                             account_key: Some(account_key.clone()),
                             rate_limit_bps: rate_limit,
                             share_context,
+                            channel: None,
+                            fallback_reason: None,
                             sample: None,
                             view_revision: 0,
                             persistence_warning: false,
@@ -3217,6 +3353,8 @@ mod tests {
             account_key: account.clone(),
             rate_limit_bps: 0,
             share_context: None,
+            channel: None,
+            fallback_reason: None,
             sample: None,
             view_revision: 0,
             persistence_warning: false,
@@ -3294,6 +3432,8 @@ mod tests {
             account_key: account.clone(),
             rate_limit_bps: 0,
             share_context: None,
+            channel: None,
+            fallback_reason: None,
             sample: None,
             view_revision: 0,
             persistence_warning: false,
@@ -3840,6 +3980,8 @@ mod tests {
             account_key: account.clone(),
             rate_limit_bps: 0,
             share_context: None,
+            channel: None,
+            fallback_reason: None,
             sample: None,
             view_revision: 0,
             persistence_warning: false,
@@ -3865,5 +4007,76 @@ mod tests {
         assert_eq!(sync["summary"]["paused"], 1);
         assert_eq!(sync["summary"]["downSpeed"], 512);
         assert_eq!(sync["summary"]["upSpeed"], 0);
+    }
+
+    #[test]
+    fn run_telemetry_emits_dec13_fast_fields() {
+        let tel = RunTelemetry::new(1, 2, false);
+        tel.set_download_channel("fast");
+        tel.set_delivery_dfi("479");
+        tel.set_fallback_reason("cdn_412");
+        tel.set_token_ms(42);
+        tel.inc_http_412();
+        tel.inc_http_412();
+        tel.mark_fast_ramp_hit();
+        tel.set_coupon_used(true, Some(1.97));
+        let sample = tel.to_sample("download", "done", None);
+        assert_eq!(sample["downloadChannel"], "fast");
+        assert_eq!(sample["deliveryDfi"], "479");
+        assert_eq!(sample["fallbackReason"], "cdn_412");
+        assert_eq!(sample["tokenMs"], 42);
+        assert_eq!(sample["http412Count"], 2);
+        assert_eq!(sample["fastRampHit"], true);
+        assert_eq!(sample["couponUsed"], true);
+        assert_eq!(sample["couponRatio"], 1.97);
+    }
+
+    #[tokio::test]
+    async fn storage_full_pauses_sibling_pending_downloads() {
+        let temp = tempfile::tempdir().unwrap();
+        let core = Core::open_no_proxy(temp.path().join("profile")).unwrap();
+        core.replace_cookies(json!([{"name":"fixture","value":"synthetic","domain":"quark.cn"}]))
+            .unwrap();
+        let manager = TransferManager::open(core.clone()).unwrap();
+        let account = core.account_key();
+        let mk = |id: &str, kind: &str, status: &str| Task {
+            id: id.into(),
+            kind: kind.into(),
+            name: format!("{id}.bin"),
+            size: 1024,
+            size_known: true,
+            transferred: 0,
+            status: status.into(),
+            attempts: 0,
+            created_at: now(),
+            updated_at: now(),
+            local_path: None,
+            local_dir: Some(temp.path().to_string_lossy().into()),
+            fid: Some(id.into()),
+            pdir_fid: None,
+            error: None,
+            error_code: None,
+            speed: 0,
+            eta: -1,
+            checkpoint: json!({}),
+            account_key: account.clone(),
+            rate_limit_bps: 0,
+            share_context: None,
+            channel: None,
+            fallback_reason: None,
+            sample: None,
+            view_revision: 0,
+            persistence_warning: false,
+        };
+        {
+            let mut list = manager.inner.tasks.lock().unwrap();
+            list.push(mk("dl-1", "download", "pending"));
+            list.push(mk("dl-2", "download", "pending"));
+            list.push(mk("ul-1", "upload", "pending"));
+        }
+        assert_eq!(manager.pause_pending_downloads_on_disk_full(), 2);
+        assert_eq!(manager.task("dl-1").unwrap().status, "paused");
+        assert_eq!(manager.task("dl-2").unwrap().status, "paused");
+        assert_eq!(manager.task("ul-1").unwrap().status, "pending");
     }
 }

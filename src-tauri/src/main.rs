@@ -713,6 +713,16 @@ async fn qk_call_inner(
         state.agent.reset_for_account_change();
         state.transfers.notify_change();
     }
+    if method == "auth.qrPoll"
+        && result
+            .as_ref()
+            .is_ok_and(|v| v["state"].as_str() == Some("ok"))
+    {
+        let _ = state.transfers.pause_all().await;
+        reset_unarchive_progress(app, state);
+        state.agent.reset_for_account_change();
+        state.transfers.notify_change();
+    }
     if method == "settings.set" {
         if let Ok(ref saved) = result {
             state.transfers.notify_scheduler();
@@ -1787,6 +1797,8 @@ fn main() {
                 });
             }
             let hot_ui_active = state.hot_ui_active.clone();
+            let keepalive_core = state.core.clone();
+            let keepalive_hub = state.hub.clone();
             #[cfg(debug_assertions)]
             if std::env::var_os("QK_LOGIN_ON_START").is_some() {
                 let login_handle = app.handle().clone();
@@ -1801,6 +1813,25 @@ fn main() {
                     }
                 });
             }
+            tauri::async_runtime::spawn(async move {
+                let scheduler = quark_core::KeepaliveScheduler::new();
+                let mut ticker = tokio::time::interval(Duration::from_secs(60));
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                ticker.tick().await;
+                loop {
+                    ticker.tick().await;
+                    let started = std::time::Instant::now();
+                    if let Some(res) = scheduler.tick(&keepalive_core).await {
+                        quark_core::diagnostics::record_rpc(
+                            &keepalive_hub,
+                            "auth.keepalive",
+                            true,
+                            started.elapsed(),
+                            &res,
+                        );
+                    }
+                }
+            });
             let handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 let mut last_rev = transfers.revision();
@@ -1827,17 +1858,18 @@ fn main() {
             });
             #[cfg(debug_assertions)]
             if std::env::var_os("QK_SMOKE_REPORT").is_some() {
-                let w = app.get_webview_window("main").unwrap();
-                tauri::async_runtime::spawn(async move {
-                    tokio::time::sleep(Duration::from_secs(3)).await;
-                    let source = std::env::var("QK_SMOKE_SOURCE").unwrap_or_default();
-                    let desktop = std::env::var_os("QK_SMOKE_DESKTOP").is_some();
-                    let _ = w.eval(format!(
-                        "window.__qkSmokeRoot={}; window.__qkSmokeDesktop={desktop};\n{}",
-                        json!(source),
-                        include_str!("smoke.js")
-                    ));
-                });
+                if let Some(w) = app.get_webview_window("main") {
+                    tauri::async_runtime::spawn(async move {
+                        tokio::time::sleep(Duration::from_secs(3)).await;
+                        let source = std::env::var("QK_SMOKE_SOURCE").unwrap_or_default();
+                        let desktop = std::env::var_os("QK_SMOKE_DESKTOP").is_some();
+                        let _ = w.eval(format!(
+                            "window.__qkSmokeRoot={}; window.__qkSmokeDesktop={desktop};\n{}",
+                            json!(source),
+                            include_str!("smoke.js")
+                        ));
+                    });
+                }
             }
             Ok(())
         })

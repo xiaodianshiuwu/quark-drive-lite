@@ -61,7 +61,10 @@ pub struct AgentToolError {
     pub hint: Option<String>,
     /// 上游原始 message（脱敏后随结果返回，帮助模型判断是否重试）。
     pub upstream_message: Option<String>,
-    pub upstream_code: Option<Value>,
+    /// 上游原始 code。装箱存放：`serde_json::Value` 占 32 字节，直接内联会把
+    /// `Result<_, AgentToolError>` 撑到 136 字节，超过 clippy 的 128 字节阈值，
+    /// 让每个返回该错误的函数都被报 `result_large_err`。装箱后整个错误降到 112 字节。
+    pub upstream_code: Option<Box<Value>>,
     /// 上游原始 code 的字符串（白名单内的 NEED_LOGIN 等透传给调用方；
     /// 序列化时优先于 AGENT_ 前缀输出，对齐 qck policy.js 的透传语义）。
     pub raw_code: Option<String>,
@@ -90,7 +93,7 @@ impl AgentToolError {
         if known.contains(&code) {
             e.raw_code = Some(code.to_string());
         }
-        e.upstream_code = Some(Value::String(code.to_string()));
+        e.upstream_code = Some(Box::new(Value::String(code.to_string())));
         if let Some(r) = raw {
             if let Some(m) = r.get("message").and_then(|v| v.as_str()) {
                 let t = m.trim();

@@ -198,7 +198,7 @@ impl PlanStore {
         let created_at = Self::now();
         let expires_at = if self.ttl_ms > 0 { created_at + self.ttl_ms } else { created_at };
         let plan_id = {
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             inner.counter += 1;
             format!("plan_{}_{}", created_at, inner.counter)
         };
@@ -220,7 +220,7 @@ impl PlanStore {
             executed_at: None,
             result: None,
         };
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         // 先 prune 再检查硬上限（用 >=：否则达到上限后永远腾不出位置）。
         let ids: Vec<String> = inner.map.keys().cloned().collect();
         for id in ids {
@@ -257,7 +257,7 @@ impl PlanStore {
 
     /// 读取计划快照；读时 lazy 把过期 pending 标 expired。
     pub fn get(&self, plan_id: &str) -> Result<Value, AgentToolError> {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let now = Self::now();
         let plan = inner
             .map
@@ -276,7 +276,7 @@ impl PlanStore {
         revision: Option<u64>,
         content_hash: Option<&str>,
     ) -> Result<Plan, AgentToolError> {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let now = Self::now();
         let plan = inner
             .map
@@ -331,7 +331,7 @@ impl PlanStore {
         revision: Option<u64>,
         content_hash: Option<&str>,
     ) -> Result<Plan, AgentToolError> {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let now = Self::now();
         let plan = inner
             .map
@@ -379,7 +379,7 @@ impl PlanStore {
 
     /// 当执行 Future 被中止且未进入 mark_executed 时，回收卡死的 executing 状态。
     pub fn abort_executing(&self, plan_id: &str) {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(plan) = inner.map.get_mut(plan_id) {
             if plan.status == "executing" {
                 plan.status = "executed".into();
@@ -394,7 +394,7 @@ impl PlanStore {
     }
 
     pub fn mark_executing(&self, plan_id: &str) -> Result<(), AgentToolError> {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let plan = inner
             .map
             .get_mut(plan_id)
@@ -405,7 +405,7 @@ impl PlanStore {
     }
 
     pub fn mark_executed(&self, plan_id: &str, results: &Value, summary: &Value) -> Result<Value, AgentToolError> {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let plan = inner
             .map
             .get_mut(plan_id)
@@ -418,16 +418,16 @@ impl PlanStore {
 
     /// 账号切换/退出时清空全部内存计划。
     pub fn clear(&self) {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         inner.map.clear();
     }
 
     /// 最近计划列表（createdAt 降序）。
     pub fn list(&self, limit: usize) -> Vec<Value> {
         let limit = limit.clamp(1, 100);
-        let inner = self.inner.lock().unwrap();
+        let inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut plans: Vec<&Plan> = inner.map.values().collect();
-        plans.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        plans.sort_by_key(|a| std::cmp::Reverse(a.created_at));
         plans.iter().take(limit).map(|p| p.snapshot()).collect()
     }
 }

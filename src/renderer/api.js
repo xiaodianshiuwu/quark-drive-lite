@@ -252,10 +252,18 @@
       quota: expose('auth', 'quota', { silent: true, fallback: null }),
       /** 非契约必需，主进程可能提供；缺失时返回 null。 */
       getUserInfo: expose('auth', 'getUserInfo', { silent: true, fallback: null }),
+      qrStart: expose('auth', 'qrStart'),
+      qrPoll: expose('auth', 'qrPoll'),
+      keepalive: expose('auth', 'keepalive', { silent: true, fallback: null }),
       /** 订阅登录态变化，返回取消订阅函数。 */
       onChange: function (cb) {
         return subscribe([['auth', 'onChange'], ['onAuthChanged'], ['on', 'qk:auth-changed']], cb);
       }
+    },
+
+    coupon: {
+      check: expose('coupon', 'check', { silent: true, fallback: { available: false } }),
+      consume: expose('coupon', 'consume')
     },
 
     fs: {

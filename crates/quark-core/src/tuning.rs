@@ -91,12 +91,12 @@ impl TuningProfile {
             next.dir_detail_concurrency = n.min(u32::MAX as u64) as u32;
         }
         for (k, v) in obj {
-            if is_safe_override_key(k) && is_safe_override_val(v) {
-                if next.engine_overrides.len() < MAX_OVERRIDE_KEYS
-                    || next.engine_overrides.contains_key(k)
-                {
-                    next.engine_overrides.insert(k.clone(), v.clone());
-                }
+            if is_safe_override_key(k)
+                && is_safe_override_val(v)
+                && (next.engine_overrides.len() < MAX_OVERRIDE_KEYS
+                    || next.engine_overrides.contains_key(k))
+            {
+                next.engine_overrides.insert(k.clone(), v.clone());
             }
         }
         Ok(next.sanitized())

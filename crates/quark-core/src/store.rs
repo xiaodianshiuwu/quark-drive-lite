@@ -53,7 +53,8 @@ impl LocalStore {
                 return Err(Error::new("STORAGE", "本地登录资料已损坏，原文件已保留"));
             }
             let key = store.read_key()?;
-            let cipher = Aes256Gcm::new_from_slice(&key).unwrap();
+            let cipher = Aes256Gcm::new_from_slice(&key)
+                .map_err(|_| Error::new("STORAGE", "本地密钥长度无效，无法初始化解密"))?;
             let mut encrypted = bytes[32..].to_vec();
             encrypted.extend_from_slice(&bytes[16..32]);
             let plain = cipher
@@ -134,7 +135,8 @@ impl LocalStore {
     }
     pub fn write(&self, data: &Value) -> Result<()> {
         private_dir(&self.dir)?;
-        let cipher = Aes256Gcm::new_from_slice(&self.key()?).unwrap();
+        let cipher = Aes256Gcm::new_from_slice(&self.key()?)
+            .map_err(|_| Error::new("STORAGE", "本地密钥长度无效，无法初始化加密"))?;
         let mut nonce = [0u8; 12];
         rand::thread_rng().fill_bytes(&mut nonce);
         let plain = serde_json::to_vec(&json!({"v":2,"data":data}))
@@ -171,23 +173,31 @@ impl LocalStore {
 /// Atomically replace `to` with `from`, retrying transient Windows AV/indexer locks
 /// (`ERROR_ACCESS_DENIED` / `ERROR_SHARING_VIOLATION`) without non-atomic pre-delete.
 pub fn atomic_rename_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
-    for attempt in 0..5u64 {
-        match fs::rename(from, to) {
-            Ok(()) => return Ok(()),
-            Err(e) => {
-                #[cfg(windows)]
-                {
+    // Split per platform: on Windows the retry loop genuinely iterates, elsewhere a
+    // single rename either succeeds or the error is real. Writing it as one loop with a
+    // `cfg` block inside makes the non-Windows build a loop that never loops.
+    #[cfg(not(windows))]
+    {
+        fs::rename(from, to)
+    }
+    #[cfg(windows)]
+    {
+        let mut last: Option<std::io::Error> = None;
+        for attempt in 0..5u64 {
+            match fs::rename(from, to) {
+                Ok(()) => return Ok(()),
+                Err(e) => {
                     if matches!(e.raw_os_error(), Some(5 | 32)) && attempt < 4 {
                         std::thread::sleep(std::time::Duration::from_millis(20 * (attempt + 1)));
+                        last = Some(e);
                         continue;
                     }
+                    return Err(e);
                 }
-                let _ = attempt;
-                return Err(e);
             }
         }
+        Err(last.unwrap_or_else(|| std::io::Error::other("rename retries exhausted")))
     }
-    fs::rename(from, to)
 }
 fn private_dir(dir: &Path) -> Result<()> {
     if fs::symlink_metadata(dir).is_ok_and(|meta| !meta.file_type().is_dir()) {

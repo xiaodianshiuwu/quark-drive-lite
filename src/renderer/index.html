@@ -323,6 +323,17 @@
         </div>
       </div>
 
+      <div class="fast-channel-banner" id="transfer-fast-banner" hidden>
+        <div class="fast-channel-copy">
+          <span class="beta-badge">Beta 测试</span>
+          <span id="transfer-fast-banner-text">当前下载默认优先使用快传通道（所有会员统一参与测试）。VIP 如感觉快传偏慢，可一键切回普通通道。</span>
+        </div>
+        <div class="fast-channel-actions">
+          <button type="button" class="btn btn-sm btn-primary" id="btn-banner-qr-activate" hidden>重新扫码激活快传通道</button>
+          <button type="button" class="btn btn-sm" id="btn-switch-standard">VIP 感觉慢？切回普通通道</button>
+        </div>
+      </div>
+
       <div class="transfer-bar" id="transfer-bar">
         <div class="filter-pills" id="transfer-filters" role="tablist" aria-label="筛选传输状态">
           <button type="button" class="pill active" data-tfilter="all" role="tab" aria-selected="true">全部</button>
@@ -399,7 +410,7 @@
         <div class="setrow">
           <div class="setlabel">
             <div class="setname">同时上传的文件数</div>
-            <div class="sethint">多文件上传时同时进行的任务数（不设硬上限，建议 1–6，默认 2）。</div>
+            <div class="sethint">多文件上传时同时进行的任务数（不设硬上限，建议 1–6，默认 3）。</div>
           </div>
           <div class="setcontrol">
             <input type="number" id="set-up-conc" class="input input-num" min="1" step="1">
@@ -409,7 +420,7 @@
         <div class="setrow">
           <div class="setlabel">
             <div class="setname">上传分片并发</div>
-            <div class="sethint">单文件并发上传分片数（不设硬上限，建议 1–12，默认 3；设为 1 使用顺序上传）。</div>
+            <div class="sethint">单文件并发上传分片数（不设硬上限，建议 1–12，默认 4；设为 1 使用顺序上传）。</div>
           </div>
           <div class="setcontrol">
             <input type="number" id="set-up-part" class="input input-num" min="1" step="1">
@@ -423,6 +434,22 @@
           </div>
           <div class="setcontrol">
             <input type="number" id="set-down-conc" class="input input-num" min="1" step="1">
+          </div>
+        </div>
+
+        <div class="setrow">
+          <div class="setlabel">
+            <div class="setname setname-badge">
+              <span>下载通道</span>
+              <span class="beta-badge">Beta</span>
+            </div>
+            <div class="sethint">Beta 版默认对所有账号优先启用快传通道（失败时自动无感回退普通通道）；VIP 用户如感觉快传速度不如普通通道，可随时切回普通通道。</div>
+          </div>
+          <div class="setcontrol">
+            <select id="set-down-channel" class="input" aria-label="下载通道">
+              <option value="fast">快传优先（Beta 默认）</option>
+              <option value="standard">普通通道（VIP 可选回退）</option>
+            </select>
           </div>
         </div>
 
@@ -526,6 +553,7 @@
           </div>
           <div class="setcontrol">
             <button type="button" class="btn btn-sm" id="btn-verify">检查登录状态</button>
+            <button type="button" class="btn btn-sm btn-primary" id="btn-qr-login-2">扫码登录（激活快传）</button>
             <button type="button" class="btn btn-sm" id="btn-login-2">重新登录</button>
             <button type="button" class="btn btn-sm btn-ghost" id="btn-logout-2">退出登录</button>
           </div>

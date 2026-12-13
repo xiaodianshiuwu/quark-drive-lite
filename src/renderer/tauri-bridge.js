@@ -39,7 +39,7 @@
   var platform = /Mac/i.test(global.navigator.platform) ? 'darwin' :
     (/Win/i.test(global.navigator.platform) ? 'win32' : 'linux');
   var api = {
-    auth: {}, fs: {}, archive: {}, recycle: {}, share: {}, clipboard: {}, transfer: {}, dialog: {}, settings: {},
+    auth: {}, coupon: {}, fs: {}, archive: {}, recycle: {}, share: {}, clipboard: {}, transfer: {}, dialog: {}, settings: {},
     agent: {}, chat: {}, hub: {},
     platform: platform, runtime: web ? 'web' : 'tauri',
     app: {
@@ -56,8 +56,11 @@
     onToast: function (cb) { return listen('qk:toast', cb); },
     onTransferUpdate: function (cb) { return listen('qk:transfer-update', cb); }
   };
-  ['status', 'verify', 'login', 'logout', 'quota', 'getUserInfo'].forEach(function (name) {
+  ['status', 'verify', 'login', 'logout', 'quota', 'getUserInfo', 'qrStart', 'qrPoll', 'keepalive'].forEach(function (name) {
     api.auth[name] = method('auth.' + name);
+  });
+  ['check', 'consume'].forEach(function (name) {
+    api.coupon[name] = method('coupon.' + name);
   });
   api.auth.onChange = function (cb) { return listen('qk:auth-changed', cb); };
   ['list', 'search', 'mkdir', 'rename', 'move', 'copy', 'remove', 'taskStatus', 'revertRevision', 'storageDetail'].forEach(function (name) {

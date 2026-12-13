@@ -1730,3 +1730,81 @@ select.input { padding-right: 6px; }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition-duration: .01ms !important; }
 }
+
+/* v1.5 Beta: Fast Transfer Channel Banner, Task Channel Pill & Native QR Modal */
+.fast-channel-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 14px;
+  margin-bottom: 10px;
+  border-radius: var(--r-md, 10px);
+  border: 1px solid var(--line, rgba(120, 120, 128, 0.2));
+  background: var(--bg-soft, rgba(59, 130, 246, 0.08));
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+.fast-channel-copy {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.fast-channel-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+.tchannel {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  margin-left: 6px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.4;
+  vertical-align: middle;
+}
+.tchannel-fast {
+  background: rgba(16, 185, 129, 0.14);
+  color: #059669;
+}
+.tchannel-standard {
+  background: rgba(100, 116, 139, 0.14);
+  color: var(--muted, #64748b);
+}
+.tchannel-fallback {
+  background: rgba(245, 158, 11, 0.15);
+  color: #d97706;
+}
+.qr-modal-box {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 0;
+}
+.qr-svg-wrap {
+  width: 220px;
+  height: 220px;
+  padding: 10px;
+  background: #ffffff;
+  border-radius: 12px;
+  border: 1px solid rgba(15, 23, 42, 0.12);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.qr-svg-wrap svg {
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+.qr-status-text {
+  font-size: 13px;
+  color: var(--muted, #64748b);
+  text-align: center;
+}

@@ -94,13 +94,13 @@ pub struct ConfigSourceAdapter {
 
 impl ConfigSource for ConfigSourceAdapter {
     fn access(&self) -> AccessSnapshot {
-        let mut mgr = self.config.lock().unwrap();
+        let mut mgr = self.config.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let cfg = mgr.get();
         AccessSnapshot { enabled: cfg.enabled && !cfg.token.is_empty(), token: cfg.token }
     }
 
     fn scope(&self) -> ScopeSnapshot {
-        let mut mgr = self.config.lock().unwrap();
+        let mut mgr = self.config.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         mgr.get().scope()
     }
 
@@ -184,7 +184,7 @@ impl AgentRuntime {
     pub async fn boot(&self) {
         let _lifecycle=self.lifecycle.lock().await;
         let active = {
-            let mut mgr = self.config.lock().unwrap();
+            let mut mgr = self.config.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             let cfg = mgr.get();
             cfg.enabled && !cfg.token.is_empty()
         };
@@ -204,7 +204,7 @@ impl AgentRuntime {
 
     async fn start_gateway(&self) -> Result<(), AgentToolError> {
         let endpoint = {
-            let mut mgr = self.config.lock().unwrap();
+            let mut mgr = self.config.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             let (cfg, endpoint) = mgr.activate(
                 |token| resolve_bridge_endpoint(&self.profile_dir, token),
                 crate::journal::now_ms(),
@@ -220,12 +220,12 @@ impl AgentRuntime {
     pub async fn enable(&self, patch: &Value) -> Result<Value, AgentToolError> {
         let _lifecycle=self.lifecycle.lock().await;
         if patch.as_object().map(|o| !o.is_empty()).unwrap_or(false) {
-            let mut mgr = self.config.lock().unwrap();
+            let mut mgr = self.config.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             mgr.update(patch, crate::journal::now_ms())?;
         }
         let started = self.start_gateway().await;
         if let Err(e) = started {
-            let mut mgr = self.config.lock().unwrap();
+            let mut mgr = self.config.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             // 回滚必须完整：deactivate 只删 bridge.json，新写入的 token 仍在 store 里；
             // rotate_token 回收凭据并回到 Disabled，避免"enabled 但网关未运行"的残留态。
             let _ = mgr.rotate_token(crate::journal::now_ms());
@@ -248,7 +248,7 @@ impl AgentRuntime {
         let _lifecycle=self.lifecycle.lock().await;
         self.gateway.stop().await;
         {
-            let mut mgr = self.config.lock().unwrap();
+            let mut mgr = self.config.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             mgr.deactivate(crate::journal::now_ms())?;
         }
         self.journal.append("config", "", "user", "disabled", &Value::Null, &json!({}));
@@ -258,11 +258,11 @@ impl AgentRuntime {
     /// 修改授权范围/写入模式（运行中无需重启）。
     pub fn update_scope(&self, patch: &Value) -> Result<Value, AgentToolError> {
         let before = {
-            let mut mgr = self.config.lock().unwrap();
+            let mut mgr = self.config.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             mgr.get()
         };
         let after = {
-            let mut mgr = self.config.lock().unwrap();
+            let mut mgr = self.config.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             mgr.update(patch, crate::journal::now_ms())?
         };
         let changed = json!({
@@ -303,7 +303,7 @@ impl AgentRuntime {
             self.gateway.stop().await;
         }
         {
-            let mut mgr = self.config.lock().unwrap();
+            let mut mgr = self.config.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             mgr.rotate_token(crate::journal::now_ms())?;
         }
         if was_running {
@@ -327,7 +327,7 @@ impl AgentRuntime {
     /// GUI 展示的完整状态（不含 token）。
     pub fn status(&self) -> Value {
         let cfg = {
-            let mut mgr = self.config.lock().unwrap();
+            let mut mgr = self.config.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             mgr.get()
         };
         let gw = self.gateway.status();
@@ -498,7 +498,7 @@ mod adapter_tests {
         {
             use std::os::unix::fs::PermissionsExt;
             let ep_path = PathBuf::from(&ep);
-            assert!(ep.as_bytes().len() <= 100, "回退端点长度超限: {ep}");
+            assert!(ep.len() <= 100, "回退端点长度超限: {ep}");
             let parent = ep_path.parent().unwrap();
             let mode = std::fs::metadata(parent).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o700, "回退目录必须为 0700");

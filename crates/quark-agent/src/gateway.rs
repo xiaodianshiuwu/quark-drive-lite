@@ -208,20 +208,20 @@ impl Shared {
 
     /// 迁池；总池满返回 false。锁顺序固定为 connections → pending，避免与 release 交叉死锁。
     fn transition_authenticated(&self, conn_id: u64) -> bool {
-        let mut conns = self.connections.lock().unwrap();
+        let mut conns = self.connections.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if conns.len() >= MAX_CONNECTIONS {
             return false;
         }
         conns.insert(conn_id);
         drop(conns);
-        self.pending.lock().unwrap().remove(&conn_id);
+        self.pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&conn_id);
         true
     }
 
     fn release(&self, conn_id: u64) {
-        self.connections.lock().unwrap().remove(&conn_id);
-        self.pending.lock().unwrap().remove(&conn_id);
-        self.conn_aborts.lock().unwrap().remove(&conn_id);
+        self.connections.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&conn_id);
+        self.pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&conn_id);
+        self.conn_aborts.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&conn_id);
     }
 }
 
@@ -380,7 +380,7 @@ impl AgentGateway {
                 "",
                 "client",
                 "started",
-                &json!({ "endpoint": audit_endpoint(&endpoint) }),
+                &json!({ "endpoint": audit_endpoint(endpoint) }),
             );
 
             let this = self.clone();
@@ -709,7 +709,7 @@ impl AgentGateway {
                             payload["detail"] = crate::journal::sanitize(&json!(detail));
                         }
                         if let Some(biz) = &e.upstream_code {
-                            payload["biz_code"] = biz.clone();
+                            payload["biz_code"] = (**biz).clone();
                         }
                         GatewayResponse::reply(json!({ "id": id, "ok": false, "error": payload }))
                     }
@@ -888,11 +888,8 @@ impl AgentGateway {
                 if authed {
                     Some(rd.read(&mut scratch).await)
                 } else {
-                    match tokio::time::timeout_at(deadline, rd.read(&mut scratch)).await {
-                        Ok(r) => Some(r),
-                        // 认证超时：qck 直接 destroy（不写响应），只记审计。
-                        Err(_) => None,
-                    }
+                    // 认证超时：qck 直接 destroy（不写响应），只记审计。
+                    tokio::time::timeout_at(deadline, rd.read(&mut scratch)).await.ok()
                 }
             };
             let read_result = tokio::select! {
@@ -1221,11 +1218,9 @@ pub fn extract_request_id(raw_segment: &str) -> Value {
     }
     // 1) 完整 JSON（队列超限时被丢弃的那一行就是完整的）；超长截断行直接跳过全量解析避免 DoS CPU 消耗
     if text.len() <= 65_536 {
-        if let Ok(parsed) = serde_json::from_str::<Value>(text) {
-            if let Value::Object(obj) = &parsed {
-                if let Some(id) = obj.get("id") {
-                    return id.clone();
-                }
+        if let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(text) {
+            if let Some(id) = obj.get("id") {
+                return id.clone();
             }
         }
     }
@@ -1621,11 +1616,13 @@ mod tests {
     #[test]
     fn message_limit_exceeds_tool_text_limit() {
         // 规格 §12.3 第 18 条：网关整行上限必须严格大于工具文本参数上限。
-        assert!(
-            MAX_MESSAGE_BYTES > crate::tools::MAX_TEXT_BYTES,
-            "MAX_MESSAGE_BYTES 必须大于 tools::MAX_TEXT_BYTES"
-        );
-        assert!(MAX_UNAUTHENTICATED_CONNECTIONS < MAX_CONNECTIONS);
+        const {
+            assert!(
+                MAX_MESSAGE_BYTES > crate::tools::MAX_TEXT_BYTES,
+                "MAX_MESSAGE_BYTES 必须大于 tools::MAX_TEXT_BYTES"
+            )
+        };
+        const { assert!(MAX_UNAUTHENTICATED_CONNECTIONS < MAX_CONNECTIONS) };
     }
 
     // -----------------------------------------------------------------------
@@ -2048,7 +2045,7 @@ mod tests {
             .await;
         assert_eq!(r.payload["ok"], true);
         assert!(!r.payload.as_object().unwrap().contains_key("close"));
-        assert_eq!(r.close, false);
+        assert!(!r.close);
         h.gateway.stop().await;
     }
 

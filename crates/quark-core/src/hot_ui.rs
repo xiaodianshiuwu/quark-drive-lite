@@ -145,6 +145,7 @@ pub fn save_state(profile_dir: &Path, state: &HotUiState) -> Result<()> {
 /// - Purges stale bundles if the binary version changed.
 /// - Auto-blacklists and rolls back if a previous boot never confirmed `uiReady`.
 /// - Verifies every required file's SHA-256 on disk before approving activation.
+///
 /// Returns `Some(version)` if hot-UI should be activated for this boot.
 pub fn prepare_boot(profile_dir: &Path, binary_version: &str) -> Option<String> {
     let mut state = load_state(profile_dir);

@@ -234,7 +234,7 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
     window.__fixtureEmit = (name, payload) => (window.__fixtureListeners[name] || []).forEach(cb => cb({payload:structuredClone(payload)}));
     window.__fixture = {
       account:{loggedIn:true,expired:false,nickname:'Fixture',userId:'fixture-user'},
-      settings:{downloadDir:'/fixture',askDownloadDir:false,uploadConcurrency:2,downloadConcurrency:2,downloadParallel:16,downloadStrategy:'auto',uploadPartConcurrency:3,theme:'light',aiBetaEnabled:false,serverOptIn:hubBeforeAuth,serverPrompted:true,tutorialSeen:true},
+      settings:{downloadDir:'/fixture',askDownloadDir:false,uploadConcurrency:2,downloadConcurrency:2,downloadParallel:16,downloadStrategy:'auto',downloadChannel:'fast',uploadPartConcurrency:3,theme:'light',aiBetaEnabled:false,serverOptIn:hubBeforeAuth,serverPrompted:true,tutorialSeen:true},
       tasks:[], names:{}, serial:0, customSaveDir:null, deltaTransfers: deltaTransfersOnBoot,
       hubLatest:{
         ok:true,hasUpdate:true,currentVersion:'1.0.0',latestVersion:'1.0.1',
@@ -267,6 +267,22 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
           case 'auth.login':
             if (fixture.failLoginCode) throw {code:fixture.failLoginCode,message:'login timeout'};
             fixture.account={loggedIn:true,expired:false,nickname:'Fixture',userId:'fixture-user'};window.__fixtureEmit('qk:auth-changed',fixture.account);return snapshot(fixture.account);
+          case 'auth.qrStart':
+            return {token:'qr-tok-1',requestId:'qr-req-1',qrUrl:'https://su.quark.cn/4_test',qrSvg:'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 21 21"><rect width="21" height="21" fill="#fff"/></svg>',expiresInSec:180};
+          case 'auth.qrPoll': {
+            const st = fixture.qrPollStatus || 'ok';
+            if (st === 'ok') {
+              fixture.account={loggedIn:true,expired:false,nickname:'FixtureQR',userId:'fixture-qr',fastCredReady:true};
+              window.__fixtureEmit('qk:auth-changed',fixture.account);
+            }
+            return {state:st,account:st==='ok'?snapshot(fixture.account):null};
+          }
+          case 'auth.keepalive':
+            return {ok:true,refreshed:false};
+          case 'coupon.check':
+            return fixture.couponCheck || {available:false,productId:'',durationSec:0,ratio:1};
+          case 'coupon.consume':
+            return {ok:true,productId:p.productId||'c-30s',durationSec:p.durationSec||30,expiresAt:Date.now()+30000};
           case 'auth.logout': fixture.account={loggedIn:false,expired:false};window.__fixtureEmit('qk:auth-changed',fixture.account);return snapshot(fixture.account);
           case 'auth.quota':
             if (fixture.rejectQuota) throw new Error('Fixture quota unavailable');
@@ -1807,5 +1823,78 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
     assert.equal(telCall.appMetrics.shareSaveOk, 1);
     assert.equal(telCall.appMetrics.shareDirectDlOk, 1);
     assert.equal(telCall.appMetrics.clipboardAutoDetect, 3);
+  });
+
+  await t.test('v1.5.0-beta.1 fast transfer UX, QR login modal, coupon banner, and betaMetrics', async () => {
+    await cdp('Page.navigate', { url: rendererUrl + '?deltaTransfers=1' });
+    await until('performance.getEntriesByName("qdl-ui-ready").length > 0 && !QKUI.state.loading', 'boot ready for v1.5.0-beta.1 checks');
+
+    // 1) Settings downloadChannel defaults to fast
+    await evaluate('QKUI.setView("settings");');
+    await until('document.getElementById("set-down-channel") && document.getElementById("set-down-channel").value === "fast"', 'downloadChannel defaults to fast');
+
+    // 2) Transfers banner + per-task channel pills (fast / fallback / standard)
+    await evaluate(`
+      __fixture.transferRevision = 20;
+      __fixture.tasks = [
+        { id: 't-ch-fast', kind: 'download', name: 'movie.mkv', size: 2048, transferred: 1024, status: 'running', speed: 4096, eta: 1, channel: 'fast' },
+        { id: 't-ch-fb', kind: 'download', name: 'archive.zip', size: 2048, transferred: 512, status: 'running', speed: 1024, eta: 2, channel: 'standard', fallbackReason: 'FAST_CDN_412' },
+        { id: 't-ch-std', kind: 'download', name: 'notes.txt', size: 512, transferred: 512, status: 'done', speed: 0, eta: 0, channel: 'standard' }
+      ];
+      __fixture.changedTasks = __fixture.tasks;
+      __fixture.transferSummary = { total: 3, active: 2, running: 2, pending: 0, paused: 0, failed: 0, finished: 1, downSpeed: 5120, upSpeed: 0 };
+      QKUI.setView('transfers');
+      window.__fixtureEmit('qk:transfer-revision', 20);
+    `);
+    await until('document.querySelectorAll(".tchannel-fast").length === 1 && document.querySelectorAll(".tchannel-fallback").length === 1 && document.querySelectorAll(".tchannel-standard").length === 1', 'channel pills rendered');
+    assert.equal(await evaluate('document.getElementById("transfer-fast-banner").hidden'), false, 'fast transfer banner visible in fast mode');
+
+    // Switch to standard via banner button
+    await evaluate('__fixtureCalls.length = 0;');
+    await click('#btn-switch-standard');
+    await until('__fixtureCalls.some(c => c.method === "settings.set" && c.params && c.params.downloadChannel === "standard")', 'settings.set called for standard switch');
+    assert.equal(await evaluate('document.getElementById("set-down-channel").value'), 'standard');
+
+    // 3) Offline SVG QR login modal from #btn-qr-login-2
+    await evaluate(`
+      __fixtureCalls.length = 0;
+      __fixture.qrPollStatus = 'ok';
+      QKUI.setView('settings');
+    `);
+    await click('#btn-qr-login-2');
+    await until('__fixtureCalls.some(c => c.method === "auth.qrStart")', 'auth.qrStart invoked');
+    await until('__fixtureCalls.some(c => c.method === "auth.qrPoll")', 'auth.qrPoll invoked');
+    await until('QKUI.state.account && QKUI.state.account.fastCredReady === true && !document.querySelector(".dlg-qr")', 'QR login confirmed, updated fastCredReady, and closed modal');
+
+    // 4) Coupon check -> inline banner -> user-triggered consume
+    await evaluate(`
+      __fixtureCalls.length = 0;
+      __fixture.couponCheck = { available: true, productId: 'prod-30s', durationSec: 30, ratio: 2 };
+      QKUI.setView('files');
+    `);
+    await until('!QKUI.state.loading && QKUI.state.items.some(i => !i.dir)', 'files loaded after QR login');
+    const fileFid = await evaluate('(() => { const f = QKUI.state.items.find(i => !i.dir); f.size = 64 * 1024 * 1024; return f.fid; })()');
+    await click('.row[data-fid="' + fileFid + '"] [data-op="download"]');
+    await until('!!document.querySelector("[data-banner=\\"coupon\\"]")', 'coupon inline banner rendered');
+    await click('[data-banner="coupon"] .btn-primary');
+    await until('__fixtureCalls.some(c => c.method === "coupon.consume")', 'coupon.consume called on user click');
+    const consumeParams = await evaluate('__fixtureCalls.filter(c => c.method === "coupon.consume").at(-1).params');
+    assert.equal(consumeParams.productId, 'prod-30s');
+    assert.equal(consumeParams.durationSec, 30);
+
+    // 5) Zero-PII betaMetrics propagate into hub.sendTelemetry
+    await evaluate(`
+      __fixtureCalls.length = 0;
+      QKUI.setView('settings');
+    `);
+    await click('#set-hub-optin [data-hub-optin="on"]');
+    await until('__fixtureCalls.some(c => c.method === "hub.sendTelemetry")', 'telemetry sent with betaMetrics');
+    const betaTel = await evaluate('__fixtureCalls.filter(c => c.method === "hub.sendTelemetry").at(-1).params');
+    assert.equal(betaTel.appMetrics.downloadChannel, 'standard');
+    assert.ok(betaTel.appMetrics.channelSwitches >= 1);
+    assert.ok(betaTel.appMetrics.qrLoginAttempts >= 1);
+    assert.ok(betaTel.appMetrics.qrLoginOk >= 1);
+    assert.ok(betaTel.appMetrics.couponChecks >= 1);
+    assert.ok(betaTel.appMetrics.couponConsumes >= 1);
   });
 });

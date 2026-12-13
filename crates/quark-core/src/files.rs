@@ -1032,7 +1032,11 @@ impl Core {
             "fs.listAll"=>{
                 let size=number(&params["pageSize"],100).clamp(1,1000);let max_pages=number(&params["maxPages"],500).clamp(1,10000);
                 let mut out=Vec::new();let mut page_params=if params.is_object(){params.clone()}else{json!({})};let mut total=-1;let mut truncated=false;
-                for page in 1..=max_pages {page_params["page"]=json!(page);page_params["size"]=json!(size);let p=self.file_page(generation,&page_params,false).await?;let list=p["list"].as_array().unwrap();total=number(&p["total"],-1);out.extend(list.iter().cloned());if list.is_empty()||p["hasMore"]!=true{break;}if page==max_pages{truncated=true;}}
+                for page in 1..=max_pages {page_params["page"]=json!(page);page_params["size"]=json!(size);let p=self.file_page(generation,&page_params,false).await?;let list=match p["list"].as_array(){
+                    Some(v)=>v,
+                    // 服务端返回非数组（限流页、错误页）时按空页处理，避免 panic
+                    None=>{break;}
+                };total=number(&p["total"],-1);out.extend(list.iter().cloned());if list.is_empty()||p["hasMore"]!=true{break;}else if page==max_pages{truncated=true;}}
                 Ok(json!({"list":out,"total":if total>=0{total}else{out.len() as i64},"page":1,"size":size,"hasMore":truncated,"truncated":truncated}))
             }
             _=>Err(Error::new("INVALID_ARG","未知文件操作"))

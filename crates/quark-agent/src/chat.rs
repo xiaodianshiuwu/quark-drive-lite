@@ -74,6 +74,7 @@ impl SendOutcome {
     }
 }
 
+#[derive(Default)]
 struct ChatState {
     /// 与模型交互的消息序列（OpenAI 格式）。
     messages: Vec<Value>,
@@ -82,11 +83,6 @@ struct ChatState {
     last_error: String,
 }
 
-impl Default for ChatState {
-    fn default() -> Self {
-        Self { messages: Vec::new(), transcript: Vec::new(), last_error: String::new() }
-    }
-}
 
 /// busy 标志的 RAII 复位（避免每个错误分支手写复位而漏掉）。
 struct BusyGuard<'a>(&'a AtomicBool);
@@ -162,7 +158,7 @@ impl AgentChat {
                 .with_hint("请在「对话」页面填写 Base URL、API Key 与模型名"));
         }
         let generation = {
-            let mut st = self.state.lock().unwrap();
+            let mut st = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             let current_gen = self.source.generation();
             st.last_error.clear();
             st.transcript.push(json!({
@@ -185,7 +181,7 @@ impl AgentChat {
             Err(e) => {
                 // 在持锁临界区内检查 generation，与 reset_for_account_change() 严格互斥，消除 TOCTOU。
                 {
-                    let mut st = self.state.lock().unwrap();
+                    let mut st = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                     if self.source.generation() == generation {
                         st.last_error = e.message.clone();
                         st.transcript.push(json!({
@@ -253,7 +249,7 @@ impl AgentChat {
                     .unwrap_or_else(|| "（模型没有返回内容）".to_string());
                 let ms = started.elapsed().as_millis() as u64;
                 {
-                    let mut st = self.state.lock().unwrap();
+                    let mut st = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                     self.ensure_generation(generation)?;
                     st.messages.push(json!({ "role": "assistant", "content": reply }));
                     trim_history(&mut st.messages);
@@ -337,7 +333,7 @@ impl AgentChat {
                     assistant.insert("tool_calls".into(), json!(normalized_calls));
                 }
                 {
-                    let mut st = self.state.lock().unwrap();
+                    let mut st = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                     self.ensure_generation(generation)?;
                     st.messages.push(Value::Object(assistant));
                 }
@@ -351,7 +347,7 @@ impl AgentChat {
                     .unwrap_or_else(|| "模型未返回有效的工具调用或回复内容。".to_string());
                 let ms = started.elapsed().as_millis() as u64;
                 {
-                    let mut st = self.state.lock().unwrap();
+                    let mut st = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                     self.ensure_generation(generation)?;
                     st.transcript.push(json!({
                         "role": "assistant",
@@ -448,7 +444,7 @@ impl AgentChat {
                 emit(on_event, end_event);
                 let call_id = call.get("id").and_then(|v| v.as_str()).map(|x| x.to_string());
                 {
-                    let mut st = self.state.lock().unwrap();
+                    let mut st = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                     self.ensure_generation(generation)?;
                     st.messages
                         .push(tool_message(call_id.as_deref(), &name, packed));
@@ -459,7 +455,7 @@ impl AgentChat {
             // （qck 测试实测抓出：保留 20 条 tool_calls 只回 8 条 tool 消息）。
             for call in executable_calls.iter().skip(MAX_TOOL_CALLS_PER_ROUND) {
                 let call_id = call.get("id").and_then(|v| v.as_str()).map(|x| x.to_string());
-                let mut st = self.state.lock().unwrap();
+                let mut st = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 self.ensure_generation(generation)?;
                 st.messages.push(tool_message(
                     call_id.as_deref(),
@@ -473,7 +469,7 @@ impl AgentChat {
             }
             tool_calls.extend(records);
             {
-                let mut st = self.state.lock().unwrap();
+                let mut st = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 self.ensure_generation(generation)?;
                 trim_history(&mut st.messages);
             }
@@ -491,7 +487,7 @@ impl AgentChat {
         };
         let ms = started.elapsed().as_millis() as u64;
         {
-            let mut st = self.state.lock().unwrap();
+            let mut st = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             self.ensure_generation(generation)?;
             st.messages.push(json!({ "role": "assistant", "content": reply }));
             st.transcript.push(json!({
@@ -531,7 +527,7 @@ impl AgentChat {
         generation: u64,
     ) -> Result<Value, AgentToolError> {
         let messages = {
-            let st = self.state.lock().unwrap();
+            let st = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             self.ensure_generation(generation)?;
             st.messages.clone()
         };
@@ -865,7 +861,7 @@ impl AgentChat {
     /// 状态：配置快照 + 运行态 + 授权范围摘要（只回数量，不回具体路径）。
     pub fn status(&self) -> Value {
         let (last_error, history_count) = {
-            let st = self.state.lock().unwrap();
+            let st = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             (st.last_error.clone(), st.transcript.len())
         };
         let scope = self.source.scope();
@@ -890,7 +886,7 @@ impl AgentChat {
             None | Some(0) => 100,
             Some(n) => n.clamp(1, 500),
         };
-        let st = self.state.lock().unwrap();
+        let st = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let start = st.transcript.len().saturating_sub(n);
         st.transcript[start..].to_vec()
     }
@@ -904,13 +900,13 @@ impl AgentChat {
         let _guard=BusyGuard(&self.busy);action()
     }
     pub fn clear(&self)->Result<Value,AgentToolError> {
-        self.with_idle(||{let mut st=self.state.lock().unwrap();st.messages.clear();st.transcript.clear();st.last_error.clear();Ok(json!({"ok":true}))})
+        self.with_idle(||{let mut st=self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);st.messages.clear();st.transcript.clear();st.last_error.clear();Ok(json!({"ok":true}))})
     }
 
     /// 账号登出或切换时无条件清空对话上下文与界面历史（不要求 busy=false，
     /// 正在进行的回合会在 generation 校验点自动中止且不再回写 transcript）。
     pub fn reset_for_account_change(&self) {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         st.messages.clear();
         st.transcript.clear();
         st.last_error.clear();
