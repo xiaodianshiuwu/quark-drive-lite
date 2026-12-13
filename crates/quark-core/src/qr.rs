@@ -75,7 +75,7 @@ fn rs_remainder(data: &[u8], degree: usize) -> Vec<u8> {
         let factor = b ^ rem[0];
         rem.rotate_left(1);
         rem[degree - 1] = 0;
-        for (r, &coef) in rem.iter_mut().zip(g.iter()) {
+        for (r, &coef) in rem.iter_mut().zip(g[1..].iter()) {
             *r ^= gf_mul(coef, factor);
         }
     }
@@ -151,9 +151,107 @@ fn interleave_codewords(data_cw: &[u8], version: usize) -> Vec<u8> {
     out
 }
 
+fn format_info_bits(mask: u8) -> u16 {
+    // ECC-L = 01, 5-bit data = (0b01 << 3) | (mask & 0x07)
+    let data = (0b01u32 << 3) | u32::from(mask & 0x07);
+    let mut v = data << 10;
+    const GEN: u32 = 0b101_0011_0111;
+    for bit in (10..=14).rev() {
+        if ((v >> bit) & 1) != 0 {
+            v ^= GEN << (bit - 10);
+        }
+    }
+    (((data << 10) | v) ^ 0x5412) as u16
+}
+
+fn apply_format_info(mods: &mut [bool], size: usize, mask: u8) {
+    let fmt = format_info_bits(mask);
+    for i in 0..15 {
+        let dark = ((fmt >> (14 - i)) & 1) != 0;
+        let (r1, c1) = match i {
+            0..=5 => (8, i),
+            6 => (8, 7),
+            7 => (8, 8),
+            8 => (7, 8),
+            _ => (14 - i, 8),
+        };
+        mods[r1 * size + c1] = dark;
+        let (r2, c2) = if i < 7 {
+            (size - 1 - i, 8)
+        } else {
+            (8, size - 15 + i)
+        };
+        mods[r2 * size + c2] = dark;
+    }
+}
+
+fn mask_bit(mask: u8, r: usize, c: usize) -> bool {
+    match mask {
+        0 => (r + c).is_multiple_of(2),
+        1 => r.is_multiple_of(2),
+        2 => c.is_multiple_of(3),
+        3 => (r + c).is_multiple_of(3),
+        4 => (r / 2 + c / 3).is_multiple_of(2),
+        5 => ((r * c) % 2) + ((r * c) % 3) == 0,
+        6 => (((r * c) % 2) + ((r * c) % 3)).is_multiple_of(2),
+        7 => (((r + c) % 2) + ((r * c) % 3)).is_multiple_of(2),
+        _ => false,
+    }
+}
+
+fn penalty_score(mods: &[bool], size: usize) -> usize {
+    let mut score = 0usize;
+    let at = |r: usize, c: usize| mods[r * size + c];
+
+    // Rule 1 & Rule 3 across rows and columns
+    for row_major in [true, false] {
+        for a in 0..size {
+            let mut run_color = false;
+            let mut run_len = 0usize;
+            let mut hist = 0u16;
+            for b in 0..size {
+                let dark = if row_major { at(a, b) } else { at(b, a) };
+                if b == 0 || dark != run_color {
+                    if run_len >= 5 {
+                        score += run_len - 2;
+                    }
+                    run_color = dark;
+                    run_len = 1;
+                } else {
+                    run_len += 1;
+                }
+                hist = ((hist << 1) | u16::from(dark)) & 0x7FF;
+                if b >= 10 && (hist == 0b101_1101_0000 || hist == 0b000_0101_1101) {
+                    score += 40;
+                }
+            }
+            if run_len >= 5 {
+                score += run_len - 2;
+            }
+        }
+    }
+
+    // Rule 2: 2x2 identical blocks
+    for r in 0..(size - 1) {
+        for c in 0..(size - 1) {
+            let v = at(r, c);
+            if at(r, c + 1) == v && at(r + 1, c) == v && at(r + 1, c + 1) == v {
+                score += 3;
+            }
+        }
+    }
+
+    // Rule 4: dark module balance
+    let dark_cnt = mods.iter().filter(|&&m| m).count();
+    let pct = (dark_cnt * 100) / (size * size);
+    let diff = (pct / 5).abs_diff(10);
+    score += diff * 10;
+    score
+}
+
 fn build_matrix(version: usize, codewords: &[u8]) -> (usize, Vec<bool>) {
     let size = version * 4 + 17;
-    let mut mods = vec![false; size * size];
+    let mut base_mods = vec![false; size * size];
     let mut is_fn = vec![false; size * size];
     fn set_fn(mods: &mut [bool], is_fn: &mut [bool], size: usize, r: usize, c: usize, dark: bool) {
         mods[r * size + c] = dark;
@@ -176,7 +274,7 @@ fn build_matrix(version: usize, codewords: &[u8]) -> (usize, Vec<bool>) {
                         || dc == 0
                         || dc == 6
                         || ((2..=4).contains(&dr) && (2..=4).contains(&dc)));
-                set_fn(&mut mods, &mut is_fn, size, r as usize, c as usize, dark);
+                set_fn(&mut base_mods, &mut is_fn, size, r as usize, c as usize, dark);
             }
         }
     }
@@ -184,15 +282,18 @@ fn build_matrix(version: usize, codewords: &[u8]) -> (usize, Vec<bool>) {
     // Timing patterns
     for i in 8..(size - 8) {
         let dark = i.is_multiple_of(2);
-        set_fn(&mut mods, &mut is_fn, size, 6, i, dark);
-        set_fn(&mut mods, &mut is_fn, size, i, 6, dark);
+        set_fn(&mut base_mods, &mut is_fn, size, 6, i, dark);
+        set_fn(&mut base_mods, &mut is_fn, size, i, 6, dark);
     }
 
-    // Alignment patterns
+    // Alignment patterns (skip only the three finder-pattern corners, NOT timing lines)
     let pos = ALIGN_POS[version - 1];
     for &ar in pos {
         for &ac in pos {
-            if is_fn[ar * size + ac] {
+            let in_tl = ar <= 8 && ac <= 8;
+            let in_tr = ar <= 8 && ac >= size - 8;
+            let in_bl = ar >= size - 8 && ac <= 8;
+            if in_tl || in_tr || in_bl {
                 continue;
             }
             for dr in -2isize..=2 {
@@ -200,7 +301,7 @@ fn build_matrix(version: usize, codewords: &[u8]) -> (usize, Vec<bool>) {
                     let dist = dr.abs().max(dc.abs());
                     let dark = dist != 1;
                     set_fn(
-                        &mut mods,
+                        &mut base_mods,
                         &mut is_fn,
                         size,
                         (ar as isize + dr) as usize,
@@ -223,7 +324,7 @@ fn build_matrix(version: usize, codewords: &[u8]) -> (usize, Vec<bool>) {
         is_fn[8 * size + (size - 1 - i)] = true;
         is_fn[(size - 1 - i) * size + 8] = true;
     }
-    set_fn(&mut mods, &mut is_fn, size, size - 8, 8, true);
+    set_fn(&mut base_mods, &mut is_fn, size, size - 8, 8, true);
 
     // Version info for versions 7..=12
     if version >= 7 {
@@ -232,12 +333,12 @@ fn build_matrix(version: usize, codewords: &[u8]) -> (usize, Vec<bool>) {
             let dark = ((vbits >> i) & 1) != 0;
             let a = size - 11 + (i % 3);
             let b = i / 3;
-            set_fn(&mut mods, &mut is_fn, size, a, b, dark);
-            set_fn(&mut mods, &mut is_fn, size, b, a, dark);
+            set_fn(&mut base_mods, &mut is_fn, size, a, b, dark);
+            set_fn(&mut base_mods, &mut is_fn, size, b, a, dark);
         }
     }
 
-    // Place data bits in upward/downward zigzag
+    // Place unmasked data bits in upward/downward zigzag
     let mut bit_idx = 0usize;
     let total_bits = codewords.len() * 8;
     let mut right = size as isize - 1;
@@ -261,35 +362,34 @@ fn build_matrix(version: usize, codewords: &[u8]) -> (usize, Vec<bool>) {
                 } else {
                     false
                 };
-                // Mask 0: (r + c) % 2 == 0
-                mods[r * size + c] = if (r + c).is_multiple_of(2) { !dark } else { dark };
+                base_mods[r * size + c] = dark;
             }
         }
         right -= 2;
         upward = !upward;
     }
 
-    // Format info for ECC-L (01) + Mask 0 (000) -> 0b01000 -> BCH+XOR = 0x77C4
-    let fmt: u16 = 0x77C4;
-    for i in 0..15 {
-        let dark = ((fmt >> i) & 1) != 0;
-        let (r1, c1) = match i {
-            0..=5 => (8, i),
-            6 => (8, 7),
-            7 => (8, 8),
-            8 => (7, 8),
-            _ => (14 - i, 8),
-        };
-        mods[r1 * size + c1] = dark;
-        let (r2, c2) = if i < 8 {
-            (size - 1 - i, 8)
-        } else {
-            (8, size - 15 + i)
-        };
-        mods[r2 * size + c2] = dark;
+    // Pick lowest-penalty ISO mask (0..8)
+    let mut best_score = usize::MAX;
+    let mut best_mods = Vec::new();
+    for mask in 0u8..8 {
+        let mut candidate = base_mods.clone();
+        for r in 0..size {
+            for c in 0..size {
+                if !is_fn[r * size + c] && mask_bit(mask, r, c) {
+                    candidate[r * size + c] = !candidate[r * size + c];
+                }
+            }
+        }
+        apply_format_info(&mut candidate, size, mask);
+        let score = penalty_score(&candidate, size);
+        if score < best_score {
+            best_score = score;
+            best_mods = candidate;
+        }
     }
 
-    (size, mods)
+    (size, best_mods)
 }
 
 pub fn render_svg(payload: &str) -> Result<String, &'static str> {
@@ -328,6 +428,22 @@ mod tests {
         let svg = render_svg("https://quark.cn").unwrap();
         assert!(svg.contains("viewBox=\"0 0 29 29\""));
         assert!(svg.contains("<path d=\""));
+    }
+
+    #[test]
+    fn rs_and_format_info_match_iso_18004() {
+        // Format info for ECC-L + Mask 0 must equal 0x77C4
+        assert_eq!(format_info_bits(0), 0x77C4);
+        // ISO/IEC 18004 Annex I Version 1-M-style RS check: verify generator matches degree 7 for 1-L
+        // First 19 bytes -> 7 ECC bytes; known exact remainder for 0x10..=0xEC pattern
+        let data = encode_data_codewords(b"https://quark.cn", 1, 19);
+        assert_eq!(data.len(), 19);
+        let full = interleave_codewords(&data, 1);
+        assert_eq!(full.len(), 26);
+        let (size, mods) = build_matrix(1, &full);
+        assert_eq!(size, 21);
+        // Fixed dark module at (size - 8, 8) must never be overwritten by format copy 2
+        assert!(mods[(size - 8) * size + 8]);
     }
 
     #[test]

@@ -745,6 +745,11 @@ jobs:
             '',
             badgeLine,
             '',
+            '<table><tr>',
+            '<td width="50%"><img src="https://raw.githubusercontent.com/xiaodianshiuwu/quark-drive-lite/main/docs/assets/workspace-light.png" alt="文件工作台" /></td>',
+            '<td width="50%"><img src="https://raw.githubusercontent.com/xiaodianshiuwu/quark-drive-lite/main/docs/assets/fast-transfer.png" alt="快传与传输队列" /></td>',
+            '</tr></table>',
+            '',
             section,
             '',
             '---',
@@ -756,9 +761,9 @@ jobs:
             '### 🧭 升级提示与实用指引',
             '',
             isBeta
-              ? '- **升级建议**：正式版用户可继续使用当前稳定版本；如需抢先体验，请先完全退出旧版客户端再启动 Beta，或直接在已开启更新服务的 Beta 端内一键升级。'
+              ? '- **升级与回退提示**：正式版用户可继续使用当前稳定版本；如需抢先体验公测，请优先使用应用内一键升级或退出旧版后覆盖启动。Beta 版默认优先测试快传通道，VIP 用户亦可随时在传输列表顶栏或「设置 → 下载通道」一键切回普通通道。'
               : '- **应用内无感升级**：`v1.3.7+` 已启用更新服务的桌面用户可直接在应用内通过 **Ed25519 验签**一键升级重启（覆盖旧版前如提示文件占用，请先从托盘 / `⌘Q` 完全退出旧进程）。',
-            '- **Linux 无桌面 Web**：服务器 / NAS 下载对应 `-Web.tar.gz`，解压后执行 `./quark-web` 即可在浏览器使用包含外链导入与高速直下在内的全部核心能力。',
+            '- **Linux 无桌面 Web**：服务器 / NAS 下载对应 `-Web.tar.gz`，解压后执行 `./quark-web` 即可在浏览器使用包含外链导入、扫码登录与高速直下在内的全部核心能力。',
             '- **交流与反馈（自愿加入）**：QQ 群 **`1054152586`**（夸克网盘项目交流群），也可直接在应用内「反馈」页或 GitHub Issues 留言。',
             '- **macOS 首次启动**：未签名预编译包若提示「无法验证开发者」，拖入「应用程序」后执行一次即可：',
             '  ```sh',

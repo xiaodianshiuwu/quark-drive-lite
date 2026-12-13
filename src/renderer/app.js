@@ -8234,8 +8234,11 @@
     }
     var channel = $('hub-update-channel');
     if (channel) {
-      channel.value = state.settings.updateChannel || 'stable';
-      channel.disabled = state.hub.checking || state.hub.downloading || !!state.hub.installing;
+      channel.value = (state.hub.config && state.hub.config.telemetryRequired)
+        ? 'beta'
+        : (state.settings.updateChannel || 'stable');
+      channel.disabled = (state.hub.config && state.hub.config.telemetryRequired)
+        || state.hub.checking || state.hub.downloading || !!state.hub.installing;
     }
     var targeted = $('hub-ann-targeting');
     if (targeted) {
@@ -9368,6 +9371,7 @@
         state.settings.serverOptIn = cfg.optIn === true;
         state.settings.telemetryOptIn = cfg.telemetryOptIn === true;
         state.settings.serverPrompted = cfg.prompted === true;
+        if (cfg.telemetryRequired) state.settings.updateChannel = 'beta';
       }
     } catch (_) { /* 静默 */ }
     renderHubSettings();

@@ -294,7 +294,7 @@ input:focus-visible, select:focus-visible, textarea:focus-visible { outline: non
   padding: 10px 16px; background: var(--panel);
   border-bottom: 1px solid var(--border); min-height: 58px;
 }
-.directory-nav { display: flex; align-items: center; gap: 6px; min-width: 0; flex: 1; }
+.directory-nav { display: flex; align-items: center; gap: 6px; min-width: 0; flex: 1; overflow: hidden; }
 .nav-history {
   display: inline-flex; align-items: center; gap: 2px; flex: none;
   padding: 2px; border-radius: 9px; background: var(--panel-2); border: 1px solid var(--border);
@@ -1557,6 +1557,13 @@ select.input { padding-right: 6px; }
     grid-template-columns: 44px minmax(0, 1fr) 96px 172px;
   }
   .file-workspace:has(#file-inspector:not([hidden])) .col-time { display: none; }
+}
+@media (min-width: 1021px) and (max-width: 1320px) {
+  .topbar { gap: 6px; padding: 10px 12px; }
+  .topbar-tools { gap: 6px; }
+  .topbar-tools .search { width: 134px; }
+  .topbar-tools .search:focus-within { width: 160px; }
+  .topbar-tools .btn { padding: 0 9px; font-size: 12.5px; }
 }
 @media (max-width: 1120px) {
   .search { width: 152px; }

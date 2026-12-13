@@ -1046,19 +1046,14 @@ impl Core {
             }
             state.qr_cookies.insert(token.to_owned(), (now, uop_cookie));
         }
-        let mut qr_url = Url::parse("https://su.quark.cn/4_eMHBJ")
+        let mut token_url = Url::parse("https://su.quark.cn/4_eMHBJ")
             .map_err(|_| Error::new("SERVER", "二维码链接构造失败"))?;
-        qr_url
-            .query_pairs_mut()
-            .append_pair("token", token)
-            .append_pair("client_id", "532")
-            .append_pair("ssb", "weblogin")
-            .append_pair("uc_param_str", "")
-            .append_pair(
-                "uc_biz_str",
-                "S:custom|OPT:SAREA@0|OPT:IMMERSIVE@1|OPT:BACK_BTN_STYLE@0",
-            );
-        let svg = qr::render_svg(qr_url.as_str())
+        token_url.query_pairs_mut().append_pair("token", token);
+        let qr_url = format!(
+            "{}&client_id=532&ssb=weblogin&uc_param_str=&uc_biz_str=S:custom|OPT:SAREA@0|OPT:IMMERSIVE@1|OPT:BACK_BTN_STYLE@0",
+            token_url.as_str()
+        );
+        let svg = qr::render_svg(&qr_url)
             .map_err(|_| Error::new("SERVER", "二维码渲染失败"))?;
         Ok(json!({
             "token": token,
