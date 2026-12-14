@@ -764,7 +764,7 @@ async fn qk_call_inner(
         state.transfers.pause_all().await?;
     }
     let ai_beta_patched = method == "settings.set" && params.get("aiBetaEnabled").is_some();
-    let result = if method.starts_with("agent.") || method.starts_with("chat.") {
+    let mut result = if method.starts_with("agent.") || method.starts_with("chat.") {
         // 事件回调：对话过程中的工具进度实时推送到界面（事件不含凭据）。
         let event_handle = app.clone();
         let event: quark_agent::chat::EventCallback = Arc::new(move |ev: Value| {
@@ -811,6 +811,14 @@ async fn qk_call_inner(
         let _ = state.transfers.pause_all().await;
         reset_unarchive_progress(app, state);
         state.agent.reset_for_account_change();
+        let _ = state.core.call("auth.getUserInfo", Value::Null).await;
+        if let Ok(auth) = state.core.call("auth.status", Value::Null).await {
+            if let Ok(ref mut val) = result {
+                val["fastCredReady"] = auth["fastCredReady"].clone();
+                val["account"] = auth.clone();
+            }
+            let _ = app.emit_to("main", "qk:auth-changed", &auth);
+        }
         state.transfers.notify_change();
     }
     if method == "coupon.consume" {

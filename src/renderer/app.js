@@ -781,7 +781,7 @@
 
   async function doLogin(opts) {
     var forceDirect = !!(opts && opts.directCookie);
-    if (!forceDirect && isWebRuntime() && API.has('auth', 'qrStart') && API.has('auth', 'qrPoll')) {
+    if (!forceDirect && API.has('auth', 'qrStart') && API.has('auth', 'qrPoll')) {
       return doQrLogin();
     }
     try {
@@ -814,6 +814,7 @@
     var closed = false;
     var timer = null;
     var activeToken = '';
+    var activeFlowId = 0;
     var activeReqId = '';
     var qrSeq = 0;
     var pollDeadline = 0;
@@ -826,9 +827,12 @@
           qrSeq += 1;
           if (timer) { clearTimeout(timer); timer = null; }
           if (activeToken && API.has('auth', 'qrCancel')) {
-            API.auth.qrCancel({ token: activeToken }).catch(function () {});
+            var cancelArgs = { token: activeToken };
+            if (activeFlowId > 0) cancelArgs.flowId = activeFlowId;
+            API.auth.qrCancel(cancelArgs).catch(function () {});
           }
           activeToken = '';
+          activeFlowId = 0;
         }
         ui.setResolve(function (v) { stopPoll(); resolve(v); });
         ui.panel.classList.add('dlg-qr');
@@ -846,15 +850,14 @@
         ui.panel.appendChild(box);
 
         var foot = h('div', 'dlg-foot');
-        if (isWebRuntime()) {
-          var cookieBtn = h('button', 'btn btn-sm btn-ghost', '使用 Cookie 手动登录');
-          cookieBtn.type = 'button';
-          cookieBtn.addEventListener('click', function () {
-            ui.close(false);
-            doLogin({ directCookie: true });
-          });
-          foot.appendChild(cookieBtn);
-        }
+        var fallbackBtn = h('button', 'btn btn-sm btn-ghost', isWebRuntime() ? '使用 Cookie 手动登录' : '网页 / 短信登录');
+        fallbackBtn.type = 'button';
+        fallbackBtn.setAttribute('data-qr-fallback', '1');
+        fallbackBtn.addEventListener('click', function () {
+          ui.close(false);
+          doLogin({ directCookie: true });
+        });
+        foot.appendChild(fallbackBtn);
         var refreshBtn = h('button', 'btn btn-sm', '刷新二维码');
         refreshBtn.type = 'button';
         var closeBtn = h('button', 'btn btn-sm btn-ghost', '关闭');
@@ -880,44 +883,56 @@
         async function startQr() {
           var seq = ++qrSeq;
           var prevToken = activeToken;
+          var prevFlowId = activeFlowId;
           activeToken = '';
+          activeFlowId = 0;
           activeReqId = '';
           consecutiveErrors = 0;
           if (timer) { clearTimeout(timer); timer = null; }
           if (prevToken && API.has('auth', 'qrCancel')) {
-            API.auth.qrCancel({ token: prevToken }).catch(function () {});
+            var cancelArgs = { token: prevToken };
+            if (prevFlowId > 0) cancelArgs.flowId = prevFlowId;
+            API.auth.qrCancel(cancelArgs).catch(function () {});
           }
+          svgWrap.style.opacity = '';
+          statusEl.style.color = '';
           statusEl.textContent = '正在获取扫码令牌…';
           refreshBtn.disabled = true;
           try {
             var res = await API.auth.qrStart();
             if (closed || seq !== qrSeq) return;
             var token = res && res.token ? String(res.token) : '';
+            var flowId = res && typeof res.flowId === 'number' ? res.flowId : 0;
             var reqId = res && res.requestId ? String(res.requestId) : '';
             activeToken = token;
+            activeFlowId = flowId;
             activeReqId = reqId;
             pollDeadline = Date.now() + ((Number(res && res.expiresInSec) || 180) * 1000);
             mountSvg(res && res.qrSvg ? res.qrSvg : '');
             statusEl.textContent = '请使用夸克 App 扫码并在手机上确认登录';
             refreshBtn.disabled = false;
-            schedulePoll(seq, token, reqId, 2000);
+            schedulePoll(seq, token, flowId, reqId, 2000);
           } catch (err) {
             if (closed || seq !== qrSeq) return;
             refreshBtn.disabled = false;
+            statusEl.style.color = 'var(--danger, #e11d48)';
             statusEl.textContent = friendlyErrorMessage(API.normalizeError(err, '获取二维码失败'), '获取二维码失败，请重试');
           }
         }
 
-        function schedulePoll(seq, token, reqId, delayMs) {
+        function schedulePoll(seq, token, flowId, reqId, delayMs) {
           if (closed || seq !== qrSeq || !token) return;
           if (pollDeadline && Date.now() >= pollDeadline) {
+            svgWrap.style.opacity = '0.35';
             statusEl.textContent = '二维码已过期，请点击“刷新二维码”重新扫码';
             return;
           }
           timer = setTimeout(async function () {
             if (closed || seq !== qrSeq || !token) return;
             try {
-              var p = await API.auth.qrPoll({ token: token, requestId: reqId });
+              var pollArgs = { token: token, requestId: reqId };
+              if (flowId > 0) pollArgs.flowId = flowId;
+              var p = await API.auth.qrPoll(pollArgs);
               if (closed || seq !== qrSeq) return;
               consecutiveErrors = 0;
               if (p && p.state === 'canceled') return;
@@ -942,10 +957,11 @@
                 return;
               }
               if (p && p.state === 'expired') {
+                svgWrap.style.opacity = '0.35';
                 statusEl.textContent = '二维码已过期，请点击“刷新二维码”重新扫码';
                 return;
               }
-              schedulePoll(seq, token, reqId, 2000);
+              schedulePoll(seq, token, flowId, reqId, 2000);
             } catch (err) {
               if (closed || seq !== qrSeq) return;
               var ne = API.normalizeError(err, '扫码状态检查失败');
@@ -953,10 +969,17 @@
               if (!fatal && consecutiveErrors < 5) {
                 consecutiveErrors += 1;
                 statusEl.textContent = '网络波动，正在自动重试检查扫码状态…（' + consecutiveErrors + '/5）';
-                schedulePoll(seq, token, reqId, Math.min(8000, 2000 * consecutiveErrors));
+                schedulePoll(seq, token, flowId, reqId, Math.min(8000, 2000 * consecutiveErrors));
                 return;
               }
-              statusEl.textContent = friendlyErrorMessage(ne, '轮询失败，请点击刷新重试');
+              svgWrap.style.opacity = '0.35';
+              statusEl.style.color = 'var(--danger, #e11d48)';
+              var rawErrMsg = ne && ne.message ? String(ne.message).trim() : '';
+              var errText = /[\u4e00-\u9fa5]{4,}/.test(rawErrMsg)
+                ? rawErrMsg
+                : friendlyErrorMessage(ne, '扫码验证失败，请点击“刷新二维码”重试');
+              statusEl.textContent = errText;
+              toast('err', errText);
             }
           }, typeof delayMs === 'number' ? delayMs : 2000);
         }
@@ -11153,7 +11176,7 @@
         else toast('warn', '当前未登录，请先登录');
       } catch (err) { reportError(err, '校验登录状态失败'); }
     });
-    el.btnLogin2.addEventListener('click', doLogin);
+    el.btnLogin2.addEventListener('click', function () { doLogin({ directCookie: true }); });
     el.btnLogout2.addEventListener('click', doLogout);
     if (el.btnOpenTutorial) el.btnOpenTutorial.addEventListener('click', function () { showOnboardingTutorial({ manual: true }); });
     el.btnEnvCheck.addEventListener('click', function () { location.reload(); });

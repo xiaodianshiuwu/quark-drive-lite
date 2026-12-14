@@ -8,14 +8,14 @@
 基于 **Tauri 2 + Rust** 原生内核 · Windows / macOS / Linux 桌面 + Linux 无桌面 Web 端
 
 [![Stable](https://img.shields.io/badge/正式版-v1.4.1-2F66F6?style=flat-square)](https://github.com/xiaodianshiuwu/quark-drive-lite/releases/latest)
-[![Beta](https://img.shields.io/badge/公测版-v1.5.0--beta.3%20全量审计加固-f59e0b?style=flat-square)](https://github.com/xiaodianshiuwu/quark-drive-lite/releases/tag/v1.5.0-beta.3)
+[![Beta](https://img.shields.io/badge/公测版-v1.5.0--beta.4%20一步扫码打通快传-f59e0b?style=flat-square)](https://github.com/xiaodianshiuwu/quark-drive-lite/releases/tag/v1.5.0-beta.4)
 [![Platform](https://img.shields.io/badge/支持平台-Win%20x64%20%7C%20macOS%20arm64%2Fx64%20%7C%20Linux%20%26%20Web-0ea5e9?style=flat-square)](https://github.com/xiaodianshiuwu/quark-drive-lite/releases)
 [![Stack](https://img.shields.io/badge/架构-Tauri%202%20%2B%20Rust-f97316?style=flat-square)](#%EF%B8%8F-核心架构与隐私承诺)
 [![Privacy](https://img.shields.io/badge/正式版默认-严格零外传-10b981?style=flat-square)](#%EF%B8%8F-核心架构与隐私承诺)
 [![QQ Group](https://img.shields.io/badge/QQ交流群-1054152586-12B7F5?style=flat-square)](#-交流群与反馈)
 [![License](https://img.shields.io/badge/License-AGPL--3.0--only-2563eb?style=flat-square)](LICENSE)
 
-[**下载正式版 (v1.4.1)**](https://github.com/xiaodianshiuwu/quark-drive-lite/releases/latest) · [**抢先体验公测版 (v1.5.0-beta.3)**](https://github.com/xiaodianshiuwu/quark-drive-lite/releases/tag/v1.5.0-beta.3) · [**版本通道怎么选**](#-版本通道怎么选) · [**界面预览**](#-界面预览) · [**30 秒上手**](#-30-秒快速上手) · [**更新日志**](CHANGELOG.md)
+[**下载正式版 (v1.4.1)**](https://github.com/xiaodianshiuwu/quark-drive-lite/releases/latest) · [**抢先体验公测版 (v1.5.0-beta.4)**](https://github.com/xiaodianshiuwu/quark-drive-lite/releases/tag/v1.5.0-beta.4) · [**版本通道怎么选**](#-版本通道怎么选) · [**界面预览**](#-界面预览) · [**30 秒上手**](#-30-秒快速上手) · [**更新日志**](CHANGELOG.md)
 
 </div>
 
@@ -36,7 +36,7 @@
 | 通道 | 当前版本 | 适用人群 | 下载渠道与核心差异 |
 |---|---|---|---|
 | **🚀 正式版（Stable）** | **`v1.4.1`** | 追求长期稳定、纯本地可控隐私的日常用户 | 默认**完全关闭作者服务器连接**（零后台遥测）；内置外链导入、免转存直连、整文件夹无上限直传与 `<2 MiB` 小文件 8× 并发快车道。[**前往 Latest**](https://github.com/xiaodianshiuwu/quark-drive-lite/releases/latest) |
-| **⚡ 公测版（Public Beta）** | **`v1.5.0-beta.3`** | 想抢先测试**快传通道**、真机扫码登录修复与全量审计加固的用户 | 已修复旧版 `v1.5.0-beta.1` / `beta.2` **真机扫码不消窗、快传登录态缺失及原有会话被覆盖**等问题；全会员档位默认优先开启快传下载通道（VIP 支持一键切回普通通道）、30s 极速体验券提醒、全链路百余项审计修复与零 PII 遥测（`beta.1`/`beta.2` 请尽快升级至 `beta.3` 或回退 `v1.4.1`）。[**前往 Beta**](https://github.com/xiaodianshiuwu/quark-drive-lite/releases/tag/v1.5.0-beta.3) |
+| **⚡ 公测版（Public Beta）** | **`v1.5.0-beta.4`** | 想抢先体验**一步扫码同时打通普通登录与快传通道**的用户 | **经 macOS 真机实测修复**！解决旧版扫码 `User-Agent` 被账号服务跳过换票及 Cookie 作用域受限导致“扫码无反应/顶掉旧登录态”的根因；桌面端与 Web 端统一默认**一次扫码同时打通普通登录态与快传通道**（保留「网页 / 短信登录」兜底）；全会员档位默认优先开启快传（VIP 可一键切回普通）、30s 极速体验券提醒与 100+ 项全栈审计加固。[**前往 Beta**](https://github.com/xiaodianshiuwu/quark-drive-lite/releases/tag/v1.5.0-beta.4) |
 
 ---
 
@@ -46,9 +46,9 @@
 
 | 核心模块 | 能力与实际体验 |
 |---|---|
-| **⚡ 快传公测通道 & 一键自由切换**<sub>（`v1.5.0-beta.3` 公测）</sub> | 全会员档位默认优先调度快传下载链路，传输列表实时展示任务通道徽章（`快传` / `已回退普通` / `普通`）；不可用或遇限流时自动无感回退至普通下载通道，VIP 用户如偏好普通下载亦可随时一键切回。 |
-| **📱 离线原生 SVG 扫码 & 30s 极速体验券**<sub>（`v1.5.0-beta.3`）</sub> | 纯 Rust 本地生成高对比度矢量二维码并修复真机扫码状态确认与原有登录态隔离（不依赖第三方图床，桌面端与 `quark-web` 通用），扫码直通快传凭据与 60 秒后台保活；下载 `≥ 50 MiB` 大文件时仅提示可用极速体验券，由用户主动点击激活。 |
-| **🛡️ 下载引擎 & 全栈 100+ 项全量审计加固**<sub>（`v1.5.0-beta.3`）</sub> | 单流下载支持 `Range` + `If-Range` 真断点续传不再清零重下；通道切换重探并对齐 `ETag`；修复分片超时取消竞态、`Content-MD5` 校验与 `O_NOFOLLOW` 临时文件安全；升级更新器、Agent/Web 权限边界、AI 对话与回收站分页体验。 |
+| **⚡ 快传公测通道 & 一键自由切换**<sub>（`v1.5.0-beta.4` 公测）</sub> | 全会员档位默认优先调度快传下载链路，传输列表实时展示任务通道徽章（`快传` / `已回退普通` / `普通`）；不可用或遇限流时自动无感回退至普通下载通道，VIP 用户如偏好普通下载亦可随时一键切回。 |
+| **📱 一步扫码直通全链路 & 30s 极速体验券**<sub>（`v1.5.0-beta.4`）</sub> | 桌面端与 Web 端统一默认走纯 Rust 离线高对比度矢量二维码，**一次扫码同时激活普通网盘会话、快传凭据与头像/会员资料**（保留网页/短信登录兜底）；下载 `≥ 50 MiB` 大文件时仅提示可用极速体验券，由用户主动点击激活。 |
+| **🛡️ 下载引擎 & 全栈 100+ 项全量审计加固**<sub>（`v1.5.0-beta.4`）</sub> | 单流下载支持 `Range` + `If-Range` 真断点续传不再清零重下；通道切换重探并对齐 `ETag`；修复分片超时取消竞态、`Content-MD5` 校验与 `O_NOFOLLOW` 临时文件安全；升级更新器、Agent/Web 权限边界、AI 对话与回收站分页体验。 |
 | **🌐 顶栏外链导入 · 剪贴板识别 · 免转存直下** | 顶部一键「**导入外链**」（`⌘⇧V` / `Ctrl+Shift+V`），剪贴板本地安全识别夸克口令（绝不上传原文）；支持面包屑钻取子目录、**保存到网盘**或**免转存直接下载整目录**（自动保留多级文件夹层级）。 |
 | **🚀 整文件夹直传 & 海量小文件优化** | 支持数万级文件整文件夹选取或拖入递归直传（同层并发建树、逐层流式开传、独立轻量断点）；内置 `<2 MiB` 小文件 8× 独立并发快车道、批量取链短效缓存、`0 字节` 本地直出及千级队列节流流畅渲染。 |
 | **👤 88VIP 精准识别 · 云工具 · 无桌面 Web** | 精准渲染昵称、HTTPS 内联头像与 `88VIP` / `SVIP` 会员标识；内置**压缩包云解压**、**网盘空间分类明细**、**历史版本恢复**与**独立回收站**；同步提供 Windows / macOS / Linux 桌面安装包及 Linux x64/ARM64 无桌面 `quark-web` 服务。 |
@@ -119,9 +119,9 @@
 ### 1. 选择并下载官方预编译完整版
 
 - 追求稳定首选：[**正式版 `v1.4.1`（Latest）**](https://github.com/xiaodianshiuwu/quark-drive-lite/releases/latest)
-- 体验快传通道与全面审计修复：[**公测版 `v1.5.0-beta.3`（Pre-release）**](https://github.com/xiaodianshiuwu/quark-drive-lite/releases/tag/v1.5.0-beta.3)
+- 体验快传通道与全面审计修复：[**公测版 `v1.5.0-beta.4`（Pre-release）**](https://github.com/xiaodianshiuwu/quark-drive-lite/releases/tag/v1.5.0-beta.4)
 
-| 平台 | 正式版 (`v1.4.1`) / 公测版 (`v1.5.0-beta.3`) 文件名模式 | 说明 |
+| 平台 | 正式版 (`v1.4.1`) / 公测版 (`v1.5.0-beta.4`) 文件名模式 | 说明 |
 |---|---|---|
 | **Windows 10 / 11 (x64)** | `QuarkDriveLite-<ver>-Windows-x64-Setup.exe` | **安装版**（NSIS 轻量安装，支持中文向导、免管理员、干净卸载与一键升级） |
 | **Windows 10 / 11 (x64)** | `QuarkDriveLite-<ver>-Windows-x64-Portable.zip` | **便携版**（UTF-8 编码兼容，解压即运行） |

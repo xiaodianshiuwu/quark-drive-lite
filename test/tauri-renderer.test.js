@@ -990,6 +990,8 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
     await new Promise(r => setTimeout(r, 30));
     assert.equal(await evaluate('QKUI.state.items.length'), 0);
     await click('#account .btn');
+    await until('document.querySelector(".dlg-qr [data-qr-fallback=\\"1\\"]") !== null', 'unified QR login opens by default');
+    await click('.dlg-qr [data-qr-fallback="1"]');
     await until('QKUI.state.account.loggedIn && QKUI.state.loadedOnce && !QKUI.state.loading && QKUI.state.items.length===2', 'login reload');
   });
   await t.test('file workspace upgrades: history, self-only crumbs, filters, sort, grid, inspector, additive checkbox, batch transfers and 760px layout', async () => {
@@ -1802,6 +1804,8 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
       __fixtureCalls.length = 0;
     `);
     await click('#account .btn');
+    await until('__fixtureCalls.some(c => c.method === "auth.qrStart") && document.querySelector(".dlg-qr [data-qr-fallback=\\"1\\"]") !== null', 'unified QR login opens first');
+    await click('.dlg-qr [data-qr-fallback="1"]');
     await until('__fixtureCalls.some(c => c.method === "auth.login")', 'auth.login attempted');
     await until('Array.from(document.querySelectorAll(".toast-msg")).some(n => n.textContent.includes("超时"))', 'warn toast shown for timeout');
     const loginErrDiag = await evaluate('__fixtureCalls.filter(c => c.method === "hub.recordDiag" && c.params && c.params.level === "error").length');

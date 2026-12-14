@@ -21,6 +21,10 @@ use std::{
 
 pub const API_ORIGIN: &str = "https://drive-pc.quark.cn";
 pub const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.6723.191 Safari/537.36 QuarkPC/4.1.5.397 quark-cloud-drive/2.5.40 Channel/pckk_other_ch";
+/// `pan.quark.cn/account/info?st=...&lw=scan` silently skips CAS ticket exchange and returns
+/// `{"success":true,"data":null}` with only `ctoken` when `User-Agent` contains `QuarkPC/` /
+/// `quark-cloud-drive/`; web QR login steps must therefore identify as a standard desktop Chrome.
+const QR_WEB_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 pub const UC_PARAMS: &str = "dsdnfrpfbivesscpgimibtbmnijblauputogpintnwktprchmt";
 
 #[derive(Clone, Debug, Serialize)]
@@ -1187,6 +1191,7 @@ impl Core {
             .inner
             .client
             .get(url)
+            .header(header::USER_AGENT, QR_WEB_USER_AGENT)
             .header(header::REFERER, "https://pan.quark.cn/")
             .header(header::ORIGIN, "https://pan.quark.cn")
             .header(header::ACCEPT, "application/json, text/plain, */*")
@@ -1295,6 +1300,7 @@ impl Core {
                 .inner
                 .client
                 .get(url)
+                .header(header::USER_AGENT, QR_WEB_USER_AGENT)
                 .header(header::REFERER, "https://pan.quark.cn/")
                 .header(header::ORIGIN, "https://pan.quark.cn")
                 .header(header::ACCEPT, "application/json, text/plain, */*")
@@ -1405,6 +1411,7 @@ impl Core {
             .inner
             .client
             .get(info_url)
+            .header(header::USER_AGENT, QR_WEB_USER_AGENT)
             .header(header::REFERER, "https://pan.quark.cn/")
             .header(header::ORIGIN, "https://pan.quark.cn")
             .header(header::ACCEPT, "application/json, text/plain, */*")
@@ -1426,7 +1433,9 @@ impl Core {
             .filter_map(|h| h.to_str().ok().map(str::to_owned))
             .collect();
         let info_body = read_json_bounded(&mut info_resp, 2 * 1024 * 1024, "扫码账号响应").await?;
-        if info_body.get("success") == Some(&Value::Bool(false)) {
+        if info_body.get("success") != Some(&Value::Bool(true))
+            || info_body.get("data").is_none_or(Value::is_null)
+        {
             let mut state = self.lock_state();
             if state
                 .active_qr
@@ -1437,9 +1446,17 @@ impl Core {
             }
             return Err(Error::new(
                 "NEED_LOGIN",
-                "扫码凭证交换被账号服务拒绝，请重新扫码",
+                "扫码凭证交换未返回有效账号信息，请刷新二维码重试",
             ));
         }
+        let info_cookie_summary = {
+            let names = session::summarize_set_cookie_names(&set_cookies);
+            if names.is_empty() {
+                "none".to_owned()
+            } else {
+                names.join(",")
+            }
+        };
         session::merge_set_cookie_for_host(
             &mut jar,
             &set_cookies,
@@ -1457,7 +1474,18 @@ impl Core {
         let mut candidate_doc = json!({
             "cookies": session::normalize_external(Value::Array(filtered_cookies))?,
         });
-        if session::cookie_header(&candidate_doc).is_empty() {
+        let cfg_url = api_url("/1/clouddrive/config", &[])?;
+        let sent_cookie_names = session::cookie_names_for_path(&candidate_doc, cfg_url.path());
+        let sent_cookie_summary = if sent_cookie_names.is_empty() {
+            "none".to_owned()
+        } else {
+            sent_cookie_names.join(",")
+        };
+        let cfg_cookie = session::cookie_header_for_path(&candidate_doc, cfg_url.path());
+        let has_session_cookie = sent_cookie_names
+            .iter()
+            .any(|entry| !entry.starts_with("_UP_"));
+        if cfg_cookie.is_empty() || !has_session_cookie {
             let mut state = self.lock_state();
             if state
                 .active_qr
@@ -1468,13 +1496,13 @@ impl Core {
             }
             return Err(Error::new(
                 "NEED_LOGIN",
-                "扫码登录未获得有效网盘 Cookie，请重试",
+                format!(
+                    "扫码登录未获得有效网盘 Cookie，请重试（回传: {info_cookie_summary}; 发送: {sent_cookie_summary}）"
+                ),
             ));
         }
 
         // B05: Verify the newly exchanged session against /1/clouddrive/config BEFORE committing.
-        let cfg_url = api_url("/1/clouddrive/config", &[])?;
-        let cfg_cookie = session::cookie_header_for_path(&candidate_doc, cfg_url.path());
         let mut cfg_hv = header::HeaderValue::from_str(&cfg_cookie)
             .map_err(|_| Error::new("NEED_LOGIN", "扫码登录 Cookie 格式无效"))?;
         cfg_hv.set_sensitive(true);
@@ -1515,6 +1543,10 @@ impl Core {
                     state.active_qr = None;
                 }
             }
+            error.message = format!(
+                "{}（回传: {info_cookie_summary}; 发送: {sent_cookie_summary}）",
+                error.message
+            );
             return Err(error);
         }
         if !cfg_set_cookies.is_empty() {
@@ -2510,6 +2542,54 @@ mod tests {
         assert!(drive_hdr.contains("_UP_F7E_8D_=uop-tok"), "drive_hdr={drive_hdr}");
         assert!(!drive_hdr.contains("_UP_28A_52_"), "uop host-only leaked: {drive_hdr}");
         assert!(!drive_hdr.contains("ctoken="), "pan host-only leaked: {drive_hdr}");
+
+        // 1. Domainless & explicit pan.quark.cn/.pan.quark.cn auth cookies must widen to quark.cn Path=/
+        let mut jar_explicit = json!({ "cookies": [] });
+        session::merge_set_cookie_for_host(
+            &mut jar_explicit,
+            &[
+                "__pus=pus-dom; Domain=pan.quark.cn; Path=/; HttpOnly".into(),
+                "__uus=uus-dom; Domain=.pan.quark.cn; Path=/account; HttpOnly".into(),
+                "__puus=puus-dom; Domain=pan.quark.cn; HttpOnly".into(),
+                "__kps=kps-dom; Domain=.pan.quark.cn".into(),
+                "__uid=uid-dom; Path=/account/info".into(),
+                "ctoken=pan-secret; Domain=pan.quark.cn; Path=/".into(),
+            ],
+            "pan.quark.cn",
+            "/account/info",
+            true,
+        );
+        let cfg_hdr = session::cookie_header_for_path(&jar_explicit, "/1/clouddrive/config");
+        assert!(cfg_hdr.contains("__pus=pus-dom"), "cfg_hdr={cfg_hdr}");
+        assert!(cfg_hdr.contains("__uus=uus-dom"), "cfg_hdr={cfg_hdr}");
+        assert!(cfg_hdr.contains("__puus=puus-dom"), "cfg_hdr={cfg_hdr}");
+        assert!(cfg_hdr.contains("__kps=kps-dom"), "cfg_hdr={cfg_hdr}");
+        assert!(cfg_hdr.contains("__uid=uid-dom"), "cfg_hdr={cfg_hdr}");
+        assert!(!cfg_hdr.contains("ctoken="), "pan ctoken leaked: {cfg_hdr}");
+
+        // 2. Deletion Set-Cookie scoped to Domain=pan.quark.cn must NEVER remove a live .quark.cn cookie
+        session::merge_set_cookie_for_host(
+            &mut jar_explicit,
+            &[
+                "__pus=; Domain=pan.quark.cn; Path=/; Max-Age=0".into(),
+                "__uus=deleted; Domain=.pan.quark.cn; Path=/; Max-Age=0".into(),
+            ],
+            "pan.quark.cn",
+            "/account/info",
+            true,
+        );
+        let after_del = session::cookie_header_for_path(&jar_explicit, "/1/clouddrive/config");
+        assert!(after_del.contains("__pus=pus-dom"), "live __pus wiped: {after_del}");
+        assert!(after_del.contains("__uus=uus-dom"), "live __uus wiped: {after_del}");
+
+        // 3. Zero-PII cookie summary must only emit names/attributes, never secret values
+        let summary = session::summarize_set_cookie_names(&[
+            "__pus=TOP_SECRET_VALUE; Domain=pan.quark.cn; Path=/; HttpOnly".into(),
+            "ctoken=PAN_SECRET; Path=/".into(),
+        ]);
+        let joined = summary.join(",");
+        assert!(joined.contains("__pus(dom=pan.quark.cn,path=/)"), "joined={joined}");
+        assert!(!joined.contains("TOP_SECRET_VALUE") && !joined.contains("PAN_SECRET"));
 
         let mut doc = json!({});
         let b1 = reuse_or_mint_binding(&mut doc, "uid-100");

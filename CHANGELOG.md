@@ -1,5 +1,20 @@
 # 更新日志 · Changelog
 
+## 1.5.0-beta.4 · 2026-12-14
+
+经 macOS 真机实测彻底根治 `v1.5.0-beta.1`–`beta.3` 扫码确认后无反应、快传登录态未获取及旧网页会话被顶掉的根因，并**将桌面端与 Web 端统一打通为“一次扫码同时激活普通登录态 + 快传通道 + 账号/会员信息”的一条完整链路**。建议所有 Beta 用户立即升级。
+
+### 📱 真机扫码换票与 Cookie 域路径彻底修复
+- **锁定并修复 `pan.quark.cn/account/info` UA 跳过换票问题**：实测发现该接口在携带 `QuarkPC/` 客户端标识 `User-Agent` 时会直接跳过 CAS 服务票据兑换（只返回 `ctoken` 与 `data: null`），导致 `st` 被消费却未签发网盘会话 Cookie。现为扫码链路三个网页端点（`getTokenForQrcodeLogin`、`getServiceTicketByQrcodeToken`、`pan.quark.cn/account/info`）显式使用标准桌面浏览器 `User-Agent`，并新增 `data` 非空严格校验。
+- **修复夸克认证 Cookie 域与路径过滤问题**：在 `session::merge_set_cookie_for_host` 中将有效认证 Cookie（覆盖 `__pus`、`__puus`、`__uus`、`__kuus`、`__kp`、`__kps`、`__uid`、`__pu`、`__pc`、`b-user-id`）从缺省或 `pan.quark.cn` / `/account*` 路径安全放宽至 `.quark.cn` `Path=/`，同时严格隔离清理/过期（`Max-Age=0`）Set-Cookie，防止误删有效会话，并保持 `ctoken` 仅限 `pan.quark.cn`。
+- **零敏感扫码诊断信息**：扫码交换异常时仅输出脱敏 Cookie 名称与域/路径摘要（零 Value/Token/UID），确保问题可秒级定位且绝不泄露凭据。
+
+### ⚡ 一条链路一步打通：普通登录 + 快传 + 账号资料
+- **全端默认统一走扫码登录**：桌面端与 Web 端所有主登录入口（「登录」「重新登录」、登录失效横幅）统一默认开启极简扫码弹窗，**只需手机扫码确认一次**即可同时拿到普通网盘 Cookie 与快传凭据（`fastCredReady: true`），不再需要先网页登录再补扫码激活快传。
+- **保留兜底与即时资料同步**：扫码弹窗底部及设置页保留「网页 / 短信登录」（Web 端为「使用 Cookie 手动登录」）兜底入口；扫码成功后后端立即自动调用 `auth.getUserInfo` 并广播 `qk:auth-changed` 刷新用户名、头像与 `88VIP` 会员等级，终态失败则置灰二维码、透传明确报错并弹出错误提示，且正确透传 `flowId`。
+
+---
+
 ## 1.5.0-beta.3 · 2026-12-14
 
 全面解决 `v1.5.0-beta.1` / `beta.2` 真机扫码登录异常，并对 Core、Transfer、Agent/Chat、Desktop、Web、Renderer 与更新器链路完成全量多轮审计百余项缺陷修复。建议所有 `v1.5.0-beta.1` / `beta.2` 用户立即升级至本版本（或回退至 `v1.4.1` 稳定版）。
