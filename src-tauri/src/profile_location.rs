@@ -177,17 +177,26 @@ impl ProfileLocation {
                 return Err(e);
             }
         };
-        let stage_dir = target.join(format!(".qdl-profile-stage-{}", uuid::Uuid::new_v4()));
-        if let Err(e) = fs::create_dir(&stage_dir)
-            .map_err(io_error)
-            .and_then(|_| copy_tree(&self.active, &stage_dir, true))
-            .and_then(|_| move_stage_entries_into(&stage_dir, target))
+        let stage = match tempfile::Builder::new()
+            .prefix(".qdl-profile-stage-")
+            .tempdir_in(target)
         {
+            Ok(dir) => dir,
+            Err(e) => {
+                drop(target_lock);
+                cleanup_target_after_abort(target);
+                return Err(io_error(e));
+            }
+        };
+        if let Err(e) = copy_tree(&self.active, stage.path(), true)
+            .and_then(|_| move_stage_entries_into(stage.path(), target))
+        {
+            drop(stage);
             drop(target_lock);
             cleanup_target_after_abort(target);
             return Err(e);
         }
-        let _ = fs::remove_dir_all(&stage_dir);
+        let _ = stage.close();
         let _ = fs::remove_file(&sentinel);
         Ok(target_lock)
     }

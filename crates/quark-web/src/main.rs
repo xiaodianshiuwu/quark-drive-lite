@@ -49,6 +49,7 @@ struct State {
 }
 
 fn private_options() -> std::fs::OpenOptions {
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut options = std::fs::OpenOptions::new();
     #[cfg(unix)]
     {
@@ -79,6 +80,7 @@ fn ensure_private_dir_all(base: &Path, parts: &[String]) -> quark_core::Result<P
             }
             enforce_dir_0700(&cur).map_err(|e| Error::new("LOCAL_IO", e.to_string()))?;
         } else {
+            #[cfg_attr(not(unix), allow(unused_mut))]
             let mut builder = std::fs::DirBuilder::new();
             #[cfg(unix)]
             {
