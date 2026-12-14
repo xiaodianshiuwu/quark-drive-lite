@@ -1,6 +1,6 @@
 {
   "name": "quark-mini",
-  "version": "1.5.0-beta.2",
+  "version": "1.5.0-beta.3",
   "license": "AGPL-3.0-only",
   "private": true,
   "description": "夸克网盘极简桌面客户端（Tauri 2 + Rust，Open Core：公开主体 AGPL-3.0-only）— 轻量高速的文件浏览、搜索、云工具、AI 实验室与传输工作台",
@@ -11,6 +11,7 @@
     "start": "node scripts/tauri.js dev --no-dev-server",
     "build": "node scripts/tauri.js build",
     "check:js": "node scripts/check.js",
+    "check:licenses": "node scripts/sync-third-party-licenses.mjs --check",
     "check:git-identity": "node scripts/check-git-identity.mjs",
     "check": "node scripts/check.js && node scripts/rust.js check",
     "test": "node --test test/tauri*.test.js",

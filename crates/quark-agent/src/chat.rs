@@ -21,7 +21,7 @@ use crate::policy::{AgentError, AgentToolError};
 use crate::registry::{ToolContext, ToolRegistry};
 use serde_json::{json, Value};
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc as StdArc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
@@ -54,9 +54,10 @@ pub struct SendOutcome {
     pub reply: String,
     pub rounds: u32,
     pub tool_calls: Vec<Value>,
-    /// `None` 表示模型自行收敛；`Some("max_rounds")` 表示达到轮次上限。
+    /// `None` 表示模型自行收敛；`Some("max_rounds" | "timeout" | "cancelled")` 表示提前终止原因。
     pub stopped: Option<String>,
     pub ms: u64,
+    pub turn_id: u64,
 }
 
 impl SendOutcome {
@@ -66,6 +67,7 @@ impl SendOutcome {
             "rounds": self.rounds,
             "toolCalls": self.tool_calls,
             "ms": self.ms,
+            "turnId": self.turn_id,
         });
         if let Some(stopped) = &self.stopped {
             out["stopped"] = json!(stopped);
@@ -81,6 +83,7 @@ struct ChatState {
     /// 给界面看的历史（用户可读，不含工具原始结果）。
     transcript: Vec<Value>,
     last_error: String,
+    context_trimmed_count: usize,
 }
 
 
@@ -90,6 +93,15 @@ struct BusyGuard<'a>(&'a AtomicBool);
 impl Drop for BusyGuard<'_> {
     fn drop(&mut self) {
         self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+struct CancelSlotGuard<'a>(&'a StdMutex<Option<tokio::sync::watch::Sender<bool>>>);
+
+impl Drop for CancelSlotGuard<'_> {
+    fn drop(&mut self) {
+        let mut slot = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        *slot = None;
     }
 }
 
@@ -106,6 +118,9 @@ pub struct AgentChat {
     client: reqwest::Client,
     state: StdMutex<ChatState>,
     busy: AtomicBool,
+    testing: AtomicBool,
+    turn_seq: AtomicU64,
+    cancel_tx: StdMutex<Option<tokio::sync::watch::Sender<bool>>>,
 }
 
 impl AgentChat {
@@ -130,7 +145,24 @@ impl AgentChat {
                 .unwrap_or_else(|_| reqwest::Client::new()),
             state: StdMutex::new(ChatState::default()),
             busy: AtomicBool::new(false),
+            testing: AtomicBool::new(false),
+            turn_seq: AtomicU64::new(0),
+            cancel_tx: StdMutex::new(None),
         }
+    }
+
+    pub fn cancel(&self) -> Value {
+        let tx = {
+            let slot = self.cancel_tx.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            slot.clone()
+        };
+        let cancelled = if let Some(tx) = tx {
+            let _ = tx.send(true);
+            true
+        } else {
+            false
+        };
+        json!({ "ok": true, "cancelled": cancelled })
     }
 
     /// 发送一条用户消息，跑完整个工具调用循环。
@@ -157,6 +189,13 @@ impl AgentChat {
             return Err(AgentToolError::new(AgentError::InvalidArg, "尚未配置大模型")
                 .with_hint("请在「对话」页面填写 Base URL、API Key 与模型名"));
         }
+        let turn_id = self.turn_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let (tx, cancel_rx) = tokio::sync::watch::channel(false);
+        {
+            let mut slot = self.cancel_tx.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            *slot = Some(tx);
+        }
+        let _cancel_guard = CancelSlotGuard(&self.cancel_tx);
         let generation = {
             let mut st = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             let current_gen = self.source.generation();
@@ -167,22 +206,30 @@ impl AgentChat {
                 "at": crate::journal::now_ms(),
                 "toolCalls": [],
             }));
-            if st.messages.is_empty() {
-                st.messages.push(system_message(&cfg));
+            let sys = system_message(&cfg);
+            if st.messages.first().and_then(|m| m.get("role")).and_then(|r| r.as_str()) == Some("system") {
+                st.messages[0] = sys;
+            } else {
+                st.messages.insert(0, sys);
             }
             st.messages.push(json!({ "role": "user", "content": input }));
-            trim_history(&mut st.messages);
+            let drained = trim_history(&mut st.messages);
+            st.context_trimmed_count = st.context_trimmed_count.saturating_add(drained);
             current_gen
         };
         let started = Instant::now();
         let mut tool_calls: Vec<Value> = Vec::new();
-        match self.run_loop(&cfg, started, &mut tool_calls, on_event.as_ref(), generation).await {
+        match self.run_loop(&cfg, started, &mut tool_calls, on_event.as_ref(), generation, turn_id, cancel_rx).await {
             Ok(outcome) => Ok(outcome),
             Err(e) => {
                 // 在持锁临界区内检查 generation，与 reset_for_account_change() 严格互斥，消除 TOCTOU。
                 {
                     let mut st = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                     if self.source.generation() == generation {
+                        // S08: 首轮调用未返回助手消息即失败时回滚未配对 user，防止下次重试出现连续两条 user。
+                        if st.messages.last().and_then(|m| m.get("role")).and_then(|r| r.as_str()) == Some("user") {
+                            st.messages.pop();
+                        }
                         st.last_error = e.message.clone();
                         st.transcript.push(json!({
                             "role": "assistant",
@@ -197,6 +244,7 @@ impl AgentChat {
                     on_event.as_ref(),
                     json!({
                         "type": "error",
+                        "turnId": turn_id,
                         "code": e.code.as_str(),
                         "message": e.message,
                         "hint": e.hint.clone().unwrap_or_default(),
@@ -208,31 +256,45 @@ impl AgentChat {
     }
 
     /// 工具调用循环（qck send 的 for 循环主体）。
+    #[allow(clippy::too_many_arguments)]
     async fn run_loop(
         &self,
         cfg: &ChatConfig,
         started: Instant,
         tool_calls: &mut Vec<Value>,
         on_event: Option<&EventCallback>,
-        generation:u64,
+        generation: u64,
+        turn_id: u64,
+        mut cancel_rx: tokio::sync::watch::Receiver<bool>,
     ) -> Result<SendOutcome, AgentToolError> {
         let mut round: u32 = 0;
         let mut timed_out = false;
-        loop {
+        let mut cancelled = false;
+        'rounds: loop {
             self.ensure_generation(generation)?;
+            if *cancel_rx.borrow() {
+                cancelled = true;
+                break 'rounds;
+            }
             round += 1;
             if round > cfg.max_rounds {
-                break;
+                break 'rounds;
             }
-            emit(on_event, json!({ "type": "round", "round": round, "maxRounds": cfg.max_rounds }));
+            emit(on_event, json!({ "type": "round", "round": round, "maxRounds": cfg.max_rounds, "turnId": turn_id }));
             let elapsed = started.elapsed().as_millis() as u64;
             // 剩余不足 1 秒就不再发起新请求：总时长上限是硬约束。
             if TOTAL_TIMEOUT_MS.saturating_sub(elapsed) <= 1000 {
                 timed_out = true;
-                break;
+                break 'rounds;
             }
             let remaining = TOTAL_TIMEOUT_MS - elapsed;
-            let message = self.call_model(cfg, remaining, generation).await?;
+            let message = tokio::select! {
+                _ = cancel_rx.changed() => {
+                    cancelled = true;
+                    break 'rounds;
+                }
+                res = self.call_model(cfg, remaining, generation) => res?,
+            };
             self.ensure_generation(generation)?;
             let calls = message
                 .get("tool_calls")
@@ -252,7 +314,8 @@ impl AgentChat {
                     let mut st = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                     self.ensure_generation(generation)?;
                     st.messages.push(json!({ "role": "assistant", "content": reply }));
-                    trim_history(&mut st.messages);
+                    let drained = trim_history(&mut st.messages);
+                    st.context_trimmed_count = st.context_trimmed_count.saturating_add(drained);
                     st.transcript.push(json!({
                         "role": "assistant",
                         "text": reply,
@@ -266,6 +329,7 @@ impl AgentChat {
                     on_event,
                     json!({
                         "type": "done",
+                        "turnId": turn_id,
                         "reply": reply,
                         "rounds": round,
                         "toolCalls": tool_calls,
@@ -278,6 +342,7 @@ impl AgentChat {
                     tool_calls: tool_calls.clone(),
                     stopped: None,
                     ms,
+                    turn_id,
                 });
             }
 
@@ -288,7 +353,7 @@ impl AgentChat {
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
             {
-                emit(on_event, json!({ "type": "assistant_note", "text": note }));
+                emit(on_event, json!({ "type": "assistant_note", "text": note, "turnId": turn_id }));
             }
 
             // 回填 assistant 消息：tool_calls 的 id 必须与后续 tool 响应一一对应。
@@ -362,6 +427,7 @@ impl AgentChat {
                     on_event,
                     json!({
                         "type": "done",
+                        "turnId": turn_id,
                         "reply": reply,
                         "rounds": round,
                         "toolCalls": tool_calls,
@@ -374,6 +440,7 @@ impl AgentChat {
                     tool_calls: tool_calls.clone(),
                     stopped: None,
                     ms,
+                    turn_id,
                 });
             }
 
@@ -392,7 +459,9 @@ impl AgentChat {
                         .unwrap_or(false)
                 })
                 .collect();
-            for call in executable_calls.iter().take(MAX_TOOL_CALLS_PER_ROUND) {
+            let capped_count = executable_calls.len().min(MAX_TOOL_CALLS_PER_ROUND);
+            let mut aborted_at: Option<(usize, &'static str, &str)> = None;
+            for (idx, call) in executable_calls.iter().take(capped_count).enumerate() {
                 let name = tool_call_name(call);
                 let args_raw = call
                     .get("function")
@@ -400,10 +469,23 @@ impl AgentChat {
                     .cloned()
                     .unwrap_or_else(|| json!("{}"));
                 let args_preview = preview_args(&args_raw);
+                let elapsed_now = started.elapsed().as_millis() as u64;
+                let rem = TOTAL_TIMEOUT_MS.saturating_sub(elapsed_now);
+                if *cancel_rx.borrow() {
+                    cancelled = true;
+                    aborted_at = Some((idx, "ABORTED", "请求已手动停止"));
+                    break;
+                }
+                if rem <= 1000 {
+                    timed_out = true;
+                    aborted_at = Some((idx, "TIMEOUT", "本轮已达到总时长上限"));
+                    break;
+                }
                 emit(
                     on_event,
                     json!({
                         "type": "tool_start",
+                        "turnId": turn_id,
                         "name": name,
                         "title": "",
                         "args": args_preview,
@@ -412,14 +494,28 @@ impl AgentChat {
                 );
                 let t0 = Instant::now();
                 self.ensure_generation(generation)?;
-                let outcome = self.run_tool(&name, &args_raw,generation).await;
+                let outcome = tokio::select! {
+                    _ = cancel_rx.changed() => {
+                        cancelled = true;
+                        Err(AgentToolError::new(AgentError::Upstream, "请求已手动停止"))
+                    }
+                    res = tokio::time::timeout(Duration::from_millis(rem), self.run_tool(&name, &args_raw, generation)) => {
+                        match res {
+                            Ok(inner) => inner,
+                            Err(_) => {
+                                timed_out = true;
+                                Err(AgentToolError::new(AgentError::Upstream, "本轮工具执行超时"))
+                            }
+                        }
+                    }
+                };
                 self.ensure_generation(generation)?;
                 let ms = t0.elapsed().as_millis() as u64;
-                let (ok, packed, summary) = match outcome {
-                    Ok(payload) => {
+                let (ok, outcome_status, packed, summary) = match outcome {
+                    Ok((payload, status)) => {
                         let packed = pack_tool_result(&payload);
                         let summary = summarize_payload(&payload);
-                        (true, packed, summary)
+                        (true, status, packed, summary)
                     }
                     Err(err) => {
                         let message = if err.message.is_empty() {
@@ -427,13 +523,14 @@ impl AgentChat {
                         } else {
                             err.message.clone()
                         };
-                        (false, pack_tool_error(&err), message)
+                        (false, "error", pack_tool_error(&err), message)
                     }
                 };
                 let record = json!({
                     "name": name,
                     "title": "",
                     "ok": ok,
+                    "status": outcome_status,
                     "ms": ms,
                     "summary": summary,
                     "args": args_preview,
@@ -441,6 +538,7 @@ impl AgentChat {
                 records.push(record.clone());
                 let mut end_event = record;
                 end_event["type"] = json!("tool_end");
+                end_event["turnId"] = json!(turn_id);
                 emit(on_event, end_event);
                 let call_id = call.get("id").and_then(|v| v.as_str()).map(|x| x.to_string());
                 {
@@ -449,6 +547,32 @@ impl AgentChat {
                     st.messages
                         .push(tool_message(call_id.as_deref(), &name, packed));
                 }
+                if cancelled || timed_out {
+                    aborted_at = Some((idx + 1, if cancelled { "ABORTED" } else { "TIMEOUT" }, "未执行"));
+                    break;
+                }
+            }
+            if let Some((start_idx, err_code, note)) = aborted_at {
+                for call in executable_calls.iter().skip(start_idx) {
+                    let call_id = call.get("id").and_then(|v| v.as_str()).map(|x| x.to_string());
+                    let mut st = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    self.ensure_generation(generation)?;
+                    st.messages.push(tool_message(
+                        call_id.as_deref(),
+                        &tool_call_name(call),
+                        json!({
+                            "ok": false,
+                            "error": { "code": err_code, "message": note },
+                        })
+                        .to_string(),
+                    ));
+                }
+                tool_calls.extend(records);
+                let mut st = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                self.ensure_generation(generation)?;
+                let drained = trim_history(&mut st.messages);
+                st.context_trimmed_count = st.context_trimmed_count.saturating_add(drained);
+                break 'rounds;
             }
             // ⚠️ 被丢弃的调用**必须**补一条 tool 响应：OpenAI 兼容接口要求
             // assistant.tool_calls 里每一条都有对应的 role:'tool' 消息，缺一条下一轮请求直接 400
@@ -471,13 +595,22 @@ impl AgentChat {
             {
                 let mut st = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 self.ensure_generation(generation)?;
-                trim_history(&mut st.messages);
+                let drained = trim_history(&mut st.messages);
+                st.context_trimmed_count = st.context_trimmed_count.saturating_add(drained);
             }
         }
 
-        // 达到总时长上限或轮次上限仍未收敛。
-        let stopped_reason = if timed_out { "timeout" } else { "max_rounds" };
-        let reply = if timed_out {
+        // 达到手动停止、总时长上限或轮次上限。
+        let stopped_reason = if cancelled {
+            "cancelled"
+        } else if timed_out {
+            "timeout"
+        } else {
+            "max_rounds"
+        };
+        let reply = if cancelled {
+            "本轮对话已手动停止，先停在这里。你可以继续输入新的问题或指示。".to_string()
+        } else if timed_out {
             "本轮对话已达到总时长上限，先停在这里。你可以让我继续，或缩小任务范围重试。".to_string()
         } else {
             format!(
@@ -490,6 +623,8 @@ impl AgentChat {
             let mut st = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             self.ensure_generation(generation)?;
             st.messages.push(json!({ "role": "assistant", "content": reply }));
+            let drained = trim_history(&mut st.messages);
+            st.context_trimmed_count = st.context_trimmed_count.saturating_add(drained);
             st.transcript.push(json!({
                 "role": "assistant",
                 "text": reply,
@@ -503,6 +638,7 @@ impl AgentChat {
             on_event,
             json!({
                 "type": "done",
+                "turnId": turn_id,
                 "reply": reply,
                 "rounds": round.min(cfg.max_rounds),
                 "toolCalls": tool_calls,
@@ -516,6 +652,7 @@ impl AgentChat {
             tool_calls: tool_calls.clone(),
             stopped: Some(stopped_reason.to_string()),
             ms,
+            turn_id,
         })
     }
 
@@ -633,7 +770,7 @@ impl AgentChat {
     ///
     /// 早退分支返回 `Err(AgentToolError)`（而不是把错误塞进 payload）：
     /// 上层统一用 [`pack_tool_error`] 打包，这样 code/hint 才不会丢。
-    async fn run_tool(&self, name: &str, raw_args: &Value,generation:u64) -> Result<Value, AgentToolError> {
+    async fn run_tool(&self, name: &str, raw_args: &Value, generation: u64) -> Result<(Value, &'static str), AgentToolError> {
         let tools = self.registry.tools();
         let tool_name = match tools.iter().find(|t| t.name == name) {
             Some(t) => t.name,
@@ -672,19 +809,16 @@ impl AgentChat {
         let args_summary = crate::gateway::summarize_args(&args);
         match result {
             Ok(v) => {
+                let normalized = if v.is_null() { json!({ "ok": true }) } else { v };
+                let outcome_status = crate::tools::classify_tool_outcome(&normalized);
                 self.audit(
                     "tool_call",
                     tool_name,
                     "chat",
-                    "ok",
+                    outcome_status,
                     &json!({ "ms": ms, "args": args_summary }),
                 );
-                // qck：result === undefined ? {ok:true} : result。
-                if v.is_null() {
-                    Ok(json!({ "ok": true }))
-                } else {
-                    Ok(v)
-                }
+                Ok((normalized, outcome_status))
             }
             Err(e) => {
                 // 工具失败不让整条消息失败：错误会被打包成 tool 消息让模型自我纠正。
@@ -741,19 +875,52 @@ impl AgentChat {
             .collect()
     }
 
+    fn resolve_probe_config(&self, overrides: Option<&Value>) -> Result<ChatConfig, AgentToolError> {
+        let mut cfg = self.config.internal();
+        if let Some(ov) = overrides.and_then(|v| v.as_object()) {
+            if let Some(base_val) = ov.get("baseUrl").filter(|v| {
+                v.as_str().map(|s| !s.trim().is_empty()).unwrap_or(false)
+            }) {
+                cfg.base_url = crate::chat_config::normalize_base_url(Some(base_val))?;
+            }
+            if let Some(key_s) = ov.get("apiKey").and_then(|v| v.as_str()) {
+                let trimmed: String = key_s
+                    .trim()
+                    .chars()
+                    .take(crate::chat_config::MAX_KEY)
+                    .collect();
+                if !trimmed.is_empty() {
+                    cfg.api_key = trimmed;
+                }
+            }
+            if let Some(model_s) = ov.get("model").and_then(|v| v.as_str()) {
+                let trimmed: String = model_s
+                    .trim()
+                    .chars()
+                    .take(crate::chat_config::MAX_MODEL)
+                    .collect();
+                if !trimmed.is_empty() {
+                    cfg.model = trimmed;
+                }
+            }
+        }
+        Ok(cfg)
+    }
+
     /// 配置自检：发一条最小请求，确认 URL / Key / 模型名都能用。
-    ///
-    /// 探测只用**自己的局部消息数组**，不写对话历史、不污染内部 messages
-    /// （qck 早期临时替换模块级 messages，结果把探测消息插进真实对话 —— 规格 §12.5 第 34 条）。
     pub async fn test_connection(&self) -> Result<Value, AgentToolError> {
-        if self.busy.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_err() {
+        self.test_connection_with(None).await
+    }
+
+    pub async fn test_connection_with(&self, overrides: Option<&Value>) -> Result<Value, AgentToolError> {
+        if self.testing.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_err() {
             return Err(AgentToolError::new(
                 AgentError::Conflict,
-                "对话进行中，请等这条回复结束后再测试连接",
+                "正在测试模型连接，请稍候",
             ));
         }
-        let _guard = BusyGuard(&self.busy);
-        let cfg = self.config.internal();
+        let _guard = BusyGuard(&self.testing);
+        let cfg = self.resolve_probe_config(overrides)?;
         let probe = vec![
             system_message(&cfg),
             json!({ "role": "user", "content": "回复两个字：可用" }),
@@ -774,23 +941,19 @@ impl AgentChat {
     }
 
     /// 拉取模型列表（OpenAI 兼容的 `GET <base>/models`）。
-    ///
-    /// **必须先保存配置**（至少 baseUrl + apiKey）才能拉取 —— Key 只存在加密存储里，
-    /// 界面传不进来，也传不出去。宽容解析 `data[].id`（缺 data 时按顶层数组处理）并去重排序。
     pub async fn list_models(&self) -> Result<Value, AgentToolError> {
-        let cfg = self.config.internal();
+        self.list_models_with(None).await
+    }
+
+    pub async fn list_models_with(&self, overrides: Option<&Value>) -> Result<Value, AgentToolError> {
+        let cfg = self.resolve_probe_config(overrides)?;
         if cfg.base_url.is_empty() || cfg.api_key.is_empty() {
             return Err(AgentToolError::new(
                 AgentError::InvalidArg,
-                "请先填写并保存 Base URL 与 API Key，再获取模型列表",
+                "请先填写 Base URL 与 API Key，再获取模型列表",
             ));
         }
-        let base = cfg.base_url.trim_end_matches('/');
-        let url = if base.ends_with("/models") {
-            base.to_string()
-        } else {
-            format!("{base}/models")
-        };
+        let url = models_endpoint_for(&cfg.base_url);
         let response = self
             .client
             .get(&url)
@@ -860,15 +1023,18 @@ impl AgentChat {
 
     /// 状态：配置快照 + 运行态 + 授权范围摘要（只回数量，不回具体路径）。
     pub fn status(&self) -> Value {
-        let (last_error, history_count) = {
+        let (last_error, history_count, trimmed_count) = {
             let st = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            (st.last_error.clone(), st.transcript.len())
+            (st.last_error.clone(), st.transcript.len(), st.context_trimmed_count)
         };
         let scope = self.source.scope();
         let mut out = self.config.snapshot();
         out["running"] = json!(self.busy.load(Ordering::SeqCst));
         out["lastError"] = json!(last_error);
         out["historyCount"] = json!(history_count);
+        out["contextTrimmed"] = json!(trimmed_count > 0);
+        out["contextTrimmedCount"] = json!(trimmed_count);
+        out["sessionGeneration"] = json!(self.source.generation());
         out["toolCount"] = json!(self.registry.tools().len());
         out["scope"] = json!({
             "writeMode": scope.write_mode,
@@ -891,6 +1057,26 @@ impl AgentChat {
         st.transcript[start..].to_vec()
     }
 
+    /// 分页历史（支持向前翻页，返回元信息与截断计数）。
+    pub fn history_page(&self, limit: Option<usize>, before: Option<usize>) -> Value {
+        let n = match limit {
+            None | Some(0) => 100,
+            Some(n) => n.clamp(1, 500),
+        };
+        let st = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let total = st.transcript.len();
+        let end = before.unwrap_or(total).min(total);
+        let start = end.saturating_sub(n);
+        json!({
+            "items": st.transcript[start..end].to_vec(),
+            "total": total,
+            "hasMore": start > 0,
+            "nextBefore": start,
+            "contextTrimmed": st.context_trimmed_count > 0,
+            "contextTrimmedCount": st.context_trimmed_count,
+        })
+    }
+
     fn ensure_generation(&self,generation:u64)->Result<(),AgentToolError> {
         if self.source.generation()!=generation {return Err(AgentToolError::new(AgentError::Conflict,"账号已切换，本轮对话已停止，请重新发送"));}
         Ok(())
@@ -900,7 +1086,7 @@ impl AgentChat {
         let _guard=BusyGuard(&self.busy);action()
     }
     pub fn clear(&self)->Result<Value,AgentToolError> {
-        self.with_idle(||{let mut st=self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);st.messages.clear();st.transcript.clear();st.last_error.clear();Ok(json!({"ok":true}))})
+        self.with_idle(||{let mut st=self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);st.messages.clear();st.transcript.clear();st.last_error.clear();st.context_trimmed_count=0;Ok(json!({"ok":true}))})
     }
 
     /// 账号登出或切换时无条件清空对话上下文与界面历史（不要求 busy=false，
@@ -910,6 +1096,7 @@ impl AgentChat {
         st.messages.clear();
         st.transcript.clear();
         st.last_error.clear();
+        st.context_trimmed_count = 0;
     }
 
 }
@@ -942,6 +1129,17 @@ pub fn endpoint_for(base_url: &str) -> String {
     }
 }
 
+pub fn models_endpoint_for(base_url: &str) -> String {
+    let base = base_url.trim_end_matches('/');
+    if base.ends_with("/models") {
+        base.to_string()
+    } else if let Some(prefix) = base.strip_suffix("/chat/completions") {
+        format!("{}/models", prefix.trim_end_matches('/'))
+    } else {
+        format!("{base}/models")
+    }
+}
+
 fn system_message(cfg: &ChatConfig) -> Value {
     json!({
         "role": "system",
@@ -957,9 +1155,9 @@ fn system_message(cfg: &ChatConfig) -> Value {
 /// 为什么必须从 user 边界切：assistant(tool_calls) 与紧随其后的 tool 响应是一组；
 /// 若按条数硬切，可能切出"有 tool 响应、没有调用声明"的残段，下一轮请求会被真实
 /// OpenAI 兼容接口以 400 拒收（规格 §12.5 第 33 条）。
-fn trim_history(messages: &mut Vec<Value>) {
+fn trim_history(messages: &mut Vec<Value>) -> usize {
     if messages.len() <= MAX_HISTORY_MESSAGES {
-        return;
+        return 0;
     }
     let head_len = if messages
         .first()
@@ -972,6 +1170,7 @@ fn trim_history(messages: &mut Vec<Value>) {
         0
     };
     let mut rest: Vec<Value> = messages.split_off(head_len);
+    let mut drained = 0usize;
     while rest.len() > MAX_HISTORY_MESSAGES - head_len - 1 {
         // 找到下一个 user 消息作为新的起点（i > 0 保证至少保留一条）。
         let idx = rest
@@ -983,12 +1182,14 @@ fn trim_history(messages: &mut Vec<Value>) {
         match idx {
             Some(i) if i > 0 => {
                 rest.drain(0..i);
+                drained += i;
             }
             _ => break,
         }
     }
     // messages 此时只剩 head（可能为空），拼回裁剪后的 rest。
     messages.extend(rest);
+    drained
 }
 
 fn is_falsy(v: &Value) -> bool {
@@ -1046,10 +1247,39 @@ pub fn pack_tool_result(payload: &Value) -> String {
         other => serde_json::to_string(other).unwrap_or_else(|_| other.to_string()),
     };
     if text.chars().count() > MAX_TOOL_RESULT_CHARS {
-        let head: String = text.chars().take(MAX_TOOL_RESULT_CHARS).collect();
-        text = format!("{head}\n{TRUNCATED_NOTE}");
+        let preserved = extract_preserved_plan_meta(&redacted);
+        let head_budget = if let Some(ref meta) = preserved {
+            MAX_TOOL_RESULT_CHARS.saturating_sub(meta.chars().count() + 1)
+        } else {
+            MAX_TOOL_RESULT_CHARS
+        };
+        let head: String = text.chars().take(head_budget).collect();
+        text = match preserved {
+            Some(meta) => format!("{meta}\n{head}\n{TRUNCATED_NOTE}"),
+            None => format!("{head}\n{TRUNCATED_NOTE}"),
+        };
     }
     text
+}
+
+fn extract_preserved_plan_meta(v: &Value) -> Option<String> {
+    let obj = v.as_object()?;
+    let plan_obj = obj.get("plan").and_then(|p| p.as_object());
+    let pick = |k: &str| {
+        obj.get(k)
+            .or_else(|| plan_obj.and_then(|p| p.get(k)))
+            .cloned()
+    };
+    let plan_id = pick("plan_id")?;
+    let mut meta = serde_json::Map::new();
+    meta.insert("_preserved_meta".into(), json!(true));
+    meta.insert("plan_id".into(), plan_id);
+    for k in ["revision", "content_hash", "status", "summary", "entries_total"] {
+        if let Some(val) = pick(k) {
+            meta.insert(k.into(), val);
+        }
+    }
+    serde_json::to_string(&Value::Object(meta)).ok()
 }
 
 /// 工具失败时送给模型的结构化说明（保留 code/hint，让模型能解释原因）。

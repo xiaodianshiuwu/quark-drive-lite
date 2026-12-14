@@ -5,6 +5,7 @@ next=$2
 stage=$3
 target=$4
 status_file=$5
+shift 5
 case "$stage" in
   "$(/usr/bin/dirname -- "$target")"/qdl-update-*) ;;
   *) exit 1 ;;
@@ -19,7 +20,7 @@ unset APPIMAGE APPDIR ARGV0 OWD LD_LIBRARY_PATH GIO_EXTRA_MODULES GTK_PATH QDL_R
 start_previous() {
   /usr/bin/printf '%s\n' restored > "$stage/result" &&
     /bin/mv -fT -- "$stage/result" "$status_file"
-  "$target" </dev/null >/dev/null 2>&1 &
+  "$target" "$@" </dev/null >/dev/null 2>&1 &
   exit 1
 }
 
@@ -33,7 +34,10 @@ if kill -0 "$pid" 2>/dev/null; then exit 1; fi
 previous="$stage/previous.AppImage"
 /bin/mv -T -- "$target" "$previous" || start_previous
 if /bin/mv -T -- "$next" "$target"; then
-  QDL_REPLACEMENT_STAGE="$stage" /usr/bin/setsid -- "$target" </dev/null >/dev/null 2>&1 &
+  if [ "${APPIMAGE_EXTRACT_AND_RUN:-}" != "1" ] && [ ! -r /dev/fuse ]; then
+    export APPIMAGE_EXTRACT_AND_RUN=1
+  fi
+  QDL_REPLACEMENT_STAGE="$stage" /usr/bin/setsid -- "$target" "$@" </dev/null >/dev/null 2>&1 &
   launched=$!
   for attempt in $(/usr/bin/seq 1 45); do
     kill -0 "$launched" 2>/dev/null || break

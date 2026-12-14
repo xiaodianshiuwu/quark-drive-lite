@@ -2,9 +2,9 @@
 
 已补交 Windows 10/11 x64 的 NSIS 安装版和免安装 ZIP，包含 `212ffd1` 的“上一级”按钮、面包屑和 Alt+↑修复。构建主机为 macOS arm64，目标 `x86_64-pc-windows-msvc`，不将其称为Windows原生运行验收。
 
-- [安装版EXE](../.work/windows-build-20261020/deliverables/QuarkDriveLite-0.3.0-alpha.1-Windows-x64-setup.exe)：4,774,553字节，默认当前用户安装，支持简体中文和英语；缺少WebView2时从微软下载组件，需联网。
-- [免安装ZIP](../.work/windows-build-20261020/deliverables/QuarkDriveLite-0.3.0-alpha.1-Windows-x64-portable.zip)：解压运行`QuarkDriveLite.exe`，要求系统已有WebView2；缺失时先使用安装版。附README和备份说明。
-- [SHA256清单](../.work/windows-build-20261020/deliverables/SHA256SUMS.txt)，[结构化证据](../verify/windows-build-2026-10-20/summary.json)。不包含账号、凭证、聊天状态或用户备份数据。
+- `.work/windows-build-20261020/deliverables/QuarkDriveLite-0.3.0-alpha.1-Windows-x64-setup.exe`（本地构建产物，未入库）：4,774,553字节，默认当前用户安装，支持简体中文和英语；缺少WebView2时从微软下载组件，需联网。
+- `.work/windows-build-20261020/deliverables/QuarkDriveLite-0.3.0-alpha.1-Windows-x64-portable.zip`（本地构建产物，未入库）：解压运行`QuarkDriveLite.exe`，要求系统已有WebView2；缺失时先使用安装版。附README和备份说明。
+- `.work/windows-build-20261020/deliverables/SHA256SUMS.txt`（本地构建产物，未入库），[结构化证据](../verify/windows-build-2026-10-20/summary.json)。不包含账号、凭证、聊天状态或用户备份数据。
 
 ## 验证及剩余边界
 

@@ -87,7 +87,7 @@ fn find_keyword_passcode(text: &str) -> String {
         let after_kw = offset + pos + 3;
         if after_kw <= bytes.len() && text.is_char_boundary(after_kw) {
             let rest = text[after_kw..].trim_start_matches(|c: char| {
-                c.is_whitespace() || matches!(c, ':' | '：' | '=' | '为' | '是')
+                c.is_whitespace() || matches!(c, ':' | '：' | '=' | '为' | '是' | '【' | '[' | '(' | '（')
             });
             let code_bytes = rest.as_bytes();
             if code_bytes.len() >= 4
@@ -122,7 +122,14 @@ pub(crate) fn parse_share_text(raw: &str) -> Vec<Value> {
             let url_pwd = find_url_passcode(tail);
             hits.push((start, id_end, pwd_id.to_owned(), url_pwd));
         }
-        cursor = id_end.max(id_start + 1);
+        cursor = if id_end > id_start {
+            id_end
+        } else {
+            capped[id_start..]
+                .chars()
+                .next()
+                .map_or(capped.len(), |c| id_start + c.len_utf8())
+        };
     }
 
     let mut out: Vec<Value> = Vec::new();
@@ -292,7 +299,7 @@ impl Core {
                     .filter(|s| !s.is_empty())
                     .unwrap_or("0")
                     .to_owned();
-                let page = files::number(&params["page"], 1).max(1);
+                let page = files::number(&params["page"], 1).clamp(1, 100_000);
                 let size = files::number(&params["size"], 100).clamp(1, 200);
                 let sort = params["sort"]
                     .as_str()
@@ -352,7 +359,11 @@ impl Core {
                 };
                 let count = files::number(&env["metadata"]["_count"], items.len() as i64);
                 let has_more = if meta_total >= 0 {
-                    (page - 1) * size + count < meta_total && !items.is_empty()
+                    page.saturating_sub(1)
+                        .saturating_mul(size)
+                        .saturating_add(count)
+                        < meta_total
+                        && !items.is_empty()
                 } else {
                     items.len() as i64 >= size
                 };
@@ -504,6 +515,12 @@ mod tests {
 
         let no_pwd = parse_share_text("提取码：9988 无有效链接文本");
         assert!(no_pwd.is_empty());
+
+        // NEW-01: Non-ASCII immediately following pan.quark.cn/s/ must never panic
+        let utf8_edge = parse_share_text("https://pan.quark.cn/s/中文链接 与 pan.quark.cn/s/ab12CD34ef56 PWD【Q9z1】");
+        assert_eq!(utf8_edge.len(), 1);
+        assert_eq!(utf8_edge[0]["pwdId"], "ab12CD34ef56");
+        assert_eq!(utf8_edge[0]["passcode"], "Q9z1");
     }
 
     #[test]

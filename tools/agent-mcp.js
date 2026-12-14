@@ -182,8 +182,10 @@ function toErrorResult(payload) {
 function createSession(opts = {}) {
   const env = opts.env || process.env;
   const resolve = opts.resolveBridge || (() => resolveBridge(env));
-  const callTimeoutMs = Number.isFinite(Number(env.QCK_AGENT_TIMEOUT_MS))
-    ? Math.max(1000, Number(env.QCK_AGENT_TIMEOUT_MS))
+  const rawTimeout = env.QCK_AGENT_TIMEOUT_MS === undefined ? '' : String(env.QCK_AGENT_TIMEOUT_MS).trim();
+  const parsedTimeout = rawTimeout === '' ? NaN : Number(rawTimeout);
+  const callTimeoutMs = Number.isFinite(parsedTimeout) && parsedTimeout > 0
+    ? Math.max(1000, parsedTimeout)
     : DEFAULT_CALL_TIMEOUT_MS;
 
   let client = null;
@@ -191,6 +193,25 @@ function createSession(opts = {}) {
   let era = 'unknown'; // 'new' | 'legacy' | 'unknown'
   let negotiatedLegacyVersion = LEGACY_PROTOCOL_VERSIONS[0];
   let shuttingDown = false;
+  const inFlight = new Map();
+  const cancelledIds = new Set();
+
+  function cancelRequest(requestId) {
+    if (requestId === undefined || requestId === null) return false;
+    const key = String(requestId);
+    if (cancelledIds.size > 512) cancelledIds.clear();
+    cancelledIds.add(key);
+    const entry = inFlight.get(key);
+    if (entry) {
+      entry.cancelled = true;
+      try { entry.abortController.abort(); } catch { /* ignore */ }
+      if (entry.bridgeId !== null && entry.bridgeId !== undefined && client && typeof client.cancel === 'function') {
+        try { client.cancel(entry.bridgeId); } catch { /* ignore */ }
+      }
+    }
+    log('客户端请求取消已受理', key);
+    return true;
+  }
 
   function getClient() {
     if (client) return client;
@@ -262,7 +283,7 @@ function createSession(opts = {}) {
     // ── 通知：一律不回复 ────────────────────────────────────────────────
     if (isNotification) {
       if (method === 'notifications/initialized') log('收到 legacy initialized 通知');
-      else if (method === 'notifications/cancelled') log('客户端取消请求（本适配器不支持中断已提交的网盘操作）', params.requestId);
+      else if (method === 'notifications/cancelled') cancelRequest(params.requestId);
       else log('忽略通知', method);
       return null;
     }
@@ -370,6 +391,10 @@ function createSession(opts = {}) {
           return { jsonrpc: '2.0', id, error: { code: RPC.INVALID_PARAMS, message: 'arguments 必须是 JSON 对象' } };
         }
         const args = params.arguments || {};
+        const reqKey = id === null || id === undefined ? null : String(id);
+        if (reqKey !== null && cancelledIds.delete(reqKey)) {
+          return null;
+        }
         // 未知工具属于协议级错误（规范：Unknown tool → -32602）
         try {
           const tools = toolsCache || await loadTools();
@@ -381,14 +406,34 @@ function createSession(opts = {}) {
           const payload = toToolErrorPayload(e);
           return { jsonrpc: '2.0', id, result: toErrorResult(payload) };
         }
+        const abortController = typeof AbortController === 'function' ? new AbortController() : null;
+        const flightEntry = { bridgeId: null, abortController, cancelled: false };
+        if (reqKey !== null) inFlight.set(reqKey, flightEntry);
         try {
-          const result = await getClient().callTool(name, args, { timeoutMs: callTimeoutMs });
+          const result = await getClient().callTool(name, args, {
+            timeoutMs: callTimeoutMs,
+            signal: abortController ? abortController.signal : undefined,
+            onRequestId: (bridgeId) => {
+              flightEntry.bridgeId = bridgeId;
+              if (flightEntry.cancelled && client && typeof client.cancel === 'function') {
+                try { client.cancel(bridgeId); } catch { /* ignore */ }
+              }
+            },
+          });
+          if (flightEntry.cancelled || (reqKey !== null && cancelledIds.delete(reqKey))) {
+            return null;
+          }
           return { jsonrpc: '2.0', id, result: toContentResult(result) };
         } catch (e) {
+          if (flightEntry.cancelled || (reqKey !== null && cancelledIds.delete(reqKey))) {
+            return null;
+          }
           // 连接类错误或凭据轮换（AGENT_UNAUTHORIZED）后重置连接，下一次调用自动重读 bridge.json 并重连
           maybeResetForError(e);
           // 工具执行错误 → 正常结果 + isError:true（规范明确要求，否则模型看不到错误）
           return { jsonrpc: '2.0', id, result: toErrorResult(toToolErrorPayload(e)) };
+        } finally {
+          if (reqKey !== null) inFlight.delete(reqKey);
         }
       }
 
@@ -405,6 +450,7 @@ function createSession(opts = {}) {
 
   return {
     handle,
+    cancelRequest,
     shutdown,
     get era() { return era; },
     get client() { return client; },
@@ -422,13 +468,33 @@ function main() {
   rl.on('line', (line) => {
     const text = line.trim();
     if (!text) return;
+    let parsedImmediate = null;
+    try {
+      parsedImmediate = JSON.parse(text);
+    } catch {
+      // JSON syntax errors flow through the serial queue to preserve response order.
+    }
+    if (
+      parsedImmediate
+      && typeof parsedImmediate === 'object'
+      && !Array.isArray(parsedImmediate)
+      && String(parsedImmediate.method || '') === 'notifications/cancelled'
+    ) {
+      const p = parsedImmediate.params && typeof parsedImmediate.params === 'object'
+        ? parsedImmediate.params
+        : {};
+      session.cancelRequest(p.requestId);
+      return;
+    }
     queue = queue.then(async () => {
-      let msg;
-      try {
-        msg = JSON.parse(text);
-      } catch {
-        send({ jsonrpc: '2.0', id: null, error: { code: RPC.PARSE_ERROR, message: 'Parse error' } });
-        return;
+      let msg = parsedImmediate;
+      if (msg === null) {
+        try {
+          msg = JSON.parse(text);
+        } catch {
+          send({ jsonrpc: '2.0', id: null, error: { code: RPC.PARSE_ERROR, message: 'Parse error' } });
+          return;
+        }
       }
       // 支持批量请求（JSON-RPC 2.0 允许数组）
       if (Array.isArray(msg)) {

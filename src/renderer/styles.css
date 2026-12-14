@@ -602,13 +602,14 @@ input:focus-visible, select:focus-visible, textarea:focus-visible { outline: non
 
 /* 网格视图（纯 DOM 切换，虚拟边界与单选/多选/右键/双击全通用） */
 .list.view-grid {
+  --grid-min: 158px; --grid-gap: 10px; --grid-pad: 12px; --grid-row-h: 150px;
   display: grid; grid-template-columns: repeat(auto-fill, minmax(158px, 1fr));
   gap: 10px; padding: 12px;
 }
-.list.view-grid .list-spacer { display: none; }
+.list.view-grid .list-spacer { grid-column: 1 / -1; }
 .list.view-grid .row {
   display: flex; flex-direction: column; align-items: stretch; justify-content: flex-start;
-  height: auto; min-height: 150px; padding: 34px 10px 10px;
+  height: 150px; min-height: 150px; padding: 34px 10px 10px; overflow: hidden;
   border: 1px solid var(--border); border-radius: 12px;
   background: var(--panel); transition: transform .14s var(--ease-out), border-color .14s, box-shadow .14s, background .12s;
 }
@@ -1039,6 +1040,9 @@ select.input { padding-right: 6px; }
 .chat-tool-ok .chat-tool-toggle { color: var(--ok); }
 .chat-tool-fail { border-color: var(--danger); }
 .chat-tool-fail .chat-tool-toggle { color: var(--danger); }
+.chat-tool-warn { border-color: var(--warn, #d97706); }
+.chat-tool-warn .chat-tool-toggle { color: var(--warn, #d97706); }
+.chat-composer-btns { display: flex; gap: 6px; align-items: center; justify-content: flex-end; }
 .chat-tool-body { padding: 2px 9px 8px; }
 .chat-tool-args {
   margin: 0 0 4px; padding: 6px 8px; max-height: 160px; overflow: auto;

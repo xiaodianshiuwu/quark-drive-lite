@@ -200,6 +200,20 @@ impl AgentRuntime {
     pub async fn suspend_gateway(&self) {
         let _lifecycle = self.lifecycle.lock().await;
         self.gateway.stop().await;
+        let mgr = self.config.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        mgr.remove_bridge_file();
+    }
+
+    pub async fn sync_ai_beta(&self, ai_beta_enabled: bool) {
+        if ai_beta_enabled {
+            self.boot().await;
+        } else {
+            self.suspend_gateway().await;
+        }
+    }
+
+    pub async fn shutdown(&self) {
+        self.suspend_gateway().await;
     }
 
     async fn start_gateway(&self) -> Result<(), AgentToolError> {
@@ -265,13 +279,22 @@ impl AgentRuntime {
             let mut mgr = self.config.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             mgr.update(patch, crate::journal::now_ms())?
         };
-        let changed = json!({
-            "write_mode": before.write_mode != after.write_mode,
-            "allow_delete": before.allow_delete != after.allow_delete,
-            "remote_roots": before.remote_roots.len() != after.remote_roots.len(),
-            "local_read_roots": before.local_read_roots.len() != after.local_read_roots.len(),
-            "local_write_roots": before.local_write_roots.len() != after.local_write_roots.len(),
-        });
+        let mut changed_fields: Vec<&'static str> = Vec::new();
+        if before.write_mode != after.write_mode {
+            changed_fields.push("writeMode");
+        }
+        if before.allow_delete != after.allow_delete {
+            changed_fields.push("allowDelete");
+        }
+        if before.remote_roots != after.remote_roots {
+            changed_fields.push("remoteRoots");
+        }
+        if before.local_read_roots != after.local_read_roots {
+            changed_fields.push("localReadRoots");
+        }
+        if before.local_write_roots != after.local_write_roots {
+            changed_fields.push("localWriteRoots");
+        }
         self.journal.append(
             "config",
             "",
@@ -284,7 +307,7 @@ impl AgentRuntime {
                 "remote_roots": after.remote_roots.iter().map(|(f, _)| f.clone()).collect::<Vec<_>>(),
                 "local_read_roots": after.local_read_roots.iter().map(|p| p.to_string_lossy()).collect::<Vec<_>>(),
                 "local_write_roots": after.local_write_roots.iter().map(|p| p.to_string_lossy()).collect::<Vec<_>>(),
-                "changed": changed,
+                "changed": changed_fields,
             }),
         );
         Ok(self.status())
@@ -423,15 +446,27 @@ impl AgentRuntime {
             "agent.mcpConfig" | "agent.mcp-config" | "agent.copyMcpConfig" => self.mcp_config(),
             "agent.tools" => Ok(json!(self.list_tools())),
             "chat.status" => Ok(self.chat.status()),
-            "chat.saveConfig" => self.chat.with_idle(||self.chat_config.update(&params)),
-            "chat.clearConfig" => self.chat.with_idle(||self.chat_config.clear()),
-            "chat.test" => self.chat.test_connection().await,
-            "chat.models" => self.chat.list_models().await,
+            "chat.saveConfig" => {
+                self.chat.with_idle(|| self.chat_config.update(&params))?;
+                Ok(self.chat.status())
+            }
+            "chat.clearConfig" => {
+                self.chat.with_idle(|| self.chat_config.clear())?;
+                Ok(self.chat.status())
+            }
+            "chat.test" => self.chat.test_connection_with(Some(&params)).await,
+            "chat.models" => self.chat.list_models_with(Some(&params)).await,
             "chat.history" => {
                 let limit = params.get("limit").and_then(|v| v.as_u64()).map(|v| v as usize);
-                Ok(json!(self.chat.history(limit)))
+                let before = params.get("before").and_then(|v| v.as_u64()).map(|v| v as usize);
+                if before.is_some() || params.get("withMeta") == Some(&json!(true)) {
+                    Ok(self.chat.history_page(limit, before))
+                } else {
+                    Ok(json!(self.chat.history(limit)))
+                }
             }
             "chat.clear" => self.chat.clear(),
+            "chat.cancel" => Ok(self.chat.cancel()),
             "chat.send" => {
                 let text = params
                     .get("text")

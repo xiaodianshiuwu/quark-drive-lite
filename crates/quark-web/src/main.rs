@@ -58,14 +58,42 @@ fn private_options() -> std::fs::OpenOptions {
     options
 }
 
-fn new_secret() -> HostResult<String> {
-    let mut bytes = [0; 32];
-    getrandom::fill(&mut bytes).map_err(io::Error::other)?;
-    Ok(hex::encode(bytes))
+#[cfg(unix)]
+fn enforce_dir_0700(path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+}
+
+#[cfg(not(unix))]
+fn enforce_dir_0700(_path: &Path) -> io::Result<()> {
+    Ok(())
+}
+
+fn ensure_private_dir_all(base: &Path, parts: &[String]) -> quark_core::Result<PathBuf> {
+    let mut cur = base.to_path_buf();
+    for seg in parts {
+        cur.push(seg);
+        if let Ok(meta) = std::fs::symlink_metadata(&cur) {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(Error::new("FORBIDDEN", "上传目录包含无效路径或符号链接"));
+            }
+            enforce_dir_0700(&cur).map_err(|e| Error::new("LOCAL_IO", e.to_string()))?;
+        } else {
+            let mut builder = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            builder.create(&cur).map_err(|e| Error::new("LOCAL_IO", e.to_string()))?;
+            enforce_dir_0700(&cur).map_err(|e| Error::new("LOCAL_IO", e.to_string()))?;
+        }
+    }
+    Ok(cur)
 }
 
 fn read_or_create_key(path: &Path) -> HostResult<String> {
-    use std::io::Write;
+    use std::io::{Read, Write};
     match private_options().write(true).create_new(true).open(path) {
         Ok(mut file) => {
             let key = new_secret()?;
@@ -73,23 +101,120 @@ fn read_or_create_key(path: &Path) -> HostResult<String> {
             Ok(key)
         }
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-            if !std::fs::symlink_metadata(path)?.is_file() {
+            let mut open = std::fs::OpenOptions::new();
+            open.read(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                open.custom_flags(libc::O_NOFOLLOW);
+            }
+            let mut file = open.open(path)?;
+            let meta = file.metadata()?;
+            if !meta.is_file() {
                 return Err("访问密钥文件必须是普通文件".into());
             }
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
-                if std::fs::metadata(path)?.permissions().mode() & 0o077 != 0 {
+                if meta.permissions().mode() & 0o077 != 0 {
                     return Err("请将 Web 密钥文件权限设为 0600".into());
                 }
             }
-            let key = std::fs::read_to_string(path)?.trim().to_owned();
+            let mut raw = String::new();
+            file.read_to_string(&mut raw)?;
+            let key = raw.trim().to_owned();
             if key.len() != 64 || !key.bytes().all(|c| c.is_ascii_hexdigit()) {
                 return Err("访问密钥文件格式无效".into());
             }
             Ok(key)
         }
         Err(e) => Err(e.into()),
+    }
+}
+
+fn new_secret() -> HostResult<String> {
+    let mut bytes = [0; 32];
+    getrandom::fill(&mut bytes).map_err(io::Error::other)?;
+    Ok(hex::encode(bytes))
+}
+
+fn collect_active_transfer_hints(transfers: &TransferManager) -> Vec<Value> {
+    transfers
+        .snapshot()
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|t| matches!(t["status"].as_str(), Some("running" | "pending")))
+        .take(6)
+        .map(|t| {
+            json!({
+                "kind": t["kind"],
+                "sizeBytes": t["size"],
+                "transferredBytes": t["transferred"],
+                "speedBps": t["speed"],
+            })
+        })
+        .collect()
+}
+
+fn dir_newest_mtime(dir: &Path) -> Option<std::time::SystemTime> {
+    let mut newest = std::fs::symlink_metadata(dir).ok()?.modified().ok();
+    let entries = std::fs::read_dir(dir).ok()?;
+    for entry in entries.flatten() {
+        let Ok(meta) = std::fs::symlink_metadata(entry.path()) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        let child_time = if meta.is_dir() {
+            dir_newest_mtime(&entry.path())
+        } else {
+            meta.modified().ok()
+        };
+        if let Some(t) = child_time {
+            newest = Some(match newest {
+                Some(cur) if cur >= t => cur,
+                _ => t,
+            });
+        }
+    }
+    newest
+}
+
+fn cleanup_orphan_web_uploads_sync(
+    uploads: &Path,
+    referenced: &std::collections::HashSet<PathBuf>,
+    min_age: Duration,
+) {
+    let Ok(entries) = std::fs::read_dir(uploads) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let batch_dir = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&batch_dir) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            continue;
+        }
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if uuid::Uuid::parse_str(&name).is_err() {
+            continue;
+        }
+        if referenced.iter().any(|p| p.starts_with(&batch_dir)) {
+            continue;
+        }
+        if !min_age.is_zero() {
+            if let Some(newest) = dir_newest_mtime(&batch_dir) {
+                if newest.elapsed().unwrap_or_default() < min_age {
+                    continue;
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&batch_dir);
     }
 }
 
@@ -108,14 +233,38 @@ async fn main() -> HostResult<()> {
         .filter(|path| path.is_absolute())
         .ok_or("请通过 QK_PROFILE_DIR 指定绝对资料目录")?;
     let port = std::env::var("QDL_WEB_PORT").map_or(Ok(8787), |value| value.parse::<u16>())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        if let Ok(meta) = std::fs::symlink_metadata(&profile) {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err("资料目录路径无效".into());
+            }
+        } else {
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(&profile)?;
+        }
+        enforce_dir_0700(&profile)?;
+    }
+    #[cfg(not(unix))]
+    std::fs::create_dir_all(&profile)?;
     let uploads = profile.join("web-uploads");
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt;
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&uploads)?;
+        if let Ok(meta) = std::fs::symlink_metadata(&uploads) {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err("上传暂存目录路径无效".into());
+            }
+        } else {
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(&uploads)?;
+        }
+        enforce_dir_0700(&uploads)?;
     }
     #[cfg(not(unix))]
     std::fs::create_dir_all(&uploads)?;
@@ -163,6 +312,32 @@ async fn main() -> HostResult<()> {
         });
     }
     transfers.call("transfer.list", Value::Null).await?;
+    {
+        let uploads_gc = uploads.clone();
+        let referenced = transfers.referenced_upload_paths();
+        let _ = tokio::task::spawn_blocking(move || {
+            cleanup_orphan_web_uploads_sync(&uploads_gc, &referenced, Duration::from_secs(0));
+        })
+        .await;
+    }
+    {
+        let uploads_gc = uploads.clone();
+        let transfers_gc = transfers.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(30 * 60));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            interval.tick().await;
+            loop {
+                interval.tick().await;
+                let dir = uploads_gc.clone();
+                let referenced = transfers_gc.referenced_upload_paths();
+                let _ = tokio::task::spawn_blocking(move || {
+                    cleanup_orphan_web_uploads_sync(&dir, &referenced, Duration::from_secs(6 * 3600));
+                })
+                .await;
+            }
+        });
+    }
     let generation = core.clone();
     let agent = AgentRuntime::new(
         profile,
@@ -170,6 +345,9 @@ async fn main() -> HostResult<()> {
         Arc::new(move || generation.session_generation()),
     )
     .map_err(|e| io::Error::other(e.message))?;
+    if core.settings()["aiBetaEnabled"].as_bool() == Some(true) {
+        agent.boot().await;
+    }
     let state = Arc::new(State {
         core,
         transfers,
@@ -219,7 +397,16 @@ async fn main() -> HostResult<()> {
                 .await;
         });
     }
-    state.transfers.pause_all().await?;
+    let _ = tokio::time::timeout(Duration::from_secs(8), state.transfers.pause_all()).await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), state.transfers.flush_pending()).await;
+    if state.hub.is_opted_in() && state.hub.pending_sample_count() > 0 {
+        let _ = tokio::time::timeout(
+            Duration::from_secs(2),
+            state.hub.flush_transfer_telemetry(VERSION),
+        )
+        .await;
+    }
+    let _ = tokio::time::timeout(Duration::from_secs(2), state.agent.shutdown()).await;
     Ok(())
 }
 
@@ -259,13 +446,18 @@ fn failure(status: StatusCode, code: &str, message: &str) -> Reply {
     )
 }
 
-async fn input(request: Request<Incoming>) -> Option<Value> {
-    let data = Limited::new(request.into_body(), 1024 * 1024)
+async fn input(request: Request<Incoming>, max_bytes: usize) -> Result<Value, StatusCode> {
+    let collected = Limited::new(request.into_body(), max_bytes)
         .collect()
         .await
-        .ok()?
-        .to_bytes();
-    serde_json::from_slice(&data).ok()
+        .map_err(|err| {
+            if err.downcast_ref::<http_body_util::LengthLimitError>().is_some() {
+                StatusCode::PAYLOAD_TOO_LARGE
+            } else {
+                StatusCode::BAD_REQUEST
+            }
+        })?;
+    serde_json::from_slice(&collected.to_bytes()).map_err(|_| StatusCode::BAD_REQUEST)
 }
 
 fn allowed_host(request: &Request<Incoming>) -> Option<String> {
@@ -355,8 +547,9 @@ async fn route(state: Arc<State>, request: Request<Incoming>) -> Reply {
         return failure(StatusCode::FORBIDDEN, "FORBIDDEN", "仅接受同源请求");
     }
     if method == Method::POST && path == "/api/access" {
-        let key = input(request)
+        let key = input(request, 64 * 1024)
             .await
+            .ok()
             .and_then(|v| v["key"].as_str().map(ToOwned::to_owned));
         if !key.is_some_and(|key| bool::from(key.as_bytes().ct_eq(state.key.as_bytes()))) {
             return failure(StatusCode::UNAUTHORIZED, "WEB_ACCESS", "访问密钥无效");
@@ -382,8 +575,12 @@ async fn route(state: Arc<State>, request: Request<Incoming>) -> Reply {
     }
     match (method, path) {
         (&Method::POST, "/api/rpc") => {
-            let Some(body) = input(request).await else {
-                return failure(StatusCode::BAD_REQUEST, "INVALID_ARG", "请求格式无效");
+            let body = match input(request, 4 * 1024 * 1024).await {
+                Ok(v) => v,
+                Err(StatusCode::PAYLOAD_TOO_LARGE) => {
+                    return failure(StatusCode::PAYLOAD_TOO_LARGE, "PAYLOAD_TOO_LARGE", "请求体超出上限");
+                }
+                Err(_) => return failure(StatusCode::BAD_REQUEST, "INVALID_ARG", "请求格式无效"),
             };
             let method = body["method"].as_str().unwrap_or("");
             match state.clone().call(method, body["params"].clone()).await {
@@ -402,15 +599,53 @@ async fn route(state: Arc<State>, request: Request<Incoming>) -> Reply {
             ),
             Err(error) => reply(StatusCode::BAD_REQUEST, json!({"error":error})),
         },
+        (&Method::POST, "/api/upload/mkdir") => match upload_mkdir(&state, request).await {
+            Ok((path, root_dir)) => reply(StatusCode::OK, json!({ "path": path, "rootDir": root_dir })),
+            Err(error) => reply(StatusCode::BAD_REQUEST, json!({ "error": error })),
+        },
+        (&Method::POST, "/api/upload/abort") => {
+            let Ok(body) = input(request, 64 * 1024).await else {
+                return failure(StatusCode::BAD_REQUEST, "INVALID_ARG", "请求格式无效");
+            };
+            let Some(batch_id) = body["batchId"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| uuid::Uuid::parse_str(s).is_ok())
+            else {
+                return failure(StatusCode::BAD_REQUEST, "INVALID_ARG", "上传批次标识无效");
+            };
+            let _guard = state.account.read().await;
+            let batch_dir = state.uploads.join(batch_id);
+            let mut removed = false;
+            if tokio::fs::symlink_metadata(&batch_dir)
+                .await
+                .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.is_dir())
+            {
+                let referenced = state.transfers.referenced_upload_paths();
+                if !referenced.iter().any(|p| p.starts_with(&batch_dir)) {
+                    removed = tokio::fs::remove_dir_all(&batch_dir).await.is_ok();
+                }
+            }
+            reply(StatusCode::OK, json!({ "ok": true, "removed": removed }))
+        }
         (&Method::GET, "/api/events") => {
             let query = request.uri().query().unwrap_or("");
-            let after = query.split('&').find_map(|part| part.strip_prefix("after="))
-                .and_then(|value| value.parse::<u64>().ok()).unwrap_or(0);
+            let is_init = query.split('&').any(|part| part == "init=1");
+            let after_opt = query.split('&').find_map(|part| part.strip_prefix("after="))
+                .and_then(|value| value.parse::<u64>().ok());
             let mut result = {
                 let events = state.events.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let chat = if is_init || after_opt.is_none() {
+                    Vec::new()
+                } else {
+                    let after = after_opt.unwrap_or(0);
+                    events.1.iter().filter(|(index, _)| *index > after)
+                        .map(|(_, event)| event.clone())
+                        .collect::<Vec<_>>()
+                };
                 json!({
-                    "after": events.0, "chat": events.1.iter().filter(|(index, _)| *index > after)
-                        .map(|(_, event)| event).collect::<Vec<_>>(),
+                    "after": events.0,
+                    "chat": chat,
                 })
             };
             if query.split('&').any(|part| part == "transfers=revision") {
@@ -420,19 +655,24 @@ async fn route(state: Arc<State>, request: Request<Incoming>) -> Reply {
             }
             reply(StatusCode::OK, result)
         }
-        (&Method::GET, "/api/file")
+        (&Method::GET | &Method::HEAD, "/api/file")
             if request
                 .headers()
                 .get("sec-fetch-site")
                 .is_none_or(|value| value == "same-origin") =>
         {
-            download(&state, request.uri().query().unwrap_or("")).await
+            download(&state, request.uri().query().unwrap_or(""), *method == Method::HEAD).await
         }
         _ => failure(StatusCode::NOT_FOUND, "NOT_FOUND", "没有这个页面"),
     }
 }
 
 impl State {
+    fn clear_chat_events(&self) {
+        let mut events = self.events.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        events.1.clear();
+    }
+
     async fn call(self: Arc<Self>, method: &str, params: Value) -> quark_core::Result<Value> {
         let started = std::time::Instant::now();
         let background = params["background"] == true;
@@ -444,26 +684,45 @@ impl State {
     async fn call_inner(self: Arc<Self>, method: &str, params: Value) -> quark_core::Result<Value> {
         match method {
             "app.info" => Ok(json!({
-                "version": VERSION, "runtime": "Web + Rust", "platform": "linux",
+                "version": VERSION, "runtime": "Web + Rust", "platform": std::env::consts::OS,
                 "arch": std::env::consts::ARCH, "engineKind": self.transfers.engine_kind(),
             })),
-            "app.profileInfo" => Ok(json!({"path": self.core.profile_dir(), "managed": false})),
+            "app.profileInfo" => {
+                let active = self.core.profile_dir();
+                let default_dir = std::env::var_os("XDG_DATA_HOME")
+                    .map(|p| PathBuf::from(p).join("quark-drive-lite-web"))
+                    .or_else(|| {
+                        std::env::var_os("HOME")
+                            .map(|p| PathBuf::from(p).join(".local/share/quark-drive-lite-web"))
+                    })
+                    .unwrap_or_else(|| active.clone());
+                Ok(json!({
+                    "active": active,
+                    "default": default_dir,
+                    "path": active,
+                    "managed": false,
+                    "pending": Value::Null,
+                    "warning": Value::Null,
+                }))
+            }
             "auth.qrPoll" => {
                 let result = self.core.call(method, params).await?;
                 if result["state"].as_str() == Some("ok") {
                     let _guard = self.account.write().await;
                     let _ = self.transfers.pause_all().await;
                     self.agent.reset_for_account_change();
+                    self.clear_chat_events();
                     self.transfers.notify_change();
                 }
                 Ok(result)
             }
             "auth.login" | "auth.logout" => {
-                let _guard = self.account.write().await;
-                self.transfers.pause_all().await?;
                 if method == "auth.logout" {
+                    let _guard = self.account.write().await;
+                    self.transfers.pause_all().await?;
                     let result = self.core.call(method, params).await?;
                     self.agent.reset_for_account_change();
+                    self.clear_chat_events();
                     self.transfers.notify_change();
                     return Ok(result);
                 }
@@ -477,25 +736,30 @@ impl State {
                         Some(json!({"name": name, "value": value, "domain":"drive-pc.quark.cn", "path":"/", "secure":true}))
                     }).collect())
                 };
-                self.core.replace_cookies(cookies)?;
-                self.agent.reset_for_account_change();
-                self.transfers.notify_change();
-                let result = self.core.call("auth.verify", json!({"force":true})).await;
-                if result
-                    .as_ref()
-                    .is_ok_and(|status| status["loggedIn"] == true && status["expired"] != true)
-                {
-                    return result;
+                let _guard = self.account.write().await;
+                let paused_ids = self.transfers.pause_all_returning_ids().await?;
+                if let Err(e) = self.core.verify_and_replace_cookies(cookies).await {
+                    let _ = self.transfers.resume_ids(&paused_ids).await;
+                    self.transfers.notify_change();
+                    return Err(e);
                 }
-                let _ = self.core.call("auth.logout", Value::Null).await;
-                result.and_then(|_| Err(Error::new("NEED_LOGIN", "夸克会话已过期或不可用")))
+                self.agent.reset_for_account_change();
+                self.clear_chat_events();
+                self.transfers.notify_change();
+                self.core.call("auth.verify", json!({"force":true})).await
             }
             "settings.set" => {
                 if params.get("serverOptIn").is_some() || params.get("telemetryOptIn").is_some() {
                     return Err(Error::new("INVALID_ARG", "请使用「作者服务器连接」设置"));
                 }
+                let ai_beta_patched = params.get("aiBetaEnabled").is_some();
                 let saved = self.core.call(method, params).await?;
                 self.transfers.notify_scheduler();
+                if ai_beta_patched {
+                    self.agent
+                        .sync_ai_beta(saved.get("aiBetaEnabled").and_then(|v| v.as_bool()) == Some(true))
+                        .await;
+                }
                 Ok(saved)
             }
             "transfer.upload"
@@ -577,15 +841,33 @@ impl State {
             }
             "hub.uiReady" => Ok(json!({"ok":true, "tuning":self.core.tuning().to_value()})),
             "hub.sendTelemetry" => self.hub.send_telemetry(VERSION, params).await,
-            "hub.submitFeedback" => self.hub.submit_feedback(VERSION, params).await,
-            "hub.listFeedback" => self.hub.list_feedback().await,
+            "hub.submitFeedback" => {
+                let mut payload = params;
+                if payload["includeLogs"].as_bool() == Some(true) {
+                    if let Some(obj) = payload.as_object_mut() {
+                        let active = collect_active_transfer_hints(&self.transfers);
+                        if !active.is_empty() {
+                            obj.insert("activeTransfers".into(), Value::Array(active));
+                        }
+                    }
+                }
+                self.hub.submit_feedback(VERSION, payload).await
+            }
+            "hub.listFeedback" => self.hub.list_feedback_paged(params).await,
             "hub.replyFeedback" => self.hub.reply_feedback(params).await,
-            "hub.logPreview" => Ok(json!({"logs":self.hub.log_preview()})),
+            "hub.logPreview" => {
+                let active = collect_active_transfer_hints(&self.transfers);
+                let slice = (!active.is_empty()).then_some(active.as_slice());
+                Ok(json!({ "logs": self.hub.feedback_log_preview(slice) }))
+            }
             "hub.recordEvent" => {
                 quark_core::diagnostics::record_renderer_event(&self.hub, &params);
                 Ok(json!({"ok":true}))
             }
             _ if method.starts_with("agent.") || method.starts_with("chat.") => {
+                if method == "agent.enable" && self.core.settings()["aiBetaEnabled"].as_bool() != Some(true) {
+                    return Err(Error::new("FORBIDDEN", "请先在设置中开启「AI 实验室（Beta）」"));
+                }
                 let state = self.clone();
                 let record = Arc::new(move |event| {
                     let mut events = state.events.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -596,17 +878,26 @@ impl State {
                         events.1.pop_front();
                     }
                 });
-                self.agent
+                let out = self.agent
                     .handle(method, params, Some(record))
                     .await
-                    .map_err(|error| {
-                        Error::new(
-                            error
-                                .raw_code
-                                .unwrap_or_else(|| error.code.as_str().to_owned()),
-                            error.message,
-                        )
-                    })
+                    .map_err(|e| {
+                        let code_out = e.raw_code.clone().unwrap_or_else(|| e.code.as_str().to_owned());
+                        let mut message = e.message.clone();
+                        if let Some(h) = &e.hint {
+                            message.push_str("（提示：");
+                            message.push_str(h);
+                            message.push('）');
+                        }
+                        if let Some(u) = &e.upstream_message {
+                            message.push_str(&format!("（上游：{u}）"));
+                        }
+                        Error::new(code_out, message)
+                    })?;
+                if method == "chat.clear" {
+                    self.clear_chat_events();
+                }
+                Ok(out)
             }
             _ if matches!(
                 method,
@@ -615,6 +906,7 @@ impl State {
                     | "auth.quota"
                     | "auth.getUserInfo"
                     | "auth.qrStart"
+                    | "auth.qrCancel"
                     | "auth.keepalive"
                     | "coupon.check"
                     | "coupon.consume"
@@ -625,7 +917,12 @@ impl State {
                 || method.starts_with("share.") =>
             {
                 let _guard = self.account.read().await;
-                self.core.call(method, params).await
+                let res = self.core.call(method, params).await?;
+                if method == "coupon.consume" && res["effective"] == true {
+                    let ratio = res["accelRatio"].as_f64().filter(|r| *r > 0.0).unwrap_or(2.0);
+                    self.transfers.mark_active_downloads_coupon(res["taskId"].as_str(), ratio);
+                }
+                Ok(res)
             }
             _ => Err(Error::new("UNAVAILABLE", "这个操作需要桌面客户端")),
         }
@@ -692,15 +989,10 @@ async fn upload(
     if state.core.account_key().is_none() {
         return Err(Error::new("NEED_LOGIN", "请先登录夸克"));
     }
-    let dir = state.uploads.join(&batch_id);
-    tokio::fs::create_dir_all(&dir).await.map_err(error)?;
+    let dir = ensure_private_dir_all(&state.uploads, std::slice::from_ref(&batch_id))?;
     let (path, root_dir) = if let Some(parts) = rel_segments {
         let root_dir = dir.join(&parts[0]);
-        let mut target = dir.clone();
-        for seg in &parts[..parts.len() - 1] {
-            target.push(seg);
-        }
-        tokio::fs::create_dir_all(&target).await.map_err(error)?;
+        let target = ensure_private_dir_all(&dir, &parts[..parts.len() - 1])?;
         (target.join(&parts[parts.len() - 1]), Some(root_dir))
     } else {
         (
@@ -742,7 +1034,41 @@ async fn upload(
     Ok((path, root_dir))
 }
 
-async fn download(state: &State, query: &str) -> Reply {
+async fn upload_mkdir(state: &State, request: Request<Incoming>) -> quark_core::Result<(PathBuf, PathBuf)> {
+    let batch_id = match request.headers().get("x-qdl-batch") {
+        Some(raw) => raw
+            .to_str()
+            .ok()
+            .map(str::trim)
+            .filter(|s| uuid::Uuid::parse_str(s).is_ok())
+            .ok_or_else(|| Error::new("INVALID_ARG", "上传批次标识无效"))?
+            .to_owned(),
+        None => return Err(Error::new("INVALID_ARG", "缺少上传批次标识")),
+    };
+    let rel = request
+        .headers()
+        .get("x-qdl-relpath")
+        .and_then(|raw| raw.to_str().ok())
+        .and_then(|v| percent_encoding::percent_decode_str(v).decode_utf8().ok())
+        .ok_or_else(|| Error::new("INVALID_ARG", "目录相对路径无效"))?;
+    let trimmed = rel.trim_end_matches('/');
+    if trimmed.is_empty() || trimmed.contains('\\') || trimmed.starts_with('/') {
+        return Err(Error::new("INVALID_ARG", "目录相对路径无效"));
+    }
+    let parts: Vec<String> = trimmed.split('/').map(|s| s.to_owned()).collect();
+    if parts.is_empty() || parts.len() > 64 || parts.iter().any(|p| !valid_upload_segment(p)) {
+        return Err(Error::new("INVALID_ARG", "目录相对路径无效"));
+    }
+    if state.core.account_key().is_none() {
+        return Err(Error::new("NEED_LOGIN", "请先登录夸克"));
+    }
+    let batch_dir = ensure_private_dir_all(&state.uploads, std::slice::from_ref(&batch_id))?;
+    let root_dir = batch_dir.join(&parts[0]);
+    let target = ensure_private_dir_all(&batch_dir, &parts)?;
+    Ok((target, root_dir))
+}
+
+async fn download(state: &State, query: &str, head_only: bool) -> Reply {
     let not_found = || failure(StatusCode::NOT_FOUND, "NOT_FOUND", "下载文件不可用");
     let Some(id) = query
         .strip_prefix("task=")
@@ -750,8 +1076,20 @@ async fn download(state: &State, query: &str) -> Reply {
     else {
         return not_found();
     };
-    let Ok(path) = state.transfers.completed_download_path(id) else {
-        return not_found();
+    let path = match state.transfers.completed_download_path(id) {
+        Ok(p) => p,
+        Err(_) => {
+            if let Ok(task) = state.transfers.task_status(id) {
+                if task["kind"] == "download" && task["status"] == "done" && task["accountMatch"] == false {
+                    return failure(
+                        StatusCode::FORBIDDEN,
+                        "ACCOUNT_MISMATCH",
+                        "该文件属于之前的登录会话，无法在当前会话导出",
+                    );
+                }
+            }
+            return not_found();
+        }
     };
     let mut open = tokio::fs::OpenOptions::new();
     open.read(true);
@@ -771,7 +1109,12 @@ async fn download(state: &State, query: &str) -> Reply {
         .and_then(|name| name.to_str())
         .unwrap_or("download");
     let name = percent_encoding::utf8_percent_encode(name, percent_encoding::NON_ALPHANUMERIC);
-    let body = StreamBody::new(ReaderStream::new(file).map_ok(Frame::data)).boxed_unsync();
+    let body = if head_only {
+        drop(file);
+        bytes(Vec::new())
+    } else {
+        StreamBody::new(ReaderStream::new(file).map_ok(Frame::data)).boxed_unsync()
+    };
     let mut response = response(StatusCode::OK, "application/octet-stream", body);
     response
         .headers_mut()
@@ -861,5 +1204,35 @@ mod tests {
         let state = test_state(dir.path());
         let err = state.call("auth.qrPoll", json!({})).await.unwrap_err();
         assert_eq!(err.code, "INVALID_ARG");
+    }
+
+    #[tokio::test]
+    async fn web_profile_info_ai_lifecycle_and_error_hints_work() {
+        let dir = TempDir::new();
+        let state = test_state(dir.path());
+        let info = state.clone().call("app.profileInfo", Value::Null).await.unwrap();
+        assert_eq!(info["active"], dir.path().to_string_lossy().as_ref());
+        assert_eq!(info["path"], dir.path().to_string_lossy().as_ref());
+        assert_eq!(info["managed"], false);
+
+        let blocked = state.clone().call("agent.enable", Value::Null).await.unwrap_err();
+        assert_eq!(blocked.code, "FORBIDDEN");
+
+        let err = state
+            .clone()
+            .call("chat.send", json!({ "text": "hi" }))
+            .await
+            .unwrap_err();
+        assert!(err.message.contains("提示："), "S11: Web 端不得丢失 hint: {}", err.message);
+
+        let orphan = state.uploads.join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir_all(&orphan).unwrap();
+        std::fs::write(orphan.join("stale.bin"), b"123").unwrap();
+        cleanup_orphan_web_uploads_sync(
+            &state.uploads,
+            &state.transfers.referenced_upload_paths(),
+            Duration::from_secs(0),
+        );
+        assert!(!orphan.exists());
     }
 }

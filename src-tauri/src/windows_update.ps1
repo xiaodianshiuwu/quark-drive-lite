@@ -53,11 +53,14 @@ try {
     $ready = Join-Path $stage 'ready'
     for ($attempt = 0; $attempt -lt 45; $attempt++) {
         if ($started.HasExited) { break }
-        if ((Test-Path -LiteralPath $ready -PathType Leaf) -and
-            ([IO.File]::ReadAllText($ready).Trim() -eq [string]$started.Id)) {
-            Start-Sleep -Seconds 2
-            if (!$started.HasExited) { exit 0 }
-            break
+        if (Test-Path -LiteralPath $ready -PathType Leaf) {
+            $readyPid = ''
+            try { $readyPid = [IO.File]::ReadAllText($ready).Trim() } catch { $readyPid = '' }
+            if ($readyPid -eq [string]$started.Id) {
+                Start-Sleep -Seconds 2
+                if (!$started.HasExited) { exit 0 }
+                break
+            }
         }
         Start-Sleep -Seconds 1
     }
@@ -71,12 +74,28 @@ try {
             $started.Kill()
             if (!$started.WaitForExit(5000)) { exit 1 }
         }
-        if ($replaced) {
-            Move-Item -LiteralPath $app -Destination (Join-Path $stage 'failed.exe')
+        $moveWithRetry = {
+            param([string]$src, [string]$dst)
+            for ($i = 0; $i -lt 10; $i++) {
+                try {
+                    Move-Item -LiteralPath $src -Destination $dst -Force
+                    return $true
+                } catch {
+                    Start-Sleep -Milliseconds 250
+                }
+            }
+            return $false
         }
-        Move-Item -LiteralPath $backup -Destination $app
+        if ($replaced -and (Test-Path -LiteralPath $app -PathType Leaf)) {
+            if (-not (& $moveWithRetry $app (Join-Path $stage 'failed.exe'))) { exit 1 }
+        }
+        if (-not (& $moveWithRetry $backup $app)) { exit 1 }
         $keepStage = $false
         $status = 'restored'
+    } elseif ($started -and !$started.HasExited) {
+        # Setup mode timed out before $ready was written: do not delete $stage while a partial boot holds it,
+        # or avoid reporting false failure while healthy installer-launched app is running.
+        $keepStage = $true
     }
     if ($closed) {
         # Report before relaunch so the previous version can show the result.

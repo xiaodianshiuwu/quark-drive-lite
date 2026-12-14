@@ -345,6 +345,16 @@ pub fn install_verified_bundle(
     }
 
     let mut verified_files: BTreeMap<String, (Vec<u8>, String)> = BTreeMap::new();
+    if let Some(expected_map) = manifest_file_hashes {
+        if expected_map.len() != files_obj.len()
+            || !files_obj.keys().all(|k| expected_map.contains_key(k))
+        {
+            return Err(Error::new(
+                "CHECKSUM_MISMATCH",
+                "前端热更新文件清单与签名哈希集合不一致，已拒绝安装",
+            ));
+        }
+    }
     for (name, val) in files_obj {
         if !ALLOWED_UI_FILES.contains(&name.as_str()) {
             return Err(Error::new(
@@ -407,12 +417,21 @@ pub fn install_verified_bundle(
         return Err(e);
     }
 
-    if final_dir.exists() {
-        let _ = std::fs::remove_dir_all(&final_dir);
+    let backup_dir = root.join(format!(".bak-{}-{}", expected_version, uuid::Uuid::new_v4()));
+    let had_existing = final_dir.exists();
+    if had_existing {
+        std::fs::rename(&final_dir, &backup_dir)
+            .map_err(|_| Error::new("LOCAL_IO", "备份现有前端热更新目录失败"))?;
     }
     if std::fs::rename(&stage_dir, &final_dir).is_err() {
+        if had_existing && backup_dir.exists() {
+            let _ = std::fs::rename(&backup_dir, &final_dir);
+        }
         let _ = std::fs::remove_dir_all(&stage_dir);
         return Err(Error::new("LOCAL_IO", "切换前端热更新目录失败"));
+    }
+    if had_existing && backup_dir.exists() {
+        let _ = std::fs::remove_dir_all(&backup_dir);
     }
 
     let mut state = load_state(profile_dir);

@@ -99,6 +99,59 @@ pub(crate) async fn cancellable<T>(
     tokio::select! { biased; _ = token.cancelled() => Err(err("ABORTED", "操作已停止")), result = f => result }
 }
 
+pub(crate) struct TransferRateLimiter {
+    bps: u64,
+    state: AsyncMutex<(std::time::Instant, f64)>,
+}
+
+impl TransferRateLimiter {
+    pub(crate) fn new(bps: u64) -> Option<Arc<Self>> {
+        (bps > 0).then(|| {
+            Arc::new(Self {
+                bps,
+                state: AsyncMutex::new((std::time::Instant::now(), bps as f64)),
+            })
+        })
+    }
+
+    pub(crate) async fn acquire(&self, bytes: usize, token: &CancellationToken) -> Result<()> {
+        if bytes == 0 || self.bps == 0 {
+            return Ok(());
+        }
+        let mut remaining = bytes as f64;
+        let max_burst = (self.bps as f64).max(1.0);
+        while remaining > 0.0 {
+            check(token)?;
+            let step = remaining.min(max_burst);
+            let wait = {
+                let mut state = self.state.lock().await;
+                let now = std::time::Instant::now();
+                let elapsed = now.saturating_duration_since(state.0).as_secs_f64();
+                state.0 = now;
+                state.1 = (state.1 + elapsed * (self.bps as f64)).min(max_burst);
+                if state.1 >= step {
+                    state.1 -= step;
+                    remaining -= step;
+                    None
+                } else {
+                    let deficit = (step - state.1).max(1.0);
+                    Some(std::time::Duration::from_secs_f64(
+                        (deficit / (self.bps as f64)).clamp(0.005, 1.0),
+                    ))
+                }
+            };
+            if let Some(delay) = wait {
+                cancellable(token, async {
+                    tokio::time::sleep(delay).await;
+                    Ok(())
+                })
+                .await?;
+            }
+        }
+        Ok(())
+    }
+}
+
 pub(crate) struct RunTelemetry {
     pub started_at: std::time::Instant,
     pub transferred_bytes: AtomicU64,
@@ -284,15 +337,20 @@ impl RunTelemetry {
     pub(crate) fn inc_http_412(&self) {
         self.http_412_count.fetch_add(1, Ordering::Relaxed);
     }
-    pub(crate) fn mark_fast_ramp_hit(&self) {
-        self.fast_ramp_hit.store(true, Ordering::Relaxed);
+    pub(crate) fn set_fast_ramp_hit(&self, hit: bool) {
+        self.fast_ramp_hit.store(hit, Ordering::Relaxed);
     }
-    #[allow(dead_code)]
+    #[cfg(test)]
+    pub(crate) fn mark_fast_ramp_hit(&self) {
+        self.set_fast_ramp_hit(true);
+    }
     pub(crate) fn set_coupon_used(&self, used: bool, ratio: Option<f64>) {
         self.coupon_used.store(used, Ordering::Relaxed);
         if let Some(r) = ratio.filter(|v| v.is_finite() && *v > 0.0) {
             self.coupon_ratio_milli
                 .store((r * 1000.0).round() as u64, Ordering::Relaxed);
+        } else if !used {
+            self.coupon_ratio_milli.store(0, Ordering::Relaxed);
         }
     }
     pub(crate) fn set_member_tier(&self, tier: &str) {
@@ -563,7 +621,7 @@ impl RunTelemetry {
             "fallbackReason": (kind == "download").then_some(fallback_reason).flatten(),
             "tokenMs": (kind == "download" && token_ms > 0).then_some(token_ms),
             "http412Count": (kind == "download").then_some(http_412_count),
-            "fastRampHit": (kind == "download").then_some(fast_ramp_hit),
+            "fastRampHit": (kind == "download" && download_channel == Some("fast")).then_some(fast_ramp_hit),
             "couponUsed": (kind == "download").then_some(coupon_used),
             "couponRatio": (kind == "download" && coupon_ratio_milli > 0)
                 .then(|| (coupon_ratio_milli as f64) / 1000.0),
@@ -693,10 +751,14 @@ pub(crate) struct Task {
     pub checkpoint: Value,
     #[serde(default)]
     pub account_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_uid: Option<String>,
     #[serde(default)]
     pub rate_limit_bps: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub share_context: Option<ShareDownloadContext>,
+    #[serde(default)]
+    pub was_share: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub channel: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -717,9 +779,11 @@ struct Active {
     kind: String,
     is_large_upload: bool,
     is_large_download: bool,
+    tel: Arc<RunTelemetry>,
 }
 #[derive(Clone, Default)]
 struct UploadPrepState {
+    prep_id: u64,
     active: bool,
     phase: &'static str,
     done_dirs: usize,
@@ -728,12 +792,39 @@ struct UploadPrepState {
 }
 struct UploadPrepGuard {
     inner: Arc<Inner>,
+    prep_id: u64,
 }
 impl Drop for UploadPrepGuard {
     fn drop(&mut self) {
         if let Ok(mut prep) = self.inner.upload_prep.lock() {
-            *prep = UploadPrepState::default();
+            if prep.prep_id == self.prep_id {
+                *prep = UploadPrepState::default();
+            }
         }
+    }
+}
+
+fn task_matches_account(t: &Task, current_key: Option<&str>, current_uid: Option<&str>) -> bool {
+    let Some(cur_key) = current_key else {
+        return false;
+    };
+    t.account_key.as_deref() == Some(cur_key)
+        || (current_uid.is_some() && t.account_uid.as_deref() == current_uid)
+}
+
+struct WorkerCleanupGuard {
+    manager: TransferManager,
+    id: String,
+    done: Arc<Notify>,
+}
+
+impl Drop for WorkerCleanupGuard {
+    fn drop(&mut self) {
+        if let Ok(mut active) = self.manager.inner.active.lock() {
+            active.remove(&self.id);
+        }
+        self.done.notify_waiters();
+        self.manager.notify_scheduler();
     }
 }
 type TelemetryObserver = Arc<dyn Fn(Value) + Send + Sync>;
@@ -749,6 +840,7 @@ pub(crate) struct Inner {
     persisted_seq: AtomicU64,
     pending_sidecar_cleanups: Mutex<Vec<(u64, String)>>,
     fresh_upload_dirs: Mutex<HashMap<(u64, String), HashSet<String>>>,
+    next_prep_id: AtomicU64,
     upload_prep: Mutex<UploadPrepState>,
     started: AtomicBool,
     flusher_started: AtomicBool,
@@ -846,7 +938,7 @@ pub(crate) const SMALL_DOWNLOAD_CONCURRENCY_THRESHOLD_BYTES: u64 = 2 * 1024 * 10
 
 fn small_upload_concurrency_limit(base_limit: usize) -> usize {
     if base_limit >= 2 {
-        (base_limit * 3).min(16)
+        base_limit.max(base_limit.saturating_mul(3).min(16))
     } else {
         1
     }
@@ -854,7 +946,7 @@ fn small_upload_concurrency_limit(base_limit: usize) -> usize {
 
 fn small_download_concurrency_limit(base_limit: usize) -> usize {
     if base_limit >= 2 {
-        (base_limit * 3).min(8)
+        base_limit.max(base_limit.saturating_mul(3).min(8))
     } else {
         1
     }
@@ -884,6 +976,23 @@ struct ExpandedUploadPlan {
     files: Vec<UploadItem>,
     dirs_to_ensure: Vec<Vec<String>>,
     skipped_count: usize,
+    skipped_symlinks: usize,
+    skipped_unreadable: usize,
+    skipped_special: usize,
+    skipped_samples: Vec<Value>,
+}
+
+const MAX_SKIPPED_SAMPLES: usize = 20;
+
+fn push_skipped_sample(plan: &mut ExpandedUploadPlan, name: &str, reason: &'static str, detail: Option<&str>) {
+    if plan.skipped_samples.len() >= MAX_SKIPPED_SAMPLES {
+        return;
+    }
+    let mut entry = json!({ "name": name, "reason": reason });
+    if let Some(d) = detail.filter(|s| !s.is_empty()) {
+        entry["detail"] = json!(d);
+    }
+    plan.skipped_samples.push(entry);
 }
 
 #[derive(Debug, Default)]
@@ -921,27 +1030,37 @@ fn compact_completed_checkpoint(kind: &str, checkpoint: &Value) -> Value {
 
 #[cfg(test)]
 fn expand_upload_sources(raw_paths: &[String]) -> Result<ExpandedUploadPlan> {
-    expand_upload_sources_with_progress(raw_paths, |_, _| {})
+    expand_upload_sources_with_options(raw_paths, false, || Ok(()), |_, _| {})
 }
 
-fn expand_upload_sources_with_progress<F>(
+fn expand_upload_sources_with_options<C, F>(
     raw_paths: &[String],
+    merge_duplicate_root_dirs: bool,
+    mut check_cancel: C,
     mut on_progress: F,
 ) -> Result<ExpandedUploadPlan>
 where
+    C: FnMut() -> Result<()>,
     F: FnMut(usize, usize),
 {
     let mut plan = ExpandedUploadPlan::default();
     let mut seen_dirs: HashSet<Vec<String>> = HashSet::new();
+    let mut seen_raw_sources: HashSet<PathBuf> = HashSet::new();
+    let mut used_root_dirs: HashMap<String, PathBuf> = HashMap::new();
     let mut queue: VecDeque<(PathBuf, Vec<String>, usize)> = VecDeque::new();
 
     for raw in raw_paths {
+        check_cancel()?;
         let path = Path::new(raw);
         let Some(os_name) = path.file_name() else {
             return Err(err("UPLOAD_SOURCE_PATH", "请选择需要上传的本地文件或文件夹"));
         };
         if !path.is_absolute() {
             return Err(err("UPLOAD_SOURCE_PATH", "请选择需要上传的本地文件或文件夹"));
+        }
+        let dedup_key = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        if !seen_raw_sources.insert(dedup_key.clone()) {
+            continue;
         }
         match std::fs::symlink_metadata(path) {
             Err(_) => {
@@ -975,6 +1094,16 @@ where
                     if dir_name.is_empty() {
                         return Err(err("UPLOAD_SOURCE_PATH", "文件夹名称无效"));
                     }
+                    if let Some(prev) = used_root_dirs.get(&dir_name) {
+                        if prev != &dedup_key && !merge_duplicate_root_dirs {
+                            return Err(err(
+                                "CONFLICT",
+                                format!("同时选择了多个同名顶层文件夹「{dir_name}」，请分批上传或重命名后重试"),
+                            ));
+                        }
+                    } else {
+                        used_root_dirs.insert(dir_name.clone(), dedup_key);
+                    }
                     queue.push_back((path.to_path_buf(), vec![dir_name], 1));
                 } else {
                     return Err(err(
@@ -987,6 +1116,7 @@ where
     }
 
     while let Some((dir_path, rel_segments, depth)) = queue.pop_front() {
+        check_cancel()?;
         if seen_dirs.insert(rel_segments.clone()) {
             plan.dirs_to_ensure.push(rel_segments.clone());
             if plan.dirs_to_ensure.len() % 64 == 0 {
@@ -1007,12 +1137,24 @@ where
         sorted.sort_by(|a, b| a.0.cmp(&b.0));
 
         for (raw_child_name, child_path) in sorted {
-            let Ok(child_meta) = std::fs::symlink_metadata(&child_path) else {
-                plan.skipped_count += 1;
-                continue;
+            let child_meta = match std::fs::symlink_metadata(&child_path) {
+                Ok(meta) => meta,
+                Err(e) => {
+                    plan.skipped_count += 1;
+                    plan.skipped_unreadable += 1;
+                    push_skipped_sample(
+                        &mut plan,
+                        &raw_child_name,
+                        "unreadable",
+                        Some(io_kind_label(&e)),
+                    );
+                    continue;
+                }
             };
             if child_meta.file_type().is_symlink() {
                 plan.skipped_count += 1;
+                plan.skipped_symlinks += 1;
+                push_skipped_sample(&mut plan, &raw_child_name, "symlink", None);
                 continue;
             }
             if child_meta.is_file() {
@@ -1022,6 +1164,7 @@ where
                     size: child_meta.len(),
                 });
                 if plan.files.len() % 256 == 0 {
+                    check_cancel()?;
                     on_progress(plan.dirs_to_ensure.len(), plan.files.len());
                 }
             } else if child_meta.is_dir() {
@@ -1034,6 +1177,8 @@ where
                 let child_name = crate::protocol::safe_name(&raw_child_name);
                 if child_name.is_empty() {
                     plan.skipped_count += 1;
+                    plan.skipped_special += 1;
+                    push_skipped_sample(&mut plan, &raw_child_name, "invalid_name", None);
                     continue;
                 }
                 let mut child_segments = rel_segments.clone();
@@ -1041,6 +1186,8 @@ where
                 queue.push_back((child_path, child_segments, depth + 1));
             } else {
                 plan.skipped_count += 1;
+                plan.skipped_special += 1;
+                push_skipped_sample(&mut plan, &raw_child_name, "unsupported_type", None);
             }
         }
     }
@@ -1063,11 +1210,11 @@ where
                 "pdirFid": parent_fid,
                 "page": page,
                 "size": 100,
-                "sort": "file_name:asc"
+                "sort": "file_type:asc,file_name:asc"
             }),
         )
         .await?;
-        let Some(items) = res["items"].as_array() else {
+        let Some(items) = res["list"].as_array().or_else(|| res["items"].as_array()) else {
             break;
         };
         for item in items {
@@ -1079,8 +1226,17 @@ where
                 }
             }
         }
-        let known_total = res["total"].as_u64().unwrap_or(0);
-        if items.is_empty() || (known_total > 0 && (page * 100) >= known_total) || items.len() < 100 {
+        let has_more = res["hasMore"].as_bool();
+        let known_total = res["total"].as_i64().unwrap_or(-1);
+        let exhausted = items.is_empty()
+            || match has_more {
+                Some(false) => true,
+                Some(true) => false,
+                None => {
+                    (known_total >= 0 && (page * 100) >= known_total as u64) || items.len() < 100
+                }
+            };
+        if exhausted || page >= 500 {
             break;
         }
         page += 1;
@@ -1118,7 +1274,7 @@ async fn create_cloud_dir<F, Fut>(
     parent_fid: &str,
     dir_name: &str,
     core_call: &F,
-) -> Result<(String, Option<HashMap<String, String>>)>
+) -> Result<(String, bool, Option<HashMap<String, String>>)>
 where
     F: Fn(&'static str, Value) -> Fut,
     Fut: Future<Output = Result<Value>>,
@@ -1132,7 +1288,7 @@ where
     match mkdir_res {
         Ok(res) => {
             if let Some(fid) = res["fid"].as_str().filter(|s| !s.is_empty()) {
-                return Ok((fid.to_owned(), None));
+                return Ok((fid.to_owned(), true, None));
             }
             if res["done"].as_bool() != Some(true) {
                 if let Some(task_id) = res["taskId"].as_str().filter(|s| !s.is_empty()) {
@@ -1148,7 +1304,7 @@ where
             let fid = found.ok_or_else(|| {
                 err("STORAGE", format!("已在云端提交创建「{dir_name}」，但暂未获取到目录标识，请稍后重试"))
             })?;
-            Ok((fid, Some(refreshed)))
+            Ok((fid, true, Some(refreshed)))
         }
         Err(e) => {
             if matches!(e.code.as_str(), "NEED_LOGIN" | "ABORTED") {
@@ -1157,14 +1313,14 @@ where
             let (found, refreshed) =
                 find_child_dir_fid(parent_fid, dir_name, 2, core_call).await?;
             match found {
-                Some(fid) => Ok((fid, Some(refreshed))),
+                Some(fid) => Ok((fid, false, Some(refreshed))),
                 None => Err(e),
             }
         }
     }
 }
 
-async fn ensure_cloud_upload_dirs<F, Fut, C, P, L>(
+async fn ensure_cloud_upload_dirs<F, Fut, C, P, L, FutL>(
     base_pdir_fid: &str,
     dirs_to_ensure: &[Vec<String>],
     mut check_session: C,
@@ -1177,7 +1333,8 @@ where
     Fut: Future<Output = Result<Value>>,
     C: FnMut() -> Result<()>,
     P: FnMut(usize, usize),
-    L: FnMut(&[(Vec<String>, String, bool)]) -> Result<()>,
+    L: FnMut(Vec<(Vec<String>, String, bool)>) -> FutL,
+    FutL: Future<Output = Result<()>>,
 {
     let mut out = CloudDirResolution::default();
     out.resolved.insert(Vec::new(), base_pdir_fid.to_owned());
@@ -1262,29 +1419,46 @@ where
             ))
             .buffer_unordered(CLOUD_DIR_PREP_CONCURRENCY);
 
+            let mut first_err: Option<Error> = None;
             while let Some((rel_segments, parent_fid, dir_name, res)) = stream.next().await {
-                let (child_fid, refreshed) = res?;
-                if let Some(map) = refreshed {
-                    existing_children
-                        .entry(parent_fid.clone())
-                        .or_default()
-                        .extend(map);
+                match res {
+                    Ok((child_fid, created, refreshed)) => {
+                        if let Some(map) = refreshed {
+                            existing_children
+                                .entry(parent_fid.clone())
+                                .or_default()
+                                .extend(map);
+                        }
+                        if created {
+                            out.created_dirs += 1;
+                            out.fresh_dirs.insert(child_fid.clone());
+                        }
+                        existing_children
+                            .entry(parent_fid)
+                            .or_default()
+                            .insert(dir_name, child_fid.clone());
+                        existing_children.entry(child_fid.clone()).or_default();
+                        out.resolved.insert(rel_segments.clone(), child_fid.clone());
+                        level_resolved.push((rel_segments, child_fid, created));
+                        done_dirs += 1;
+                        on_progress(done_dirs, total_dirs);
+                    }
+                    Err(e) => {
+                        if first_err.is_none() {
+                            first_err = Some(e);
+                        }
+                    }
                 }
-                out.created_dirs += 1;
-                out.fresh_dirs.insert(child_fid.clone());
-                existing_children
-                    .entry(parent_fid)
-                    .or_default()
-                    .insert(dir_name, child_fid.clone());
-                existing_children.entry(child_fid.clone()).or_default();
-                out.resolved.insert(rel_segments.clone(), child_fid.clone());
-                level_resolved.push((rel_segments, child_fid, true));
-                done_dirs += 1;
-                on_progress(done_dirs, total_dirs);
+            }
+            if let Some(err) = first_err {
+                if !level_resolved.is_empty() {
+                    let _ = on_level_resolved(level_resolved).await;
+                }
+                return Err(err);
             }
         }
         if !level_resolved.is_empty() {
-            on_level_resolved(&level_resolved)?;
+            on_level_resolved(level_resolved).await?;
         }
     }
 
@@ -1337,8 +1511,28 @@ impl TransferManager {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => (Vec::new(), true),
             Err(e) => return Err(io_err(e)),
         };
+        let current_key = core.account_key();
+        let current_uid = core.account_user_id();
+        let open_ts = now();
         let mut resumable_ids = HashSet::new();
         for t in &mut tasks {
+            if t.share_context.is_some() && !t.was_share {
+                t.was_share = true;
+                changed = true;
+            }
+            if t.kind == "download" && t.status != "done" && t.size == 0 && t.size_known {
+                t.size_known = false;
+                changed = true;
+            }
+            if t.share_context.is_some() {
+                let expired_err = t.status == "error"
+                    && (open_ts.saturating_sub(t.updated_at) > 86_400_000
+                        || !task_matches_account(t, current_key.as_deref(), current_uid.as_deref()));
+                if matches!(t.status.as_str(), "done" | "canceled") || expired_err {
+                    t.share_context = None;
+                    changed = true;
+                }
+            }
             if !matches!(t.status.as_str(), "done" | "canceled") && safe_sidecar_id(&t.id) {
                 let sidecar = checkpoint_dir.join(format!("{}.json", t.id));
                 if let Ok(bytes) = std::fs::read(&sidecar) {
@@ -1390,6 +1584,7 @@ impl TransferManager {
                 persisted_seq: AtomicU64::new(0),
                 pending_sidecar_cleanups: Mutex::new(Vec::new()),
                 fresh_upload_dirs: Mutex::new(HashMap::new()),
+                next_prep_id: AtomicU64::new(0),
                 upload_prep: Mutex::new(UploadPrepState::default()),
                 started: AtomicBool::new(false),
                 flusher_started: AtomicBool::new(false),
@@ -1462,16 +1657,50 @@ impl TransferManager {
         };
         claimed.insert(normalized_name.to_owned())
     }
-    fn set_upload_prep(&self, active: bool, phase: &'static str, done_dirs: usize, total_dirs: usize, total_files: usize) {
-        if let Ok(mut prep) = self.inner.upload_prep.lock() {
-            *prep = UploadPrepState {
-                active,
-                phase,
-                done_dirs,
-                total_dirs,
-                total_files,
-            };
+    fn begin_upload_prep(&self) -> UploadPrepGuard {
+        let prep_id = self.inner.next_prep_id.fetch_add(1, Ordering::AcqRel) + 1;
+        UploadPrepGuard {
+            inner: self.inner.clone(),
+            prep_id,
         }
+    }
+    fn set_upload_prep(
+        &self,
+        prep_id: u64,
+        active: bool,
+        phase: &'static str,
+        done_dirs: usize,
+        total_dirs: usize,
+        total_files: usize,
+    ) {
+        if let Ok(mut prep) = self.inner.upload_prep.lock() {
+            if prep.prep_id <= prep_id {
+                *prep = UploadPrepState {
+                    prep_id,
+                    active,
+                    phase,
+                    done_dirs,
+                    total_dirs,
+                    total_files,
+                };
+            }
+        }
+    }
+    pub fn mark_active_downloads_coupon(&self, task_id: Option<&str>, ratio: f64) {
+        if !ratio.is_finite() || ratio <= 0.0 {
+            return;
+        }
+        let active = self.inner.active.lock().unwrap();
+        for (id, worker) in active.iter() {
+            if worker.kind == "download" && task_id.is_none_or(|tid| tid == id) {
+                worker.tel.set_coupon_used(true, Some(ratio));
+            }
+        }
+    }
+    pub(crate) fn task_belongs_to_current_account(&self, task: &Task) -> bool {
+        let key = self.inner.core.account_key();
+        let uid = self.inner.core.account_user_id();
+        task_matches_account(task, key.as_deref(), uid.as_deref())
     }
     pub fn engine_kind(&self) -> &'static str {
         crate::engine::ENGINE_KIND
@@ -1498,6 +1727,7 @@ impl TransferManager {
             return Vec::new();
         }
         let account = self.inner.core.account_key();
+        let account_uid = self.inner.core.account_user_id();
         let tasks = self.inner.tasks.lock().unwrap();
         let mut seen = HashSet::with_capacity(limit + 1);
         seen.insert(exclude_fid.to_owned());
@@ -1505,7 +1735,7 @@ impl TransferManager {
         let is_eligible = |t: &Task| {
             t.kind == "download"
                 && t.share_context.is_none()
-                && t.account_key == account
+                && task_matches_account(t, account.as_deref(), account_uid.as_deref())
                 && t.size_known
                 && t.size > 0
                 && t.size <= SMALL_DOWNLOAD_CONCURRENCY_THRESHOLD_BYTES
@@ -1647,6 +1877,7 @@ impl TransferManager {
         }
         let weak = Arc::downgrade(&self.inner);
         tokio::spawn(async move {
+            let mut wait_first = true;
             loop {
                 let Some(inner) = weak.upgrade() else {
                     break;
@@ -1655,6 +1886,12 @@ impl TransferManager {
                 let notified = wake.notified();
                 tokio::pin!(notified);
                 notified.as_mut().enable();
+                if wait_first {
+                    wait_first = false;
+                    drop(inner);
+                    notified.await;
+                    continue;
+                }
                 let manager = Self {
                     inner,
                     expected_generation: None,
@@ -1708,11 +1945,20 @@ impl TransferManager {
         self.bound_generation().map(|_| ())
     }
     pub fn snapshot(&self) -> Value {
+        let key = self.inner.core.account_key();
+        let uid = self.inner.core.account_user_id();
         let tasks = self.inner.tasks.lock().unwrap();
-        Value::Array(tasks.iter().map(public_task).collect())
+        Value::Array(
+            tasks
+                .iter()
+                .map(|t| public_task(t, task_matches_account(t, key.as_deref(), uid.as_deref())))
+                .collect(),
+        )
     }
 
     pub fn snapshot_since(&self, after: Option<u64>) -> Value {
+        let key = self.inner.core.account_key();
+        let uid = self.inner.core.account_user_id();
         let tasks = self.inner.tasks.lock().unwrap();
         let revision = self.revision();
         if after == Some(revision) {
@@ -1724,7 +1970,7 @@ impl TransferManager {
         let tasks: Vec<_> = tasks
             .iter()
             .filter(|task| full || task.view_revision > after.unwrap_or_default())
-            .map(public_task)
+            .map(|t| public_task(t, task_matches_account(t, key.as_deref(), uid.as_deref())))
             .collect();
         json!({ "revision": revision, "full": full, "summary": summary, "tasks": tasks })
     }
@@ -1780,30 +2026,45 @@ impl TransferManager {
 
     /// Single-task snapshots avoid serializing the entire GUI queue for every backup poll.
     pub fn task_status(&self, id: &str) -> Result<Value> {
-        Ok(public_task(&self.task(id)?))
+        let t = self.task(id)?;
+        let account_match = self.task_belongs_to_current_account(&t);
+        Ok(public_task(&t, account_match))
     }
     pub fn completed_download_path(&self, id: &str) -> Result<PathBuf> {
         let task = self.task(id)?;
-        let account = self.inner.core.account_key();
-        if account.is_none() || task.account_key != account || task.kind != "download" || task.status != "done" {
+        if !self.task_belongs_to_current_account(&task)
+            || task.kind != "download"
+            || task.status != "done"
+        {
             return Err(err("NOT_FOUND", "下载文件不可用"));
         }
         task.local_path.map(PathBuf::from).ok_or_else(|| err("NOT_FOUND", "下载文件不可用"))
     }
+    /// All local upload source paths still referenced by tasks in the queue (W02 GC guard).
+    pub fn referenced_upload_paths(&self) -> HashSet<PathBuf> {
+        let tasks = self.inner.tasks.lock().unwrap();
+        tasks
+            .iter()
+            .filter(|t| t.kind == "upload")
+            .filter_map(|t| t.local_path.as_deref())
+            .map(PathBuf::from)
+            .collect()
+    }
     pub fn resumable_upload(&self, path: &str, parent: &str) -> Option<String> {
         let account = self.inner.core.account_key();
+        let account_uid = self.inner.core.account_user_id();
         let current = current_file_stamp(path);
-        let mut found = None;
-        let mut changed = false;
-        {
+        let (found, stale_ids) = {
+            let _disk = self.inner.disk.lock().unwrap();
             let active = self.inner.active.lock().unwrap();
             let mut tasks = self.inner.tasks.lock().unwrap();
+            let mut found = None;
             let mut stale_ids = Vec::new();
             for t in tasks.iter() {
                 if !(t.kind == "upload"
                     && t.local_path.as_deref() == Some(path)
                     && t.pdir_fid.as_deref() == Some(parent)
-                    && t.account_key == account
+                    && task_matches_account(t, account.as_deref(), account_uid.as_deref())
                     && matches!(t.status.as_str(), "paused" | "error"))
                 {
                     continue;
@@ -1817,19 +2078,34 @@ impl TransferManager {
                 }
             }
             if !stale_ids.is_empty() {
-                tasks.retain(|t| !stale_ids.contains(&t.id));
-                changed = true;
+                let candidate: Vec<Task> = tasks
+                    .iter()
+                    .filter(|t| !stale_ids.contains(&t.id))
+                    .cloned()
+                    .collect();
+                let seq = self.mark_dirty();
+                if atomic_json(&self.inner.path, &candidate).is_ok() {
+                    *tasks = candidate;
+                    self.mark_persisted(seq);
+                    self.reset_view();
+                } else {
+                    stale_ids.clear();
+                }
             }
-        }
-        if changed {
-            self.mark_dirty();
-            let _ = self.persist_group(false);
+            (found, stale_ids)
+        };
+        if !stale_ids.is_empty() {
+            for id in &stale_ids {
+                self.remove_checkpoint_sidecar(id);
+            }
+            self.inner.changed.notify_waiters();
         }
         found
     }
     pub fn attributable_upload(&self, path: &str, parent: &str, fid: &str) -> Option<String> {
         let (size, modified, identity) = current_file_stamp(path)?;
         let account = self.inner.core.account_key();
+        let account_uid = self.inner.core.account_user_id();
         self.inner
             .tasks
             .lock()
@@ -1840,7 +2116,7 @@ impl TransferManager {
                     && t.local_path.as_deref() == Some(path)
                     && t.pdir_fid.as_deref() == Some(parent)
                     && t.fid.as_deref() == Some(fid)
-                    && t.account_key == account
+                    && task_matches_account(t, account.as_deref(), account_uid.as_deref())
                     && t.checkpoint["size"].as_u64() == Some(size)
                     && checkpoint_u128(&t.checkpoint["modified"]) == Some(modified)
                     && t.checkpoint
@@ -1887,7 +2163,11 @@ impl TransferManager {
             Ok(())
         }
     }
+    #[cfg(test)]
     fn append_and_persist_tasks(&self, additions: &mut Vec<Task>) -> Result<()> {
+        self.append_and_persist_tasks_inner(additions, true)
+    }
+    fn append_and_persist_tasks_inner(&self, additions: &mut Vec<Task>, notify: bool) -> Result<()> {
         if additions.is_empty() {
             return Ok(());
         }
@@ -1906,7 +2186,9 @@ impl TransferManager {
             task.view_revision = revision;
         }
         self.inner.changed.notify_waiters();
-        self.notify_scheduler();
+        if notify {
+            self.notify_scheduler();
+        }
         Ok(())
     }
     /// Publish a new ownership checkpoint only after it is durable.
@@ -2089,6 +2371,8 @@ impl TransferManager {
     fn pump(&self) {
         let settings = self.inner.core.settings();
         let account = self.inner.core.account_key();
+        let account_uid = self.inner.core.account_user_id();
+        let active_coupon = self.inner.core.active_coupon_info();
         let mut active = self.inner.active.lock().unwrap();
         let mut tasks = self.inner.tasks.lock().unwrap();
         let mut mutated = false;
@@ -2109,7 +2393,7 @@ impl TransferManager {
         let download_limit = settings["downloadConcurrency"].as_u64().unwrap_or(2).max(1) as usize;
         let download_small_limit = small_download_concurrency_limit(download_limit);
         for task in tasks.iter_mut().filter(|t| t.status == "pending") {
-            if account.is_none() || task.account_key != account {
+            if !task_matches_account(task, account.as_deref(), account_uid.as_deref()) {
                 task.status = "paused".into();
                 task.error_code = Some("ACCOUNT_MISMATCH".into());
                 task.error = Some("请登录创建此任务的账号后继续；旧版未绑定任务请重新创建".into());
@@ -2117,6 +2401,13 @@ impl TransferManager {
                 mutated = true;
                 account_changes = true;
                 continue;
+            }
+            if task.account_key != account {
+                task.account_key = account.clone();
+                if task.account_uid.is_none() {
+                    task.account_uid = account_uid.clone();
+                }
+                account_changes = true;
             }
             if active.contains_key(&task.id) {
                 continue;
@@ -2159,6 +2450,20 @@ impl TransferManager {
             mutated = true;
             let token = CancellationToken::new();
             let done = Arc::new(Notify::new());
+            let tel = RunTelemetry::new(
+                task.attempts,
+                limit.min(u16::MAX as usize) as u16,
+                task.rate_limit_bps > 0,
+            );
+            tel.set_member_tier(&self.inner.core.member_tier());
+            tel.record_queue_dispatch(queue_depth, wait_ms);
+            if task.kind == "download" {
+                if let Some((ratio, target_task_id)) = &active_coupon {
+                    if target_task_id.as_deref().is_none_or(|tid| tid == task.id) {
+                        tel.set_coupon_used(true, Some(*ratio));
+                    }
+                }
+            }
             active.insert(
                 task.id.clone(),
                 Active {
@@ -2167,6 +2472,7 @@ impl TransferManager {
                     kind: task.kind.clone(),
                     is_large_upload,
                     is_large_download,
+                    tel: tel.clone(),
                 },
             );
             let manager = Self {
@@ -2175,10 +2481,12 @@ impl TransferManager {
             };
             let id = task.id.clone();
             let kind = task.kind.clone();
-            let tel = RunTelemetry::new(task.attempts, limit as u16, task.rate_limit_bps > 0);
-            tel.set_member_tier(&self.inner.core.member_tier());
-            tel.record_queue_dispatch(queue_depth, wait_ms);
             tokio::spawn(async move {
+                let _worker_guard = WorkerCleanupGuard {
+                    manager: manager.clone(),
+                    id: id.clone(),
+                    done,
+                };
                 let result = if kind == "upload" {
                     crate::engine::run_upload(&manager, &id, &token, &tel).await
                 } else {
@@ -2231,9 +2539,19 @@ impl TransferManager {
                                     t.status = "error".into();
                                     t.error = Some(e.message.clone());
                                     t.error_code = Some(e.code.clone());
+                                    if matches!(
+                                        e.code.as_str(),
+                                        "SHARE_EXPIRED"
+                                            | "SHARE_ILLEGAL"
+                                            | "SHARE_NOT_FOUND"
+                                            | "SHARE_FORBIDDEN"
+                                            | "SHARE_STOKEN_EXPIRED"
+                                            | "SHARE_READER_LIMIT"
+                                    ) {
+                                        t.share_context = None;
+                                    }
                                     outcome_opt = Some(("error", Some(e.code.clone())));
                                 } else if t.status == "canceled" {
-                                    t.checkpoint = json!({});
                                     outcome_opt = Some(("canceled", None));
                                 }
                             }
@@ -2255,7 +2573,7 @@ impl TransferManager {
                             .count();
                         active_cnt > 1 || pending_cnt > 0
                     };
-                    let terminal = matches!(outcome_opt, Some(("done" | "canceled", _)));
+                    let terminal = matches!(outcome_opt, Some(("done", _)));
                     if let Ok(seq) = saved_seq {
                         if terminal {
                             manager
@@ -2293,9 +2611,6 @@ impl TransferManager {
                     let sample = tel.to_sample(&kind, outcome, err_code.as_deref());
                     manager.emit_telemetry(sample);
                 }
-                manager.inner.active.lock().unwrap().remove(&id);
-                done.notify_waiters();
-                manager.notify_scheduler();
             });
         }
         drop(tasks);
@@ -2303,7 +2618,8 @@ impl TransferManager {
         // Both pending and running recover paused on restart. Engine checkpoints
         // independently persist before taking ownership of any remote/local file.
         if account_changes {
-            let _ = self.persist();
+            self.mark_dirty();
+            self.inner.flush_notify.notify_one();
         }
         if mutated {
             self.inner.changed.notify_waiters();
@@ -2316,7 +2632,6 @@ impl TransferManager {
             "transfer.sync" => Ok(self.snapshot_since(params["after"].as_u64())),
             "transfer.activity" => Ok(self.activity()),
             "transfer.upload" | "transfer.download" => {
-                let _control = self.inner.controls.lock().await;
                 if self.inner.core.account_key().is_none()
                     && !self.inner.core.cookie_header().is_empty()
                 {
@@ -2325,7 +2640,8 @@ impl TransferManager {
                         .call("auth.getUserInfo", Value::Null)
                         .await?;
                 }
-                if let Some(g) = params["_expectedSessionGeneration"].as_u64() {
+                let expected_gen = params["_expectedSessionGeneration"].as_u64();
+                if let Some(g) = expected_gen {
                     self.inner.core.ensure_session(g)?;
                 }
                 let account_key = self
@@ -2333,7 +2649,8 @@ impl TransferManager {
                     .core
                     .account_key()
                     .ok_or_else(|| err("NEED_LOGIN", "请先登录并验证账号，再创建传输任务"))?;
-                if let Some(g) = params["_expectedSessionGeneration"].as_u64() {
+                let account_uid = self.inner.core.account_user_id();
+                if let Some(g) = expected_gen {
                     self.inner.core.ensure_session(g)?;
                 }
                 let upload = method == "transfer.upload";
@@ -2348,13 +2665,21 @@ impl TransferManager {
                     .map(|v| if v == 0 { 0 } else { v.clamp(16 * 1024, 1_099_511_627_776) })
                     .unwrap_or(0);
                 let detailed = params["detailed"].as_bool() == Some(true);
-                let expected_gen = params["_expectedSessionGeneration"].as_u64();
+                let merge_duplicate_root_dirs =
+                    params["mergeDuplicateRootDirs"].as_bool() == Some(true);
 
                 let mut streamed_ids: Vec<String> = Vec::new();
                 let mut additions = Vec::new();
                 let mut created_dirs = 0_usize;
                 let mut total_dirs = 0_usize;
                 let mut skipped_count = 0_usize;
+                let mut skipped_breakdown = json!({
+                    "symlinks": 0,
+                    "unreadable": 0,
+                    "special": 0,
+                });
+                let mut skipped_items: Vec<Value> = Vec::new();
+                let mut base_pdir_fid = String::new();
 
                 if upload {
                     let mut raw_paths = Vec::with_capacity(items.len());
@@ -2365,20 +2690,41 @@ impl TransferManager {
                             .ok_or_else(|| err("INVALID_ARG", "文件参数无效"))?;
                         raw_paths.push(value.to_owned());
                     }
-                    let _prep_guard = UploadPrepGuard { inner: self.inner.clone() };
-                    self.set_upload_prep(true, "scanning", 0, 0, 0);
+                    let prep_guard = self.begin_upload_prep();
+                    let prep_id = prep_guard.prep_id;
+                    self.set_upload_prep(prep_id, true, "scanning", 0, 0, 0);
                     let scan_mgr = self.clone();
+                    let scan_core = self.inner.core.clone();
+                    let session_gen = expected_gen.unwrap_or_else(|| scan_core.session_generation());
                     let plan = tokio::task::spawn_blocking(move || {
-                        expand_upload_sources_with_progress(&raw_paths, |dirs, files| {
-                            scan_mgr.set_upload_prep(true, "scanning", 0, dirs, files);
-                        })
+                        expand_upload_sources_with_options(
+                            &raw_paths,
+                            merge_duplicate_root_dirs,
+                            || {
+                                if let Some(g) = expected_gen {
+                                    scan_core.ensure_session(g)?;
+                                } else {
+                                    scan_core.ensure_session(session_gen)?;
+                                }
+                                Ok(())
+                            },
+                            |dirs, files| {
+                                scan_mgr.set_upload_prep(prep_id, true, "scanning", 0, dirs, files);
+                            },
+                        )
                     })
                     .await
                     .map_err(|e| err("LOCAL_IO", format!("扫描本地上传目录失败：{e}")))??;
                     total_dirs = plan.dirs_to_ensure.len();
                     let total_files = plan.files.len();
                     skipped_count = plan.skipped_count;
-                    self.set_upload_prep(true, "mkdir", 0, total_dirs, total_files);
+                    skipped_breakdown = json!({
+                        "symlinks": plan.skipped_symlinks,
+                        "unreadable": plan.skipped_unreadable,
+                        "special": plan.skipped_special,
+                    });
+                    skipped_items = plan.skipped_samples;
+                    self.set_upload_prep(prep_id, true, "mkdir", 0, total_dirs, total_files);
 
                     let mut files_by_dir: HashMap<Vec<String>, Vec<UploadItem>> = HashMap::new();
                     for entry in plan.files {
@@ -2418,8 +2764,10 @@ impl TransferManager {
                             eta: -1,
                             checkpoint: json!({}),
                             account_key: Some(account_key.clone()),
+                            account_uid: account_uid.clone(),
                             rate_limit_bps: rate_limit,
                             share_context: None,
+                            was_share: false,
                             channel: None,
                             fallback_reason: None,
                             sample: None,
@@ -2428,7 +2776,7 @@ impl TransferManager {
                         }
                     };
 
-                    let base_pdir_fid = params["pdirFid"]
+                    base_pdir_fid = params["pdirFid"]
                         .as_str()
                         .filter(|s| !s.is_empty())
                         .unwrap_or("0")
@@ -2439,13 +2787,16 @@ impl TransferManager {
                         for entry in root_files {
                             batch.push(make_upload_task(entry, base_pdir_fid.clone(), &mut streamed_ids));
                         }
-                        self.append_and_persist_tasks(&mut batch)?;
+                        self.commit_tasks_checked(expected_gen, &account_key, &mut batch)
+                            .await?;
                     }
 
                     let core = self.inner.core.clone();
                     let prep_mgr = self.clone();
-                    let session_gen = expected_gen.unwrap_or_else(|| self.inner.core.session_generation());
-                    let dir_resolution = ensure_cloud_upload_dirs(
+                    let partial_created = std::sync::atomic::AtomicUsize::new(0);
+                    let files_by_dir_cell = tokio::sync::Mutex::new(files_by_dir);
+                    let streamed_ids_cell = tokio::sync::Mutex::new(streamed_ids);
+                    let dir_res = ensure_cloud_upload_dirs(
                         &base_pdir_fid,
                         &plan.dirs_to_ensure,
                         || {
@@ -2459,35 +2810,83 @@ impl TransferManager {
                             async move { core.call(m, p).await }
                         },
                         |done_dirs, total_dirs| {
-                            prep_mgr.set_upload_prep(true, "mkdir", done_dirs, total_dirs, total_files);
+                            prep_mgr.set_upload_prep(prep_id, true, "mkdir", done_dirs, total_dirs, total_files);
                         },
                         |level_resolved| {
-                            let fresh: HashSet<String> = level_resolved
-                                .iter()
-                                .filter(|(_, _, is_fresh)| *is_fresh)
-                                .map(|(_, fid, _)| fid.clone())
-                                .collect();
-                            prep_mgr.register_fresh_upload_dirs(session_gen, &fresh);
+                            let prep_mgr = prep_mgr.clone();
+                            let account_key = account_key.clone();
+                            let files_by_dir_cell = &files_by_dir_cell;
+                            let streamed_ids_cell = &streamed_ids_cell;
+                            let partial_created = &partial_created;
+                            async move {
+                                let fresh: HashSet<String> = level_resolved
+                                    .iter()
+                                    .filter(|(_, _, is_fresh)| *is_fresh)
+                                    .map(|(_, fid, _)| fid.clone())
+                                    .collect();
+                                if !fresh.is_empty() {
+                                    partial_created.fetch_add(fresh.len(), Ordering::Relaxed);
+                                }
+                                prep_mgr.register_fresh_upload_dirs(session_gen, &fresh);
 
-                            let mut level_batch = Vec::new();
-                            for (rel_dir, target_fid, _) in level_resolved {
-                                if let Some(dir_files) = files_by_dir.remove(rel_dir) {
-                                    for entry in dir_files {
-                                        level_batch.push(make_upload_task(
-                                            entry,
-                                            target_fid.clone(),
-                                            &mut streamed_ids,
-                                        ));
+                                let mut level_batch = Vec::new();
+                                {
+                                    let mut map = files_by_dir_cell.lock().await;
+                                    let mut ids_out = streamed_ids_cell.lock().await;
+                                    for (rel_dir, target_fid, _) in level_resolved {
+                                        if let Some(dir_files) = map.remove(&rel_dir) {
+                                            for entry in dir_files {
+                                                level_batch.push(make_upload_task(
+                                                    entry,
+                                                    target_fid.clone(),
+                                                    &mut ids_out,
+                                                ));
+                                            }
+                                        }
                                     }
                                 }
+                                prep_mgr
+                                    .commit_tasks_checked(expected_gen, &account_key, &mut level_batch)
+                                    .await
                             }
-                            prep_mgr.append_and_persist_tasks(&mut level_batch)
                         },
                     )
-                    .await?;
+                    .await;
+                    let mut files_by_dir = files_by_dir_cell.into_inner();
+                    streamed_ids = streamed_ids_cell.into_inner();
+                    let dir_resolution = match dir_res {
+                        Ok(res) => res,
+                        Err(e) => {
+                            if !streamed_ids.is_empty() {
+                                let remaining_files: usize = files_by_dir.values().map(Vec::len).sum();
+                                let partial_dirs = partial_created.load(Ordering::Relaxed);
+                                if detailed {
+                                    return Ok(json!({
+                                        "taskIds": streamed_ids,
+                                        "createdDirs": partial_dirs,
+                                        "reusedDirs": total_dirs.saturating_sub(partial_dirs),
+                                        "totalDirs": total_dirs,
+                                        "pdirFid": base_pdir_fid,
+                                        "fileCount": streamed_ids.len(),
+                                        "skippedCount": skipped_count,
+                                        "skippedBreakdown": skipped_breakdown,
+                                        "skippedItems": skipped_items,
+                                        "partial": true,
+                                        "failedCount": remaining_files,
+                                        "error": { "code": e.code, "message": e.message },
+                                    }));
+                                }
+                                return Err(Error::new(
+                                    &e.code,
+                                    format!("{}（已有 {} 个文件加入上传队列）", e.message, streamed_ids.len()),
+                                ));
+                            }
+                            return Err(e);
+                        }
+                    };
                     created_dirs = dir_resolution.created_dirs;
 
-                    for (rel_dir, remaining_files) in files_by_dir {
+                    for (rel_dir, remaining_files) in files_by_dir.drain() {
                         let target_fid = dir_resolution
                             .resolved
                             .get(&rel_dir)
@@ -2548,6 +2947,7 @@ impl TransferManager {
                         } else {
                             None
                         };
+                        let was_share = share_context.is_some();
                         let ts = now();
                         let id = Uuid::new_v4().to_string();
                         let base_local_dir = params["localDir"]
@@ -2587,13 +2987,18 @@ impl TransferManager {
                         let name =
                             crate::protocol::safe_name(params["names"][index].as_str().unwrap_or(value));
                         let seeded_size_opt = params["sizes"].get(index).and_then(Value::as_u64);
+                        let explicit_known = params["sizeKnowns"].get(index).and_then(Value::as_bool);
                         let seeded_size = seeded_size_opt.unwrap_or(0);
+                        let size_known = match explicit_known {
+                            Some(known) => known && seeded_size_opt.is_some(),
+                            None => seeded_size_opt.is_some_and(|s| s > 0),
+                        };
                         additions.push(Task {
                             id,
                             kind: "download".into(),
                             name,
                             size: seeded_size,
-                            size_known: seeded_size_opt.is_some(),
+                            size_known,
                             transferred: 0,
                             status: "pending".into(),
                             attempts: 0,
@@ -2609,8 +3014,10 @@ impl TransferManager {
                             eta: -1,
                             checkpoint: json!({}),
                             account_key: Some(account_key.clone()),
+                            account_uid: account_uid.clone(),
                             rate_limit_bps: rate_limit,
                             share_context,
+                            was_share,
                             channel: None,
                             fallback_reason: None,
                             sample: None,
@@ -2624,18 +3031,66 @@ impl TransferManager {
                 } else {
                     additions.iter().map(|t| t.id.clone()).collect()
                 };
-                self.append_and_persist_tasks(&mut additions)?;
+                self.commit_tasks_checked(expected_gen, &account_key, &mut additions)
+                    .await?;
                 if upload && detailed {
                     Ok(json!({
                         "taskIds": ids,
                         "createdDirs": created_dirs,
+                        "reusedDirs": total_dirs.saturating_sub(created_dirs),
                         "totalDirs": total_dirs,
+                        "pdirFid": base_pdir_fid,
                         "fileCount": ids.len(),
-                        "skippedCount": skipped_count
+                        "skippedCount": skipped_count,
+                        "skippedBreakdown": skipped_breakdown,
+                        "skippedItems": skipped_items,
                     }))
                 } else {
                     Ok(json!(ids))
                 }
+            }
+            "transfer.saveShare" => {
+                let id = param_id(&params)?;
+                let to_pdir_fid = params["toPdirFid"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("0")
+                    .to_owned();
+                self.check_session()?;
+                let t = self.task(&id)?;
+                if !self.task_belongs_to_current_account(&t) {
+                    return Err(err("ACCOUNT_MISMATCH", "请登录创建此任务的账号后继续"));
+                }
+                let sc = t.share_context.clone().ok_or_else(|| {
+                    err("SHARE_EXPIRED", "当前任务缺少分享转存凭证，请重新导入分享链接")
+                })?;
+                let fid = t
+                    .fid
+                    .clone()
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| err("INVALID_ARG", "分享文件标识无效"))?;
+                let saved = self
+                    .inner
+                    .core
+                    .call(
+                        "share.save",
+                        json!({
+                            "pwdId": sc.pwd_id,
+                            "stoken": sc.stoken,
+                            "fidList": [fid],
+                            "fidTokenList": [sc.share_fid_token],
+                            "toPdirFid": to_pdir_fid,
+                            "pdirSaveAll": false,
+                        }),
+                    )
+                    .await?;
+                Ok(json!({
+                    "saved": true,
+                    "toPdirFid": to_pdir_fid,
+                    "taskId": saved.get("taskId").cloned().unwrap_or(Value::Null),
+                    "done": saved.get("done").and_then(Value::as_bool).unwrap_or(false),
+                }))
             }
             "transfer.pause" | "transfer.cancel" => {
                 let id = param_id(&params)?;
@@ -2653,12 +3108,12 @@ impl TransferManager {
                 Ok(Value::Null)
             }
             "transfer.resumeAll" => {
-                let count = self.requeue_batch("paused").await?;
-                Ok(json!({ "resumed": count }))
+                let (count, skipped) = self.requeue_batch("paused").await?;
+                Ok(json!({ "resumed": count, "skippedAccountMismatch": skipped }))
             }
             "transfer.retryFailed" => {
-                let count = self.requeue_batch("error").await?;
-                Ok(json!({ "retried": count }))
+                let (count, skipped) = self.requeue_batch("error").await?;
+                Ok(json!({ "retried": count, "skippedAccountMismatch": skipped }))
             }
             "transfer.clear" => {
                 self.remove_records(&params, false).await?;
@@ -2671,19 +3126,24 @@ impl TransferManager {
 
     /// Commit queue removal before cleaning engine-owned partials or Web staging files.
     pub async fn remove_records(&self, params: &Value, include_paused: bool) -> Result<RemovedTransfers> {
-        let requested: HashSet<String> = params
-            .as_array()
-            .or_else(|| params["ids"].as_array())
-            .ok_or_else(|| err("INVALID_ARG", "缺少任务列表"))?
-            .iter()
-            .map(|id| id.as_str().filter(|s| !s.is_empty()).map(str::to_owned)
-                .ok_or_else(|| err("INVALID_ARG", "任务标识无效")))
-            .collect::<Result<_>>()?;
+        let all_finished = params["allFinished"].as_bool() == Some(true) && !include_paused;
+        let requested: HashSet<String> = if all_finished {
+            HashSet::new()
+        } else {
+            params
+                .as_array()
+                .or_else(|| params["ids"].as_array())
+                .ok_or_else(|| err("INVALID_ARG", "缺少任务列表"))?
+                .iter()
+                .map(|id| id.as_str().filter(|s| !s.is_empty()).map(str::to_owned)
+                    .ok_or_else(|| err("INVALID_ARG", "任务标识无效")))
+                .collect::<Result<_>>()?
+        };
         let _control = self.inner.controls.lock().await;
         let stopping_ids: Vec<_> = {
             let active = self.inner.active.lock().unwrap();
             let tasks = self.inner.tasks.lock().unwrap();
-            tasks.iter().filter(|t| eligible_task(t, &requested, include_paused) && active.contains_key(&t.id))
+            tasks.iter().filter(|t| eligible_task(t, &requested, all_finished, include_paused) && active.contains_key(&t.id))
                 .map(|task| task.id.clone()).collect()
         };
         futures_util::future::join_all(stopping_ids.iter().map(|id| self.wait_stop(id))).await;
@@ -2695,7 +3155,7 @@ impl TransferManager {
             let active = manager.inner.active.lock().unwrap();
             let mut tasks = manager.inner.tasks.lock().unwrap();
             let remove = |task: &Task| {
-                !active.contains_key(&task.id) && eligible_task(task, &requested, include_paused)
+                !active.contains_key(&task.id) && eligible_task(task, &requested, all_finished, include_paused)
             };
             let mut removed = Vec::new();
             let remaining: Vec<_> = tasks.iter().filter(|t| {
@@ -2770,8 +3230,37 @@ impl TransferManager {
         }
         persisted
     }
+    async fn commit_tasks_checked(
+        &self,
+        expected_gen: Option<u64>,
+        account_key: &str,
+        batch: &mut Vec<Task>,
+    ) -> Result<()> {
+        if batch.is_empty() {
+            return Ok(());
+        }
+        let _control = self.inner.controls.lock().await;
+        if let Some(g) = expected_gen {
+            self.inner.core.ensure_session(g)?;
+        }
+        let cur_key = self
+            .inner
+            .core
+            .account_key()
+            .ok_or_else(|| err("NEED_LOGIN", "请先登录并验证账号，再创建传输任务"))?;
+        if cur_key != account_key {
+            return Err(err("STALE_SESSION", "登录状态已变化，请重试"));
+        }
+        let manager = self.clone();
+        let mut moved = std::mem::take(batch);
+        tokio::task::spawn_blocking(move || manager.append_and_persist_tasks_inner(&mut moved, false))
+            .await
+            .map_err(|_| err("LOCAL_IO", "保存传输任务失败"))??;
+        self.notify_scheduler();
+        Ok(())
+    }
     async fn stop_task(&self, id: &str, cancel: bool) -> Result<()> {
-        let (kind, worker, persisted) = {
+        let (kind, worker, mut persisted) = {
             let _control = self.inner.controls.lock().await;
             let (kind, applied) = {
                 let mut tasks = self.inner.tasks.lock().unwrap();
@@ -2785,7 +3274,6 @@ impl TransferManager {
                 if applied {
                     t.status = if cancel { "canceled" } else { "paused" }.into();
                     if cancel {
-                        t.checkpoint = json!({});
                         t.share_context = None;
                     }
                     t.speed = 0;
@@ -2799,11 +3287,7 @@ impl TransferManager {
             // must not leave a task writing data after a pause or cancel.
             let worker = self.cancel_worker(id);
             let persisted = if applied {
-                let result = self.flush_control_change().await;
-                if result.is_ok() && cancel {
-                    self.remove_checkpoint_sidecar(id);
-                }
-                result
+                self.flush_control_change().await
             } else {
                 Ok(())
             };
@@ -2812,15 +3296,31 @@ impl TransferManager {
         if let Some(done) = worker {
             self.wait_for_worker(id, done).await;
         }
-        persisted?;
-        if cancel && kind == "download" {
+        if cancel {
             let _control = self.inner.controls.lock().await;
             if let Ok(t) = self.task(id) {
                 if t.status == "canceled" {
-                    crate::engine::cleanup_download(&t).await?;
+                    if kind == "download" {
+                        crate::engine::cleanup_download(&t).await?;
+                    }
+                    let manager = self.clone();
+                    let task_id = id.to_owned();
+                    let cleared = tokio::task::spawn_blocking(move || {
+                        manager.update_durable(&task_id, |task| {
+                            task.checkpoint = json!({});
+                        })
+                    })
+                    .await
+                    .map_err(|_| err("LOCAL_IO", "保存已取消任务状态失败"))?;
+                    cleared?;
+                    self.remove_checkpoint_sidecar(id);
+                    if persisted.is_err() {
+                        persisted = Ok(());
+                    }
                 }
             }
         }
+        persisted?;
         Ok(())
     }
     async fn requeue_task(&self, id: &str, retry: bool, rate_limit_bps: Option<u64>) -> Result<()> {
@@ -2832,10 +3332,16 @@ impl TransferManager {
             let _control = self.inner.controls.lock().await;
             self.inner.core.ensure_session(generation)?;
             let t = self.task(id)?;
-            if t.account_key.is_none() || t.account_key != self.inner.core.account_key() {
+            if !self.task_belongs_to_current_account(&t) {
                 return Err(err(
                     "ACCOUNT_MISMATCH",
                     "请登录创建此任务的账号后继续；旧版未绑定任务请重新创建",
+                ));
+            }
+            if t.was_share && t.share_context.is_none() {
+                return Err(err(
+                    "SHARE_EXPIRED",
+                    "分享下载任务已取消或凭证已清理，请重新导入分享链接",
                 ));
             }
             if !can_resume(&t) {
@@ -2849,11 +3355,20 @@ impl TransferManager {
         {
             let _control = self.inner.controls.lock().await;
             self.inner.core.ensure_session(generation)?;
-            if !can_resume(&self.task(id)?) {
+            let latest = self.task(id)?;
+            if latest.was_share && latest.share_context.is_none() {
+                return Err(err(
+                    "SHARE_EXPIRED",
+                    "分享下载任务已取消或凭证已清理，请重新导入分享链接",
+                ));
+            }
+            if !can_resume(&latest) {
                 return Ok(());
             }
             let manager = self.clone();
             let task_id = id.to_owned();
+            let cur_account = self.inner.core.account_key();
+            let cur_uid = self.inner.core.account_user_id();
             tokio::task::spawn_blocking(move || {
                 manager.inner.core.ensure_session(generation)?;
                 manager.update_durable(&task_id, |t| {
@@ -2862,6 +3377,7 @@ impl TransferManager {
                         t.local_path = None;
                         t.transferred = 0;
                         t.size = 0;
+                        t.size_known = false;
                     }
                     if let Some(rate) = rate_limit_bps {
                         t.rate_limit_bps = if rate == 0 {
@@ -2870,9 +3386,17 @@ impl TransferManager {
                             rate.clamp(16 * 1024, 1_099_511_627_776)
                         };
                     }
+                    if cur_account.is_some() && t.account_key != cur_account {
+                        t.account_key = cur_account;
+                    }
+                    if t.account_uid.is_none() {
+                        t.account_uid = cur_uid;
+                    }
                     t.status = "pending".into();
                     t.error = None;
                     t.error_code = None;
+                    t.channel = None;
+                    t.fallback_reason = None;
                     t.sample = None;
                 })
             }).await.map_err(|_| err("LOCAL_IO", "无法保存恢复后的任务列表"))??;
@@ -2884,13 +3408,14 @@ impl TransferManager {
         Ok(())
     }
     /// Batched version of `requeue_task` for `transfer.resumeAll` / `transfer.retryFailed`:
-    /// mutates all matching tasks under a single lock, performs a single atomic `persist()`,
-    /// and notifies the scheduler once (eliminating O(N²) disk fsync storms on Windows).
-    async fn requeue_batch(&self, from_status: &str) -> Result<usize> {
+    /// mutates a cloned snapshot, atomically persists before committing in-memory state,
+    /// and notifies the scheduler once.
+    async fn requeue_batch(&self, from_status: &str) -> Result<(usize, usize)> {
         let generation = self.inner.core.session_generation();
         let account = self.inner.core.account_key();
+        let account_uid = self.inner.core.account_user_id();
         if account.is_none() {
-            return Ok(0);
+            return Ok((0, 0));
         }
         let workers: Vec<_> = {
             let _control = self.inner.controls.lock().await;
@@ -2898,53 +3423,119 @@ impl TransferManager {
             let tasks = self.inner.tasks.lock().unwrap();
             tasks
                 .iter()
-                .filter(|t| t.status == from_status && t.account_key == account)
-                .filter_map(|t| active.get(&t.id).map(|worker| {
-                    worker.token.cancel();
-                    (t.id.clone(), worker.done.clone())
-                }))
+                .filter(|t| {
+                    t.status == from_status
+                        && task_matches_account(t, account.as_deref(), account_uid.as_deref())
+                        && !(t.was_share && t.share_context.is_none())
+                })
+                .filter_map(|t| {
+                    active.get(&t.id).map(|worker| {
+                        worker.token.cancel();
+                        (t.id.clone(), worker.done.clone())
+                    })
+                })
                 .collect()
         };
         futures_util::future::join_all(workers.into_iter().map(|(id, done)| async move {
             self.wait_for_worker(&id, done).await;
-        })).await;
-        let count = {
+        }))
+        .await;
+        let (count, skipped_mismatch) = {
             let _control = self.inner.controls.lock().await;
             self.inner.core.ensure_session(generation)?;
-            let mut tasks = self.inner.tasks.lock().unwrap();
             let ts = now();
-            let mut n = 0usize;
-            for t in tasks.iter_mut() {
-                if t.status == from_status && t.account_key == account {
+            let (candidate, target_ids, skipped) = {
+                let tasks = self.inner.tasks.lock().unwrap();
+                let mut candidate = tasks.clone();
+                let mut target_ids = Vec::new();
+                let mut skipped = 0usize;
+                for t in candidate.iter_mut() {
+                    if t.status != from_status {
+                        continue;
+                    }
+                    if !task_matches_account(t, account.as_deref(), account_uid.as_deref()) {
+                        skipped += 1;
+                        continue;
+                    }
+                    if t.was_share && t.share_context.is_none() {
+                        continue;
+                    }
+                    if t.account_key != account {
+                        t.account_key = account.clone();
+                    }
+                    if t.account_uid.is_none() {
+                        t.account_uid = account_uid.clone();
+                    }
                     t.status = "pending".into();
                     t.error = None;
                     t.error_code = None;
+                    t.channel = None;
+                    t.fallback_reason = None;
                     t.sample = None;
                     t.updated_at = ts;
-                    t.view_revision = self.next_revision();
-                    n += 1;
+                    target_ids.push(t.id.clone());
                 }
-            }
-            drop(tasks);
-            if n > 0 {
+                (candidate, target_ids, skipped)
+            };
+            if !target_ids.is_empty() {
+                let target_set: HashSet<String> = target_ids.into_iter().collect();
                 let seq = self.mark_dirty();
-                let persisted = self.persist_group_at(seq);
-                self.inner.changed.notify_waiters();
+                let path = self.inner.path.clone();
+                let disk_mgr = self.clone();
+                let persisted = tokio::task::spawn_blocking(move || -> Result<()> {
+                    let _disk = disk_mgr.inner.disk.lock().unwrap();
+                    atomic_json(&path, &candidate)?;
+                    disk_mgr.mark_persisted(seq);
+                    Ok(())
+                })
+                .await
+                .map_err(|_| err("LOCAL_IO", "无法保存批量恢复的任务列表"))?;
                 persisted?;
+                let count = {
+                    let mut tasks = self.inner.tasks.lock().unwrap();
+                    let mut n = 0usize;
+                    for t in tasks.iter_mut() {
+                        if target_set.contains(&t.id) && t.status == from_status {
+                            if t.account_key != account {
+                                t.account_key = account.clone();
+                            }
+                            if t.account_uid.is_none() {
+                                t.account_uid = account_uid.clone();
+                            }
+                            t.status = "pending".into();
+                            t.error = None;
+                            t.error_code = None;
+                            t.channel = None;
+                            t.fallback_reason = None;
+                            t.sample = None;
+                            t.updated_at = ts;
+                            t.view_revision = self.next_revision();
+                            n += 1;
+                        }
+                    }
+                    n
+                };
+                self.inner.changed.notify_waiters();
+                (count, skipped)
+            } else {
+                (0, skipped)
             }
-            n
         };
         if count > 0 {
             self.notify_scheduler();
         }
-        Ok(count)
+        Ok((count, skipped_mismatch))
     }
     pub async fn pause_all(&self) -> Result<()> {
-        let (workers, persisted) = {
+        let _ = self.pause_all_returning_ids().await?;
+        Ok(())
+    }
+    pub async fn pause_all_returning_ids(&self) -> Result<Vec<String>> {
+        let (paused_ids, workers, persisted) = {
             let _control = self.inner.controls.lock().await;
-            let mutated = {
+            let paused_ids = {
                 let mut tasks = self.inner.tasks.lock().unwrap();
-                let mut mutated = false;
+                let mut ids = Vec::new();
                 for t in tasks.iter_mut() {
                     if t.status == "pending" || t.status == "running" {
                         t.status = "paused".into();
@@ -2952,43 +3543,121 @@ impl TransferManager {
                         t.eta = -1;
                         t.updated_at = now();
                         t.view_revision = self.next_revision();
-                        mutated = true;
+                        ids.push(t.id.clone());
                     }
                 }
-                mutated
+                ids
             };
             let workers: Vec<_> = {
                 let active = self.inner.active.lock().unwrap();
-                active.iter().map(|(id, worker)| {
-                    worker.token.cancel();
-                    (id.clone(), worker.done.clone())
-                }).collect()
+                active
+                    .iter()
+                    .map(|(id, worker)| {
+                        worker.token.cancel();
+                        (id.clone(), worker.done.clone())
+                    })
+                    .collect()
             };
-            let persisted = if mutated { self.flush_control_change().await } else { Ok(()) };
-            (workers, persisted)
+            let persisted = if !paused_ids.is_empty() {
+                self.flush_control_change().await
+            } else {
+                Ok(())
+            };
+            (paused_ids, workers, persisted)
         };
         futures_util::future::join_all(workers.into_iter().map(|(id, done)| async move {
             self.wait_for_worker(&id, done).await;
-        })).await;
-        persisted
+        }))
+        .await;
+        persisted?;
+        Ok(paused_ids)
+    }
+    pub async fn resume_ids(&self, ids: &[String]) -> Result<usize> {
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let target_set: HashSet<String> = ids.iter().cloned().collect();
+        let generation = self.inner.core.session_generation();
+        let account = self.inner.core.account_key();
+        let account_uid = self.inner.core.account_user_id();
+        if account.is_none() {
+            return Ok(0);
+        }
+        let count = {
+            let _control = self.inner.controls.lock().await;
+            self.inner.core.ensure_session(generation)?;
+            let manager = self.clone();
+            tokio::task::spawn_blocking(move || -> Result<usize> {
+                let _disk = manager.inner.disk.lock().unwrap();
+                let mut tasks = manager.inner.tasks.lock().unwrap();
+                let ts = now();
+                let mut candidate = tasks.clone();
+                let mut n = 0usize;
+                let base_rev = manager.inner.revision.load(Ordering::Acquire);
+                let mut rev_bump = 0u64;
+                for t in candidate.iter_mut() {
+                    if target_set.contains(&t.id)
+                        && t.status == "paused"
+                        && task_matches_account(t, account.as_deref(), account_uid.as_deref())
+                        && !(t.was_share && t.share_context.is_none())
+                    {
+                        rev_bump += 1;
+                        t.status = "pending".into();
+                        t.error = None;
+                        t.error_code = None;
+                        t.channel = None;
+                        t.fallback_reason = None;
+                        t.sample = None;
+                        t.updated_at = ts;
+                        t.view_revision = base_rev + rev_bump;
+                        n += 1;
+                    }
+                }
+                if n > 0 {
+                    let seq = manager.mark_dirty();
+                    atomic_json(&manager.inner.path, &candidate)?;
+                    manager.mark_persisted(seq);
+                    manager.inner.revision.fetch_add(rev_bump, Ordering::AcqRel);
+                    *tasks = candidate;
+                    drop(tasks);
+                    manager.inner.changed.notify_waiters();
+                }
+                Ok(n)
+            })
+            .await
+            .map_err(|_| err("LOCAL_IO", "无法恢复暂挂的传输任务"))??
+        };
+        if count > 0 {
+            self.notify_scheduler();
+        }
+        Ok(count)
     }
 }
-fn eligible_task(task: &Task, requested: &HashSet<String>, include_paused: bool) -> bool {
-    requested.contains(&task.id)
+fn eligible_task(
+    task: &Task,
+    requested: &HashSet<String>,
+    all_finished: bool,
+    include_paused: bool,
+) -> bool {
+    (all_finished || requested.contains(&task.id))
         && (matches!(task.status.as_str(), "done" | "error" | "canceled")
             || (include_paused && task.status == "paused"))
 }
 
-fn public_task(task: &Task) -> Value {
+fn public_task(task: &Task, account_match: bool) -> Value {
     let mut value = json!({
         "id": task.id, "kind": task.kind, "name": task.name, "size": task.size,
         "transferred": task.transferred, "status": task.status, "attempts": task.attempts,
         "createdAt": task.created_at, "updatedAt": task.updated_at,
         "speed": task.speed, "eta": task.eta, "rateLimitBps": task.rate_limit_bps,
+        "accountMatch": account_match,
+        "isShare": task.was_share || task.share_context.is_some(),
+        "canSaveShare": task.share_context.is_some(),
     });
     for (key, text) in [
         ("localPath", &task.local_path), ("localDir", &task.local_dir), ("fid", &task.fid),
         ("pdirFid", &task.pdir_fid), ("error", &task.error), ("errorCode", &task.error_code),
+        ("channel", &task.channel), ("fallbackReason", &task.fallback_reason),
     ] {
         if let Some(text) = text {
             value[key] = json!(text);
@@ -3186,6 +3855,7 @@ mod tests {
             let done = Arc::new(Notify::new());
             manager.inner.active.lock().unwrap().insert(id.clone(), Active {
                 token: token.clone(), done: done.clone(), kind: "download".into(), is_large_upload: false, is_large_download: false,
+                tel: RunTelemetry::new(1, 2, false),
             });
             std::fs::rename(&manager.inner.path, dir.path().join("saved-queue.json")).unwrap();
             std::fs::create_dir(&manager.inner.path).unwrap();
@@ -3351,8 +4021,10 @@ mod tests {
             eta: -1,
             checkpoint: cp,
             account_key: account.clone(),
+            account_uid: None,
             rate_limit_bps: 0,
             share_context: None,
+            was_share: false,
             channel: None,
             fallback_reason: None,
             sample: None,
@@ -3430,8 +4102,10 @@ mod tests {
             eta: -1,
             checkpoint: json!({}),
             account_key: account.clone(),
+            account_uid: None,
             rate_limit_bps: 0,
             share_context: None,
+            was_share: false,
             channel: None,
             fallback_reason: None,
             sample: None,
@@ -3530,8 +4204,10 @@ mod tests {
             }
         }
         let mut ticks = Vec::new();
-        let plan = expand_upload_sources_with_progress(
+        let plan = expand_upload_sources_with_options(
             &[root.to_string_lossy().into_owned()],
+            false,
+            || Ok(()),
             |dirs, files| {
                 ticks.push((dirs, files));
             },
@@ -3571,7 +4247,7 @@ mod tests {
                                 "fid-photos" => vec![json!({"fid":"fid-other","name":"Other","dir":true})],
                                 _ => vec![],
                             };
-                            Ok(json!({ "items": items, "total": items.len() }))
+                            Ok(json!({ "list": items, "total": items.len(), "hasMore": false }))
                         }
                         "fs.mkdir" => {
                             let name = params["name"].as_str().unwrap();
@@ -3582,7 +4258,7 @@ mod tests {
                 }
             },
             |_, _| {},
-            |_| Ok(()),
+            |_| async { Ok(()) },
         )
         .await
         .unwrap();
@@ -3758,13 +4434,13 @@ mod tests {
                 let max_in_flight = max_in_flight.clone();
                 async move {
                     match method {
-                        "fs.list" => Ok(json!({"items": [], "total": 0})),
+                        "fs.list" => Ok(json!({"list": [], "total": 0, "hasMore": false})),
                         "fs.mkdir" => {
+                            let name = params["name"].as_str().unwrap();
                             let cur = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
                             max_in_flight.fetch_max(cur, Ordering::SeqCst);
                             tokio::time::sleep(std::time::Duration::from_millis(30)).await;
                             in_flight.fetch_sub(1, Ordering::SeqCst);
-                            let name = params["name"].as_str().unwrap();
                             Ok(json!({"done": true, "fid": format!("fid-{name}")}))
                         }
                         _ => unreachable!(),
@@ -3772,7 +4448,7 @@ mod tests {
                 }
             },
             |_, _| {},
-            |_| Ok(()),
+            |_| async { Ok(()) },
         )
         .await
         .unwrap();
@@ -3799,7 +4475,7 @@ mod tests {
                 let ec = ec.clone();
                 async move {
                     match method {
-                        "fs.list" => Ok(json!({"items": [], "total": 0})),
+                        "fs.list" => Ok(json!({"list": [], "total": 0, "hasMore": false})),
                         "fs.mkdir" => {
                             let name = params["name"].as_str().unwrap();
                             ec.lock().unwrap().push(format!("mkdir:{name}"));
@@ -3811,15 +4487,18 @@ mod tests {
             },
             |_, _| {},
             |level| {
-                let names: Vec<String> = level
-                    .iter()
-                    .map(|(seg, _, fresh)| format!("{}:{fresh}", seg.join("/")))
-                    .collect();
-                events_list
-                    .lock()
-                    .unwrap()
-                    .push(format!("resolved:{}", names.join(",")));
-                Ok(())
+                let events_list = events_list.clone();
+                async move {
+                    let names: Vec<String> = level
+                        .iter()
+                        .map(|(seg, _, fresh)| format!("{}:{fresh}", seg.join("/")))
+                        .collect();
+                    events_list
+                        .lock()
+                        .unwrap()
+                        .push(format!("resolved:{}", names.join(",")));
+                    Ok(())
+                }
             },
         )
         .await
@@ -3978,8 +4657,10 @@ mod tests {
             eta: -1,
             checkpoint: json!({}),
             account_key: account.clone(),
+            account_uid: None,
             rate_limit_bps: 0,
             share_context: None,
+            was_share: false,
             channel: None,
             fallback_reason: None,
             sample: None,
@@ -4060,8 +4741,10 @@ mod tests {
             eta: -1,
             checkpoint: json!({}),
             account_key: account.clone(),
+            account_uid: None,
             rate_limit_bps: 0,
             share_context: None,
+            was_share: false,
             channel: None,
             fallback_reason: None,
             sample: None,
@@ -4078,5 +4761,277 @@ mod tests {
         assert_eq!(manager.task("dl-1").unwrap().status, "paused");
         assert_eq!(manager.task("dl-2").unwrap().status, "paused");
         assert_eq!(manager.task("ul-1").unwrap().status, "pending");
+    }
+
+    #[tokio::test]
+    async fn canceled_download_retry_resets_size_known_and_open_heals_legacy_zero_size() {
+        let temp = tempfile::tempdir().unwrap();
+        let core = Core::open_no_proxy(temp.path().join("profile")).unwrap();
+        core.replace_cookies(json!([{"name":"fixture","value":"synthetic","domain":"quark.cn"}]))
+            .unwrap();
+        let manager = TransferManager::open(core.clone()).unwrap();
+        let account = core.account_key();
+        let target_file = temp.path().join("sample.bin");
+        let part_file = temp.path().join("sample.bin.dl-cancel-retry.qkdownloading");
+        let reserve_file = temp.path().join("sample.bin.qkreserve");
+        std::fs::write(&part_file, b"partial-bytes").unwrap();
+        std::fs::write(&reserve_file, b"dl-cancel-retry").unwrap();
+
+        let dl_task = Task {
+            id: "dl-cancel-retry".into(),
+            kind: "download".into(),
+            name: "sample.bin".into(),
+            size: 8192,
+            size_known: true,
+            transferred: 512,
+            status: "running".into(),
+            attempts: 1,
+            created_at: now(),
+            updated_at: now(),
+            local_path: Some(target_file.to_string_lossy().into()),
+            local_dir: Some(temp.path().to_string_lossy().into()),
+            fid: Some("fid-sample".into()),
+            pdir_fid: None,
+            error: None,
+            error_code: None,
+            speed: 100,
+            eta: 80,
+            checkpoint: json!({
+                "total": 8192,
+                "temp": part_file.to_string_lossy(),
+                "target": target_file.to_string_lossy(),
+            }),
+            account_key: account.clone(),
+            account_uid: None,
+            rate_limit_bps: 0,
+            share_context: None,
+            was_share: false,
+            channel: Some("standard".into()),
+            fallback_reason: Some("cdn_412".into()),
+            sample: None,
+            view_revision: 0,
+            persistence_warning: false,
+        };
+        let legacy_bad = Task {
+            id: "dl-legacy-zero".into(),
+            status: "paused".into(),
+            size: 0,
+            size_known: true,
+            checkpoint: json!({}),
+            channel: None,
+            fallback_reason: None,
+            ..dl_task.clone()
+        };
+        {
+            let mut list = manager.inner.tasks.lock().unwrap();
+            list.push(dl_task);
+            list.push(legacy_bad);
+        }
+        manager.persist().unwrap();
+
+        // D01 open healing check: re-open resets `size_known = false` on non-done 0-size downloads.
+        let reopened = TransferManager::open(core.clone()).unwrap();
+        assert!(!reopened.task("dl-legacy-zero").unwrap().size_known);
+
+        // D02 + B07 + D01: stop_task(cancel=true) removes checkpoint & channel on retry without keeping stale size_known.
+        reopened.call("transfer.cancel", json!({ "id": "dl-cancel-retry" })).await.unwrap();
+        let canceled = reopened.task("dl-cancel-retry").unwrap();
+        assert_eq!(canceled.status, "canceled");
+        assert_eq!(canceled.checkpoint, json!({}));
+        if cfg!(feature = "proprietary-engine") {
+            assert!(!part_file.exists(), "canceled temp file must be removed (D02)");
+            assert!(!reserve_file.exists(), "canceled reserve lock must be removed (D02)");
+        }
+
+        reopened.call("transfer.retry", json!({ "id": "dl-cancel-retry" })).await.unwrap();
+        let retried = reopened.task("dl-cancel-retry").unwrap();
+        assert_eq!(retried.status, "pending");
+        assert_eq!(retried.size, 0);
+        assert!(!retried.size_known, "canceled download retry must reset size_known");
+        assert_eq!(retried.channel, None);
+        assert_eq!(retried.fallback_reason, None);
+    }
+
+    #[tokio::test]
+    async fn public_task_emits_channel_share_and_account_match_flags_and_share_retry_blocks() {
+        let temp = tempfile::tempdir().unwrap();
+        let core = Core::open_no_proxy(temp.path().join("profile")).unwrap();
+        core.replace_cookies(json!([{"name":"fixture","value":"synthetic","domain":"quark.cn"}]))
+            .unwrap();
+        let manager = TransferManager::open(core.clone()).unwrap();
+        let ids = manager
+            .call(
+                "transfer.download",
+                json!({
+                    "fids": ["fid-s1", "fid-z0"],
+                    "names": ["share.bin", "unknown.bin"],
+                    "sizes": [4096, 0],
+                    "localDir": temp.path().to_string_lossy(),
+                    "share": { "pwdId": "pwd123", "stoken": "secret-stoken", "passcode": "9999" },
+                    "fidTokens": ["ftok1", "ftok2"]
+                }),
+            )
+            .await
+            .unwrap();
+        let share_id = ids[0].as_str().unwrap().to_string();
+        let zero_id = ids[1].as_str().unwrap().to_string();
+        // D03: seeded 0 size must not set size_known = true.
+        assert!(!manager.task(&zero_id).unwrap().size_known);
+        assert_eq!(manager.task(&zero_id).unwrap().size, 0);
+
+        // B07: channel and fallbackReason appear in snapshot / sync / task_status.
+        manager.set_task_channel(&share_id, Some("standard"), Some("cdn_412"));
+        let status = manager.task_status(&share_id).unwrap();
+        assert_eq!(status["channel"], "standard");
+        assert_eq!(status["fallbackReason"], "cdn_412");
+        assert_eq!(status["accountMatch"], true);
+        assert_eq!(status["isShare"], true);
+        assert_eq!(status["canSaveShare"], true);
+        assert!(status.get("shareContext").is_none());
+
+        // S04: canceling share download wipes share_context and retry must fail with SHARE_EXPIRED (never mutate into My-Drive).
+        manager.call("transfer.cancel", json!({ "id": share_id })).await.unwrap();
+        let after_cancel = manager.task_status(&share_id).unwrap();
+        assert_eq!(after_cancel["isShare"], true);
+        assert_eq!(after_cancel["canSaveShare"], false);
+        let retry_err = manager.call("transfer.retry", json!({ "id": share_id })).await.unwrap_err();
+        assert_eq!(retry_err.code, "SHARE_EXPIRED");
+    }
+
+    #[tokio::test]
+    async fn small_concurrency_limits_do_not_throttle_large_settings_and_duplicate_roots_conflict() {
+        assert_eq!(small_upload_concurrency_limit(20), 20);
+        assert_eq!(small_upload_concurrency_limit(usize::MAX), usize::MAX);
+        assert_eq!(small_download_concurrency_limit(12), 12);
+        assert_eq!(small_download_concurrency_limit(usize::MAX), usize::MAX);
+
+        let temp = tempfile::tempdir().unwrap();
+        let dir_a = temp.path().join("a").join("Docs");
+        let dir_b = temp.path().join("b").join("Docs");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+        std::fs::write(dir_a.join("one.txt"), b"1").unwrap();
+        std::fs::write(dir_b.join("two.txt"), b"2").unwrap();
+
+        let err = expand_upload_sources(&[
+            dir_a.to_string_lossy().into_owned(),
+            dir_b.to_string_lossy().into_owned(),
+        ])
+        .unwrap_err();
+        assert_eq!(err.code, "CONFLICT");
+
+        // Same path twice deduplicates rather than conflicting.
+        let ok = expand_upload_sources(&[
+            dir_a.to_string_lossy().into_owned(),
+            dir_a.to_string_lossy().into_owned(),
+        ])
+        .unwrap();
+        assert_eq!(ok.files.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn fallback_cloud_dir_is_not_counted_as_fresh_and_partial_mkdir_preserves_resolved_siblings() {
+        let dirs = vec![vec!["Existing".to_string()], vec!["Sibling".to_string()]];
+        let flushed = Arc::new(Mutex::new(Vec::<String>::new()));
+        let flushed_ref = flushed.clone();
+        let list_calls = Arc::new(AtomicU32::new(0));
+        let err = ensure_cloud_upload_dirs(
+            "root-0",
+            &dirs,
+            || Ok(()),
+            |method, params| {
+                let list_calls = list_calls.clone();
+                async move {
+                    match method {
+                        "fs.list" => {
+                            if list_calls.fetch_add(1, Ordering::Relaxed) == 0 {
+                                Ok(json!({ "list": [], "hasMore": false }))
+                            } else {
+                                Ok(json!({
+                                    "list": [{ "fid": "fid-existing", "name": "Existing", "dir": true }],
+                                    "hasMore": false
+                                }))
+                            }
+                        }
+                        "fs.mkdir" => {
+                            let name = params["name"].as_str().unwrap();
+                            if name == "Existing" {
+                                Err(Error::new("CONFLICT", "目录已存在"))
+                            } else {
+                                Err(Error::new("SERVER", "transient"))
+                            }
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+            },
+            |_, _| {},
+            |resolved| {
+                let flushed_ref = flushed_ref.clone();
+                async move {
+                    for (_, fid, fresh) in resolved {
+                        flushed_ref.lock().unwrap().push(format!("{fid}:{fresh}"));
+                    }
+                    Ok(())
+                }
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, "SERVER");
+        assert_eq!(*flushed.lock().unwrap(), vec!["fid-existing:false".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn pause_all_returning_ids_and_resume_ids_and_fast_ramp_gating_work() {
+        let tel_std = RunTelemetry::new(1, 2, false);
+        tel_std.set_download_channel("standard");
+        tel_std.set_fast_ramp_hit(true);
+        let sample_std = tel_std.to_sample("download", "done", None);
+        assert!(sample_std["fastRampHit"].is_null());
+
+        let temp = tempfile::tempdir().unwrap();
+        let core = Core::open_no_proxy(temp.path().join("profile")).unwrap();
+        core.replace_cookies(json!([{"name":"fixture","value":"synthetic","domain":"quark.cn"}]))
+            .unwrap();
+        let manager = TransferManager::open(core.clone()).unwrap();
+        let account = core.account_key();
+        manager.inner.tasks.lock().unwrap().push(Task {
+            id: "q06-1".into(),
+            kind: "download".into(),
+            name: "q06.bin".into(),
+            size: 1024,
+            size_known: true,
+            transferred: 0,
+            status: "pending".into(),
+            attempts: 0,
+            created_at: now(),
+            updated_at: now(),
+            local_path: None,
+            local_dir: Some(temp.path().to_string_lossy().into()),
+            fid: Some("fid-q06".into()),
+            pdir_fid: None,
+            error: None,
+            error_code: None,
+            speed: 0,
+            eta: -1,
+            checkpoint: json!({}),
+            account_key: account,
+            account_uid: None,
+            rate_limit_bps: 0,
+            share_context: None,
+            was_share: false,
+            channel: None,
+            fallback_reason: None,
+            sample: None,
+            view_revision: 0,
+            persistence_warning: false,
+        });
+        let paused = manager.pause_all_returning_ids().await.unwrap();
+        assert_eq!(paused, vec!["q06-1".to_string()]);
+        assert_eq!(manager.task("q06-1").unwrap().status, "paused");
+        let resumed = manager.resume_ids(&paused).await.unwrap();
+        assert_eq!(resumed, 1);
+        assert_eq!(manager.task("q06-1").unwrap().status, "pending");
     }
 }

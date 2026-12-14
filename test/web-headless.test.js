@@ -120,7 +120,38 @@ test('Web server serves the desktop renderer and protects its headless RPC', { t
   assert.ok(!stdout.includes(key), 'startup output must not include Web access key');
 
   const browserPath = process.env.QDL_WEB_BROWSER;
-  if (!browserPath) return;
+  if (!browserPath) {
+    assert.notEqual(process.env.QDL_WEB_REQUIRE_BROWSER, '1', 'QDL_WEB_REQUIRE_BROWSER=1 requires QDL_WEB_BROWSER to be set');
+    return;
+  }
+  const { existsSync } = require('node:fs');
+  if (process.env.QDL_WEB_REQUIRE_BROWSER === '1') {
+    assert.ok(existsSync(browserPath), 'QDL_WEB_BROWSER does not exist: ' + browserPath);
+  }
+  // Start a local mock OpenAI server to verify Web chat flow (W03/W04/W08) end-to-end
+  let openaiRequests = 0;
+  const mockAi = http.createServer((req, res) => {
+    let raw = '';
+    req.on('data', chunk => { raw += chunk; });
+    req.on('end', () => {
+      openaiRequests += 1;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        id: 'chatcmpl-web-e2e',
+        object: 'chat.completion',
+        choices: [{
+          index: 0,
+          message: { role: 'assistant', content: '你好，这是 Web Chrome 端到端测试回复。' },
+          finish_reason: 'stop'
+        }]
+      }));
+    });
+  });
+  await new Promise(resolve => mockAi.listen(0, '127.0.0.1', resolve));
+  const aiAddr = mockAi.address();
+  const mockAiUrl = `http://127.0.0.1:${aiAddr.port}/v1`;
+  t.after(() => mockAi.close());
+
   const browserProfile = await mkdtemp(join(tmpdir(), 'qdl-web-chrome-'));
   const browser = spawn(browserPath, ['--headless', '--no-first-run', '--no-default-browser-check',
     '--remote-debugging-port=0', '--user-data-dir=' + browserProfile, base], { stdio: 'ignore' });
@@ -153,7 +184,7 @@ test('Web server serves the desktop renderer and protects its headless RPC', { t
         if (message.id !== id) return;
         socket.removeEventListener('message', listener);
         const error = message.error || message.result.exceptionDetails;
-        if (error) reject(new Error(error.text || error.message));
+        if (error) reject(new Error(error.exception?.description || JSON.stringify(error.exception?.value) || error.text || error.message));
         else resolve(message.result.result.value);
       };
       socket.addEventListener('message', listener);
@@ -168,7 +199,40 @@ test('Web server serves the desktop renderer and protects its headless RPC', { t
   })()`);
   await wait(() => evaluate('!document.querySelector("dialog[open]") && window.qk?.runtime === "web" && !!window.QKUI'));
   assert.equal(await evaluate('window.qk.app.info().then(info => info.runtime)'), 'Web + Rust');
+  // W08: profileInfo.active exposed and desktop float settings hidden in Web runtime
+  const activeProfile = await evaluate('window.qk.app.profileInfo().then(p => p.active)');
+  assert.equal(activeProfile, profile);
   await evaluate('QKUI.setView("settings")');
   assert.equal(await evaluate('QKUI.state.view'), 'settings');
   assert.equal(await evaluate('Boolean(document.getElementById("btn-hub-check"))'), true);
+  assert.equal(await evaluate('document.getElementById("row-float-ball").hidden'), true);
+  assert.equal(await evaluate('document.getElementById("row-float-unarchive").hidden'), true);
+
+  // W03: aiBetaEnabled=false keeps gateway suspended/disabled
+  await evaluate('document.querySelector("[data-ai-beta=\\"off\\"]")?.click()');
+  const agentDisabled = await evaluate('window.qk.agent.status().then(s => ({ enabled: s.enabled, running: s.running }))');
+  assert.equal(agentDisabled.running, false);
+
+  // W04: Enable AI Beta, save mock OpenAI config, send message -> exactly 1 assistant bubble, then clear
+  await evaluate('document.querySelector("#set-ai-beta [data-ai-beta=\\"on\\"]").click()');
+  await wait(() => evaluate('document.querySelector("[data-view=\\"chat\\"]") && !document.querySelector("[data-view=\\"chat\\"]").hidden'));
+  await evaluate('QKUI.setView("chat")');
+  await wait(() => evaluate('QKUI.state.view === "chat" && !!document.getElementById("chat-base-url")'));
+  await evaluate(`(() => {
+    document.getElementById('chat-base-url').value = ${JSON.stringify(mockAiUrl)};
+    document.getElementById('chat-api-key').value = 'sk-web-e2e-test';
+    document.getElementById('chat-model').value = 'gpt-4o-mini';
+    document.getElementById('chat-btn-save').click();
+  })()`);
+  await wait(() => evaluate('!document.getElementById("chat-btn-send").disabled && document.getElementById("chat-config-form").hidden'));
+  await evaluate(`(() => {
+    const inp = document.getElementById('chat-input');
+    inp.value = '你好';
+    document.getElementById('chat-btn-send').click();
+  })()`);
+  await wait(() => evaluate('document.querySelectorAll("#chat-messages .chat-msg-assistant").length === 1 && document.getElementById("chat-messages").textContent.includes("Web Chrome 端到端测试回复")'));
+  assert.equal(openaiRequests, 1);
+  assert.equal(await evaluate('document.querySelectorAll("#chat-messages .chat-msg-assistant").length'), 1);
+  await evaluate('document.getElementById("chat-btn-clear").click()');
+  await wait(() => evaluate('document.getElementById("chat-messages").textContent.includes("暂无对话") && !QKUI.state.chat?.sending'));
 });

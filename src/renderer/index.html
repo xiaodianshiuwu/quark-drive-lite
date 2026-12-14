@@ -410,30 +410,30 @@
         <div class="setrow">
           <div class="setlabel">
             <div class="setname">同时上传的文件数</div>
-            <div class="sethint">多文件上传时同时进行的任务数（不设硬上限，建议 1–6，默认 3）。</div>
+            <div class="sethint">多文件上传时同时进行的任务数（上限 16，建议 1–6，默认 3）。</div>
           </div>
           <div class="setcontrol">
-            <input type="number" id="set-up-conc" class="input input-num" min="1" step="1">
+            <input type="number" id="set-up-conc" class="input input-num" min="1" max="16" step="1">
           </div>
         </div>
 
         <div class="setrow">
           <div class="setlabel">
             <div class="setname">上传分片并发</div>
-            <div class="sethint">单文件并发上传分片数（不设硬上限，建议 1–12，默认 4；设为 1 使用顺序上传）。</div>
+            <div class="sethint">单文件并发上传分片数（建议 1–12，默认 4；实际并发受 256 MiB 内存预算约束，设为 1 使用顺序上传）。</div>
           </div>
           <div class="setcontrol">
-            <input type="number" id="set-up-part" class="input input-num" min="1" step="1">
+            <input type="number" id="set-up-part" class="input input-num" min="1" max="32" step="1">
           </div>
         </div>
 
         <div class="setrow">
           <div class="setlabel">
             <div class="setname">同时下载的文件数</div>
-            <div class="sethint">多文件下载时同时进行的任务数（不设硬上限，建议 1–6，默认 2）。</div>
+            <div class="sethint">多文件大文件下载基础并发数（上限 8，建议 1–6，默认 2；小文件会自动适度提升并发以提速）。</div>
           </div>
           <div class="setcontrol">
-            <input type="number" id="set-down-conc" class="input input-num" min="1" step="1">
+            <input type="number" id="set-down-conc" class="input input-num" min="1" max="8" step="1">
           </div>
         </div>
 
@@ -456,7 +456,7 @@
         <div class="setrow">
           <div class="setlabel">
             <div class="setname">下载策略</div>
-            <div class="sethint">自动根据文件体积和实际吞吐选择连接数。顺序下载使用单连接，并行下载由你指定连接上限。</div>
+            <div class="sethint">顺序下载对普通与快传通道均使用单连接；自动/并行下载下的连接上限仅作用于普通通道或回退下载（快传通道上限由服务端动态调优）。</div>
           </div>
           <div class="setcontrol">
             <select id="set-down-strategy" class="input" aria-label="下载策略">
@@ -470,10 +470,10 @@
         <div class="setrow" id="manual-download-parallel">
           <div class="setlabel">
             <div class="setname">单文件下载连接上限</div>
-            <div class="sethint">单文件并发分片连接数（不设硬上限，建议 1–32，默认 16；新任务及恢复任务生效）。</div>
+            <div class="sethint">普通通道/回退下载的单文件并发连接数（上限 64，建议 1–32，默认 16；新任务及恢复任务生效）。</div>
           </div>
           <div class="setcontrol">
-            <input type="number" id="set-down-parallel" class="input input-num" min="1" step="1">
+            <input type="number" id="set-down-parallel" class="input input-num" min="1" max="64" step="1">
           </div>
         </div>
 
@@ -518,7 +518,7 @@
           </div>
         </div>
 
-        <div class="setrow">
+        <div class="setrow" id="row-float-ball">
           <div class="setlabel">
             <div class="setname">极简下载/上传桌面悬浮球</div>
             <div class="sethint">默认关闭（零额外内存占用）。开启后在桌面顶层显示极简传输速率悬浮球，主窗口最小化后也可随时查看进度并一键返回。</div>
@@ -531,7 +531,7 @@
           </div>
         </div>
 
-        <div class="setrow">
+        <div class="setrow" id="row-float-unarchive">
           <div class="setlabel">
             <div class="setname">云解压桌面悬浮窗</div>
             <div class="sethint">默认关闭。开启后，执行云端解压时会同步在桌面顶层显示独立进度小窗，解压完成可一键直达目标目录。</div>
@@ -829,6 +829,7 @@
               </div>
             </div>
 
+            <div class="sethint chat-note">首次配置只需填写 Base URL 与 API Key，可直接点击「获取列表」或「测试连接」预览并选择模型，无需先保存。</div>
             <div class="sethint chat-note">API Key 只写入本机加密存储，界面不会把它读回来；清除配置会一并删除它。</div>
             <div class="sethint chat-note">你的对话内容与工具返回结果会发送给你填写的这个大模型服务（工具结果已脱敏：直链、Cookie、token 不会外发）。</div>
             <div class="sethint chat-note">模型可调用的工具与「Agent 接入」完全相同，受同一套授权范围与写入模式约束，这里不绕过任何检查。</div>
@@ -848,7 +849,10 @@
       <div class="chat-composer">
         <textarea class="chat-input" id="chat-input" rows="3" placeholder="说说你想对网盘做什么…（Enter 发送，Shift + Enter 换行）" aria-label="对话输入"></textarea>
         <div class="chat-composer-side">
-          <button type="button" class="btn btn-primary" id="chat-btn-send">发送</button>
+          <div class="chat-composer-btns">
+            <button type="button" class="btn btn-primary" id="chat-btn-send">发送</button>
+            <button type="button" class="btn btn-danger" id="chat-btn-stop" hidden>停止</button>
+          </div>
           <div class="sethint chat-status" id="chat-status" role="status" aria-live="polite">—</div>
         </div>
       </div>

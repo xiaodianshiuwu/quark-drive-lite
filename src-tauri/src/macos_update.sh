@@ -26,7 +26,7 @@ start_previous() {
   exit 1
 }
 
-for attempt in $(/usr/bin/seq 1 80); do
+for attempt in $(/usr/bin/seq 1 160); do
   kill -0 "$pid" 2>/dev/null || break
   /bin/sleep 0.25
 done

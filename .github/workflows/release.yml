@@ -620,14 +620,23 @@ jobs:
           tar -C "$work" -czf "$asset" quark-web README.txt
           unpacked=$(mktemp -d)
           tar -xzf "$asset" -C "$unpacked"
-          env HTTP_PROXY="$QDL_SMOKE_PROXY" HTTPS_PROXY="$QDL_SMOKE_PROXY" \
-            ALL_PROXY="$QDL_SMOKE_PROXY" NO_PROXY="$QDL_SMOKE_NO_PROXY" \
-            QDL_WEB_BIN="$unpacked/quark-web" node --test test/web-headless.test.js
+          if [ "$ARCH" = x64 ]; then
+            web_browser=$(command -v google-chrome || command -v chromium-browser || command -v chromium || true)
+            test -n "$web_browser" && test -x "$web_browser"
+            env HTTP_PROXY="$QDL_SMOKE_PROXY" HTTPS_PROXY="$QDL_SMOKE_PROXY" \
+              ALL_PROXY="$QDL_SMOKE_PROXY" NO_PROXY="$QDL_SMOKE_NO_PROXY" \
+              QDL_WEB_BIN="$unpacked/quark-web" QDL_WEB_BROWSER="$web_browser" QDL_WEB_REQUIRE_BROWSER=1 \
+              node --test test/web-headless.test.js
+          else
+            env HTTP_PROXY="$QDL_SMOKE_PROXY" HTTPS_PROXY="$QDL_SMOKE_PROXY" \
+              ALL_PROXY="$QDL_SMOKE_PROXY" NO_PROXY="$QDL_SMOKE_NO_PROXY" \
+              QDL_WEB_BIN="$unpacked/quark-web" node --test test/web-headless.test.js
+          fi
       - name: Scrub private source tree from runner workspace
         if: always()
         run: |
           rm -rf _qdl_private_engine_stage crates/quark-transfer/src/engine_private
-          git checkout -- crates/quark-core/src/hub.rs
+          git checkout -- crates/quark-core/src/hub.rs || true
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: release-web-${{ matrix.arch }}
@@ -695,7 +704,7 @@ jobs:
           if (fs.existsSync('CHANGELOG.md')) {
             const md = fs.readFileSync('CHANGELOG.md', 'utf8');
             const escaped = ver.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-            const re = new RegExp(`## \\\[?v?${escaped}\\\]?[^\\n]*\\n([\\s\\S]*?)(?=\\n---\\n|\\n## |$)`);
+            const re = new RegExp(`## \\\[?v?${escaped}\\\]?(?=$|[\\s\\]·（(])[^\\n]*\\n([\\s\\S]*?)(?=\\n---\\n|\\n## |$)`);
             const m = md.match(re);
             if (m && m[1].trim()) section = m[1].trim();
           }

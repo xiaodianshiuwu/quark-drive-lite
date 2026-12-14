@@ -66,6 +66,14 @@ pub(crate) fn ids(value: &Value) -> Result<Vec<String>> {
         Ok(ids)
     }
 }
+pub(crate) fn unique_ids(value: &Value) -> Result<Vec<String>> {
+    let mut seen = std::collections::HashSet::new();
+    let list = ids(value)?
+        .into_iter()
+        .filter(|id| seen.insert(id.clone()))
+        .collect::<Vec<_>>();
+    Ok(list)
+}
 pub(crate) fn list(env: &Value) -> Option<&Vec<Value>> {
     env["data"]["list"]
         .as_array()
@@ -223,7 +231,13 @@ pub(crate) fn file_item(raw: &Value) -> Value {
             })
             .unwrap_or_default()
     };
-    let mut item = json!({"fid":text(&raw["fid"]),"name":name,"dir":dir,"size":if dir {0}else{number(&raw["size"],0).max(0)},"updatedAt":number(raw.get("updated_at").unwrap_or(&raw["updatedAt"]),0),"createdAt":number(raw.get("created_at").unwrap_or(&raw["createdAt"]),0),"category":number(&raw["category"],0),"ext":ext,"pdirFid":text(raw.get("pdir_fid").unwrap_or(&raw["pdirFid"]))});
+    let raw_size = if dir {
+        Some(0)
+    } else {
+        let parsed = number(&raw["size"], -1);
+        (parsed >= 0).then_some(parsed)
+    };
+    let mut item = json!({"fid":text(&raw["fid"]),"name":name,"dir":dir,"size":raw_size.unwrap_or(0),"sizeKnown":raw_size.is_some(),"updatedAt":number(raw.get("updated_at").unwrap_or(&raw["updatedAt"]),0),"createdAt":number(raw.get("created_at").unwrap_or(&raw["createdAt"]),0),"category":number(&raw["category"],0),"ext":ext,"pdirFid":text(raw.get("pdir_fid").unwrap_or(&raw["pdirFid"]))});
     // 保留已实测确认的丰富详情字段（供右侧详情抽屉展示，缺失时省略以保持向后兼容）
     let format_type = text(raw.get("format_type").unwrap_or(&raw["formatType"]));
     if !format_type.is_empty() {
@@ -433,6 +447,7 @@ fn parse_archive_preview(env: &Value, page: i64, size: i64) -> Value {
             json!({
                 "name": if name.is_empty() { "未命名".to_owned() } else { name },
                 "dir": dir,
+                "isFolder": dir,
                 "path": path,
                 "pathNo": path_no,
                 "size": sz,
@@ -441,14 +456,37 @@ fn parse_archive_preview(env: &Value, page: i64, size: i64) -> Value {
             })
         })
         .collect();
-    let has_more = if count_meta >= 0 {
+    let dir_total = [
+        &env["metadata"]["_total"],
+        &env["metadata"]["total"],
+        &env["data"]["total"],
+    ]
+    .iter()
+    .filter(|v| !v.is_null())
+    .map(|v| number(v, -1))
+    .find(|n| *n >= 0)
+    .unwrap_or(-1);
+    let has_more = if dir_total >= 0 {
+        page.saturating_mul(size) < dir_total
+    } else if count_meta >= 0 {
         count_meta >= size_meta
     } else {
         entries.len() as i64 >= size
     };
+    let count = if dir_total >= 0 {
+        dir_total
+    } else if has_more {
+        page.saturating_mul(size).saturating_add(1)
+    } else {
+        page.saturating_sub(1)
+            .saturating_mul(size)
+            .saturating_add(entries.len() as i64)
+    };
     json!({
         "finish": finish,
         "totalFileCount": total_file_count,
+        "total": dir_total,
+        "count": count,
         "tqGap": tq_gap,
         "page": page,
         "size": size,
@@ -645,12 +683,20 @@ impl Core {
         }
         Ok(page_result(&env, page, size))
     }
-    async fn query_single_task(&self, generation: u64, id: &str) -> Result<Option<Value>> {
+    async fn query_single_task(
+        &self,
+        generation: u64,
+        id: &str,
+        retry_index: i64,
+    ) -> Result<Option<Value>> {
         let env = self
             .get_in_session(
                 generation,
                 "/1/clouddrive/task",
-                &[("task_id", id.to_owned()), ("retry_index", "0".into())],
+                &[
+                    ("task_id", id.to_owned()),
+                    ("retry_index", retry_index.max(0).to_string()),
+                ],
             )
             .await?;
         let Some(rec) = record(&env) else {
@@ -663,14 +709,15 @@ impl Core {
         Ok(Some(entry))
     }
     async fn task_status(&self, generation: u64, params: &Value) -> Result<Value> {
-        let task_ids = ids(&params["taskIds"])?;
+        let task_ids = unique_ids(&params["taskIds"])?;
+        let retry_index = number(&params["retryIndex"], 0).max(0);
         let explicit_op_type = !params["opType"].is_null();
         // 夸克官方客户端对单个/少量异步任务（删除/移动/复制等）优先使用 GET /1/clouddrive/task?task_id=...
         if !explicit_op_type && task_ids.len() <= 5 {
             let mut out = Vec::with_capacity(task_ids.len());
             let mut all_found = true;
             for id in &task_ids {
-                match self.query_single_task(generation, id).await {
+                match self.query_single_task(generation, id, retry_index).await {
                     Ok(Some(entry)) => out.push(entry),
                     Ok(None) => {
                         all_found = false;
@@ -710,7 +757,7 @@ impl Core {
         if task_ids.len() <= 5 {
             let mut out = Vec::new();
             for id in &task_ids {
-                match self.query_single_task(generation, id).await {
+                match self.query_single_task(generation, id, retry_index).await {
                     Ok(Some(entry)) => out.push(entry),
                     Ok(None) => {}
                     Err(e)
@@ -763,10 +810,10 @@ impl Core {
                 }
             }
             "fs.mkdir"=>accepted_checked(&self.post_in_session(generation,"/1/clouddrive/file",json!({"pdir_fid":params["pdirFid"].as_str().filter(|s|!s.is_empty()).unwrap_or("0"),"file_name":required(&params["name"],"文件夹名称")?,"dir_path":"","dir_init_lock":false})).await?),
-            "fs.rename"=>{let name=required(&params["name"],"新名称")?;accepted_checked(&self.post_in_session(generation,"/1/clouddrive/file/rename",json!({"fid":required(&params["fid"],"文件 fid")?,"file_name":name})).await?)},
-            "fs.move"=>accepted_checked(&self.post_in_session(generation,"/1/clouddrive/file/move",json!({"action_type":1,"to_pdir_fid":required(&params["toFid"],"目标目录 fid")?,"filelist":ids(&params["fids"])? ,"exclude_fids":[]})).await?),
-            "fs.copy"=>accepted_checked(&self.post_in_session(generation,"/1/clouddrive/file/copy",json!({"action_type":2,"to_pdir_fid":required(&params["toFid"],"目标目录 fid")?,"filelist":ids(&params["fids"])? ,"copy_source":1})).await?),
-            "fs.remove"=>accepted_checked(&self.post_in_session(generation,"/1/clouddrive/file/delete",json!({"action_type":2,"filelist":ids(&params["fids"])? ,"exclude_fids":[]})).await?),
+            "fs.rename"=>{let name=required(&params["name"],"新名称")?;if name.contains('/')||name.contains('\\')||name.contains('\0'){return Err(Error::new("INVALID_ARG","名称不能包含路径分隔符或空字符"));}let mut out=accepted_checked(&self.post_in_session(generation,"/1/clouddrive/file/rename",json!({"fid":required(&params["fid"],"文件 fid")?,"file_name":name})).await?)?;out["name"]=json!(name);Ok(out)},
+            "fs.move"=>accepted_checked(&self.post_in_session(generation,"/1/clouddrive/file/move",json!({"action_type":1,"to_pdir_fid":required(&params["toFid"],"目标目录 fid")?,"filelist":unique_ids(&params["fids"])? ,"exclude_fids":[]})).await?),
+            "fs.copy"=>accepted_checked(&self.post_in_session(generation,"/1/clouddrive/file/copy",json!({"action_type":2,"to_pdir_fid":required(&params["toFid"],"目标目录 fid")?,"filelist":unique_ids(&params["fids"])? ,"copy_source":1})).await?),
+            "fs.remove"=>accepted_checked(&self.post_in_session(generation,"/1/clouddrive/file/delete",json!({"action_type":2,"filelist":unique_ids(&params["fids"])? ,"exclude_fids":[]})).await?),
             "fs.taskStatus"=>self.task_status(generation,&params).await,
             "fs.queryTask"=>{
                 let id=required(if params.is_string(){&params}else{&params["taskId"]},"任务 id")?;
@@ -774,7 +821,7 @@ impl Core {
                 task_entry(record(&env).ok_or_else(||Error::new("NOT_FOUND","未找到该任务，可能已结束或被清理"))?)
             }
             "fs.waitTask"=>{
-                let mut pending=ids(&params["taskIds"])?;let start=std::time::Instant::now();
+                let mut pending=unique_ids(&params["taskIds"])?;let start=std::time::Instant::now();
                 let timeout=number(&params["timeout"],180000).max(0) as u64;let interval=number(&params["interval"],1000).clamp(1,10000) as u64;
                 let explicit_op_type = !params["opType"].is_null();
                 let op_type = number(&params["opType"], 1);
@@ -798,7 +845,7 @@ impl Core {
                         pending.retain(|id|!arr.iter().any(|v|v["taskId"]==id.as_str()&&v["done"]==true));
                     }
                     if pending.is_empty(){return Ok(json!({"done":true,"entries":completed_entries,"pending":[],"elapsed":start.elapsed().as_millis() as u64}));}
-                    if start.elapsed().as_millis()>=timeout as u128{return Err(Error::new("TASK_FAILED","操作超时，任务可能仍在后台执行，请稍后刷新查看"));}
+                    if start.elapsed().as_millis()>=timeout as u128{return Err(Error::new("TASK_TIMEOUT","操作超时，任务可能仍在后台执行，请稍后刷新查看"));}
                     tokio::time::sleep(std::time::Duration::from_millis(interval.min(timeout.saturating_sub(start.elapsed().as_millis() as u64)))).await;
                 }
             }
@@ -942,8 +989,10 @@ impl Core {
                     0,
                 )
                 .max(0);
-                let path_no_list: Vec<i64> = params["pathNos"]
-                    .as_array()
+                let only_selected =
+                    params["onlySelected"] == true || number(&params["selectMode"], -1) == 2;
+                let raw_path_nos = params["pathNos"].as_array();
+                let path_no_list: Vec<i64> = raw_path_nos
                     .into_iter()
                     .flatten()
                     .filter_map(|v| {
@@ -951,7 +1000,13 @@ impl Core {
                         if n >= 0 { Some(n) } else { None }
                     })
                     .collect();
-                let select_mode = if path_no_list.is_empty() { 0 } else { 2 };
+                if only_selected && path_no_list.is_empty() {
+                    return Err(Error::new("INVALID_ARG", "请先勾选要解压的文件或文件夹"));
+                }
+                if raw_path_nos.is_some_and(|a| !a.is_empty()) && path_no_list.is_empty() {
+                    return Err(Error::new("INVALID_ARG", "选中解压条目编号无效"));
+                }
+                let select_mode = if only_selected || !path_no_list.is_empty() { 2 } else { 0 };
                 // 官方 CONFLICT_MODE：1 = DEFAULT（遇重名报错 23008），2 = COVER（覆盖）
                 let conflict_mode = if number(&params["conflictMode"], 1) == 2 { 2 } else { 1 };
                 let env = self
@@ -971,7 +1026,7 @@ impl Core {
                         }),
                     )
                     .await?;
-                Ok(accepted(&env))
+                accepted_checked(&env)
             }
             "archive.queryTask" => {
                 let id = required(
@@ -998,10 +1053,13 @@ impl Core {
                         ],
                     )
                     .await?;
+                if list(&env).is_none() {
+                    return Err(Error::new("SERVER", "回收站响应缺少列表，请刷新重试"));
+                }
                 Ok(parse_recycle_page(&env, page, size))
             }
             "recycle.recover" => {
-                let record_list = ids(&params["recordIds"])?;
+                let record_list = unique_ids(&params["recordIds"])?;
                 let env = self
                     .post_in_session(
                         generation,
@@ -1021,7 +1079,7 @@ impl Core {
                 } else {
                     json!({
                         "select_mode": 2,
-                        "record_list": ids(&params["recordIds"])?,
+                        "record_list": unique_ids(&params["recordIds"])?,
                     })
                 };
                 let env = self
@@ -1302,5 +1360,41 @@ mod tests {
         }))
         .unwrap_err();
         assert_eq!(failed.code, "TASK_FAILED");
+    }
+
+    #[test]
+    fn size_known_archive_schema_and_unique_ids_match_contract() {
+        let missing_sz = file_item(&json!({"fid": "f0", "file_name": "mystery.bin", "dir": false}));
+        assert_eq!(missing_sz["size"], 0);
+        assert_eq!(missing_sz["sizeKnown"], false);
+
+        let zero_sz = file_item(&json!({"fid": "f1", "file_name": "empty.txt", "dir": false, "size": 0}));
+        assert_eq!(zero_sz["size"], 0);
+        assert_eq!(zero_sz["sizeKnown"], true);
+
+        let arch = parse_archive_preview(
+            &json!({
+                "metadata": {"_total": 120, "_count": 1, "_size": 50},
+                "data": {
+                    "finish": true,
+                    "total_file_count": 120,
+                    "file_list": [
+                        {"file_name": "docs", "dir": true, "path": "/docs", "path_no": 1}
+                    ]
+                }
+            }),
+            1,
+            50,
+        );
+        assert_eq!(arch["hasMore"], true);
+        assert_eq!(arch["total"], 120);
+        assert_eq!(arch["count"], 120);
+        assert_eq!(arch["list"][0]["dir"], true);
+        assert_eq!(arch["list"][0]["isFolder"], true);
+
+        assert_eq!(
+            unique_ids(&json!(["a", "b", "a", " ", "c"])).unwrap(),
+            vec!["a", "b", "c"]
+        );
     }
 }

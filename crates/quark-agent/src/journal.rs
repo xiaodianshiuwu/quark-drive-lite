@@ -133,13 +133,15 @@ impl Journal {
     pub fn open(dir: &Path) -> std::io::Result<Self> {
         std::fs::create_dir_all(dir)?;
         let path = dir.join("journal.jsonl");
-        // 恢复 seq：读最后一行
+        // 恢复 seq：同时扫描轮转备份 .jsonl.1 与当前 journal.jsonl，避免轮转后从 1 重计。
         let mut seq = 0u64;
-        if let Ok(f) = std::fs::File::open(&path) {
-            for line in BufReader::new(f).lines().map_while(Result::ok) {
-                if let Ok(v) = serde_json::from_str::<Value>(&line) {
-                    if let Some(s) = v.get("seq").and_then(|x| x.as_u64()) {
-                        seq = seq.max(s);
+        for candidate in [path.with_extension("jsonl.1"), path.clone()] {
+            if let Ok(f) = std::fs::File::open(&candidate) {
+                for line in BufReader::new(f).lines().map_while(Result::ok) {
+                    if let Ok(v) = serde_json::from_str::<Value>(&line) {
+                        if let Some(s) = v.get("seq").and_then(|x| x.as_u64()) {
+                            seq = seq.max(s);
+                        }
                     }
                 }
             }
@@ -176,7 +178,14 @@ impl Journal {
             detail: sanitize(detail),
         };
         Self::rotate_if_needed(&inner.path);
-        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&inner.path) {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.create(true).append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        if let Ok(mut f) = opts.open(&inner.path) {
             let line = entry.to_json().to_string();
             let _ = writeln!(f, "{line}");
         }
@@ -185,6 +194,11 @@ impl Journal {
 
     /// 读取最近 limit 条（按 seq 升序返回）。
     pub fn list(&self, limit: usize, tool_filter: Option<&str>) -> Vec<Value> {
+        self.list_since(limit, tool_filter, None)
+    }
+
+    /// 读取最近 limit 条（可按 `since_ms` 过滤，按 seq 升序返回）。
+    pub fn list_since(&self, limit: usize, tool_filter: Option<&str>, since_ms: Option<i64>) -> Vec<Value> {
         let inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut out: Vec<Value> = Vec::new();
         for older in [inner.path.with_extension("jsonl.1"), inner.path.clone()] {
@@ -193,6 +207,11 @@ impl Journal {
                     if let Ok(v) = serde_json::from_str::<Value>(&line) {
                         if let Some(tf) = tool_filter {
                             if v.get("tool").and_then(|x| x.as_str()) != Some(tf) {
+                                continue;
+                            }
+                        }
+                        if let Some(since) = since_ms {
+                            if v.get("ts").and_then(|x| x.as_i64()).unwrap_or(0) < since {
                                 continue;
                             }
                         }

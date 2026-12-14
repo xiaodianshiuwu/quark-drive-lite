@@ -100,11 +100,27 @@ impl ProfileLocation {
     }
 
     /// The old profile's instance lock is held for the complete copy and switch.
+    pub fn has_pending(&self) -> bool {
+        self.pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some()
+    }
+
+    pub fn defer_pending(&self, reason: &str) {
+        *self
+            .warning
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(reason.to_string());
+    }
+
     pub fn apply_pending(&mut self, active_lock: File) -> File {
         let pending = self.pending.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
         let Some(target) = pending else {
             return active_lock;
         };
+        #[cfg(windows)]
+        cleanup_incomplete_windows_target(&target);
         match self.copy_and_apply(&target) {
             Ok(target_lock) => {
                 self.active = target;
@@ -121,29 +137,58 @@ impl ProfileLocation {
     fn copy_and_apply(&self, requested: &Path) -> Result<File> {
         let target = self.validate_target(requested)?;
         let target_lock = self.copy_profile(&target)?;
-        self.save(&target, None)?;
+        if let Err(e) = self.save(&target, None) {
+            drop(target_lock);
+            #[cfg(windows)]
+            cleanup_target_after_abort(&target);
+            return Err(e);
+        }
         Ok(target_lock)
     }
 
     #[cfg(not(windows))]
     fn copy_profile(&self, target: &Path) -> Result<File> {
+        use std::os::unix::fs::PermissionsExt;
         let parent = target.parent().ok_or_else(|| error("请选择普通资料目录"))?;
-        let stage = tempfile::Builder::new()
+        let mut builder = tempfile::Builder::new();
+        builder
             .prefix(".qdl-profile-copy-")
-            .tempdir_in(parent)
-            .map_err(io_error)?;
+            .permissions(fs::Permissions::from_mode(0o700));
+        let stage = builder.tempdir_in(parent).map_err(io_error)?;
+        fs::set_permissions(stage.path(), fs::Permissions::from_mode(0o700)).map_err(io_error)?;
         copy_tree(&self.active, stage.path(), true)?;
         // remove_dir succeeds only if the selected destination remains empty.
         fs::remove_dir(target).map_err(io_error)?;
         fs::rename(stage.path(), target).map_err(io_error)?;
+        let _ = stage.keep();
+        let _ = fs::set_permissions(target, fs::Permissions::from_mode(0o700));
         lock(&target.join(APP_LOCK))
     }
 
     #[cfg(windows)]
     fn copy_profile(&self, target: &Path) -> Result<File> {
-        // Preserve the selected folder's Windows ACL and let new entries inherit it.
-        let target_lock = lock(&target.join(APP_LOCK))?;
-        copy_tree(&self.active, target, true)?;
+        // Stage inside target so Windows ACL inheritance applies, while leaving target top-level retryable on failure (X03).
+        let sentinel = target.join(WINDOWS_MIGRATION_SENTINEL);
+        fs::write(&sentinel, b"migrating").map_err(io_error)?;
+        let target_lock = match lock(&target.join(APP_LOCK)) {
+            Ok(f) => f,
+            Err(e) => {
+                let _ = fs::remove_file(&sentinel);
+                return Err(e);
+            }
+        };
+        let stage_dir = target.join(format!(".qdl-profile-stage-{}", uuid::Uuid::new_v4()));
+        if let Err(e) = fs::create_dir(&stage_dir)
+            .map_err(io_error)
+            .and_then(|_| copy_tree(&self.active, &stage_dir, true))
+            .and_then(|_| move_stage_entries_into(&stage_dir, target))
+        {
+            drop(target_lock);
+            cleanup_target_after_abort(target);
+            return Err(e);
+        }
+        let _ = fs::remove_dir_all(&stage_dir);
+        let _ = fs::remove_file(&sentinel);
         Ok(target_lock)
     }
 
@@ -221,10 +266,13 @@ fn copy_tree(source: &Path, target: &Path, root: bool) -> Result<()> {
     for entry in fs::read_dir(source).map_err(io_error)? {
         let entry = entry.map_err(io_error)?;
         let name = entry.file_name();
+        let name_str = name.to_string_lossy();
         if root
-            && [APP_LOCK, LOCATOR, SELECTOR_LOCK]
+            && ([APP_LOCK, LOCATOR, SELECTOR_LOCK, "update-result.txt"]
                 .iter()
                 .any(|item| &name == item)
+                || name_str.starts_with("qdl-package-")
+                || name_str.starts_with("qdl-update-"))
         {
             continue;
         }
@@ -242,6 +290,11 @@ fn copy_tree(source: &Path, target: &Path, root: bool) -> Result<()> {
         let destination = target.join(&name);
         if meta.is_dir() {
             fs::create_dir(&destination).map_err(io_error)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&destination, fs::Permissions::from_mode(0o700)).map_err(io_error)?;
+            }
             copy_tree(&entry.path(), &destination, false)?;
         } else if meta.is_file() {
             if source.file_name().is_some_and(|name| name == "agent") && name == "bridge.json" {
@@ -275,6 +328,41 @@ fn copy_file(source: &Path, destination: &Path) -> Result<()> {
     std::io::copy(&mut input, &mut output).map_err(io_error)?;
     output.sync_all().map_err(io_error)?;
     Ok(())
+}
+
+#[cfg(windows)]
+const WINDOWS_MIGRATION_SENTINEL: &str = ".qdl-migration-incomplete";
+
+#[cfg(windows)]
+fn move_stage_entries_into(stage: &Path, target: &Path) -> Result<()> {
+    for entry in fs::read_dir(stage).map_err(io_error)? {
+        let entry = entry.map_err(io_error)?;
+        fs::rename(entry.path(), target.join(entry.file_name())).map_err(io_error)?;
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn cleanup_target_after_abort(target: &Path) {
+    let sentinel = target.join(WINDOWS_MIGRATION_SENTINEL);
+    if !sentinel.exists() {
+        return;
+    }
+    if let Ok(entries) = fs::read_dir(target) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            let _ = if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                fs::remove_dir_all(p)
+            } else {
+                fs::remove_file(p)
+            };
+        }
+    }
+}
+
+#[cfg(windows)]
+fn cleanup_incomplete_windows_target(target: &Path) {
+    cleanup_target_after_abort(target);
 }
 
 fn error(message: &str) -> Error {

@@ -75,4 +75,6 @@ cargo build --locked --release -p quark-web
 ./target/release/quark-web
 ```
 
+> ⚠️ **公开源码构建提示**：直接从公开仓库执行上述命令会编入公开传输空桩（`engineKind: "public-stub"`），上传与下载请求将返回 `ENGINE_UNAVAILABLE`（不影响登录、浏览、外链解析与保存到网盘、AI 实验室等能力）；如需完整高速/快传引擎，请直接下载 GitHub Releases 官方预编译包 `QuarkDriveLite-<ver>-Linux-<arch>-Web.tar.gz`，或联系作者申请专有引擎源码访问。
+
 另一台设备可使用 `ssh -N -L 8787:127.0.0.1:8787 user@linux-host`，打开 `http://127.0.0.1:8787/`，输入服务启动时列出的 `web-access.key` 文件中的密钥。登录夸克后，浏览器选择或拖拽文件可以上传。下载完成后可从传输列表把文件保存到当前浏览器。升级 Web 服务时替换程序文件并重启，保留资料目录。

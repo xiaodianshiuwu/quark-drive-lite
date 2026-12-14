@@ -334,17 +334,28 @@ impl AgentConfigManager {
             ("localWriteRoots", &mut cur.local_write_roots),
         ] {
             if let Some(v) = patch.get(key) {
-                target.clear();
-                if let Some(arr) = v.as_array() {
-                    for item in arr {
-                        if let Some(s) = item.as_str() {
-                            let p = PathBuf::from(s.trim());
-                            if !p.as_os_str().is_empty() && p.is_absolute() && !target.contains(&p) {
-                                target.push(p);
-                            }
-                        }
+                let arr = v.as_array().ok_or_else(|| {
+                    AgentToolError::new(AgentError::InvalidArg, format!("{key} 必须是目录数组"))
+                })?;
+                let mut next_roots: Vec<PathBuf> = Vec::new();
+                for item in arr {
+                    let s = item.as_str().ok_or_else(|| {
+                        AgentToolError::new(AgentError::InvalidArg, format!("{key} 中的路径必须是字符串"))
+                    })?;
+                    let trimmed = s.trim();
+                    let p = PathBuf::from(trimmed);
+                    let has_parent_dir = p.components().any(|c| matches!(c, std::path::Component::ParentDir));
+                    if trimmed.is_empty() || trimmed.contains('\0') || !p.is_absolute() || has_parent_dir {
+                        return Err(AgentToolError::new(
+                            AgentError::InvalidArg,
+                            format!("本地授权目录必须是绝对路径且不能包含 ..：{trimmed}"),
+                        ));
+                    }
+                    if !next_roots.contains(&p) {
+                        next_roots.push(p);
                     }
                 }
+                *target = next_roots;
             }
         }
         if cur.enabled && cur.token.is_empty() {
@@ -386,8 +397,11 @@ impl AgentConfigManager {
         if cur.created_at == 0 {
             cur.created_at = cur.updated_at;
         }
-        self.write_bridge_file(&cur)?;
         self.save(&cur)?;
+        if let Err(e) = self.write_bridge_file(&cur) {
+            self.remove_bridge_file();
+            return Err(e);
+        }
         let endpoint = cur.endpoint.clone();
         Ok((cur, endpoint))
     }

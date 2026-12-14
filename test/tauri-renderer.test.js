@@ -269,6 +269,8 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
             fixture.account={loggedIn:true,expired:false,nickname:'Fixture',userId:'fixture-user'};window.__fixtureEmit('qk:auth-changed',fixture.account);return snapshot(fixture.account);
           case 'auth.qrStart':
             return {token:'qr-tok-1',requestId:'qr-req-1',qrUrl:'https://su.quark.cn/4_test',qrSvg:'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 21 21"><rect width="21" height="21" fill="#fff"/></svg>',expiresInSec:180};
+          case 'auth.qrCancel':
+            return { canceled: true };
           case 'auth.qrPoll': {
             const st = fixture.qrPollStatus || 'ok';
             if (st === 'ok') {
@@ -1848,6 +1850,8 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
     `);
     await until('document.querySelectorAll(".tchannel-fast").length === 1 && document.querySelectorAll(".tchannel-fallback").length === 1 && document.querySelectorAll(".tchannel-standard").length === 1', 'channel pills rendered');
     assert.equal(await evaluate('document.getElementById("transfer-fast-banner").hidden'), false, 'fast transfer banner visible in fast mode');
+    const fbTitle = await evaluate('document.querySelector(".tchannel-fallback").title');
+    assert.ok(fbTitle.includes('回退普通通道') && fbTitle.includes('快传节点限流'), 'B05 fallback pill exposes friendly fallback reason tooltip: ' + fbTitle);
 
     // Switch to standard via banner button
     await evaluate('__fixtureCalls.length = 0;');
@@ -1855,14 +1859,24 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
     await until('__fixtureCalls.some(c => c.method === "settings.set" && c.params && c.params.downloadChannel === "standard")', 'settings.set called for standard switch');
     assert.equal(await evaluate('document.getElementById("set-down-channel").value'), 'standard');
 
-    // 3) Offline SVG QR login modal from #btn-qr-login-2
+    // 3) Offline SVG QR login modal from #btn-qr-login-2 (B12 + B02 cancel + B03 ok/fastCredReady)
     await evaluate(`
       __fixtureCalls.length = 0;
-      __fixture.qrPollStatus = 'ok';
+      __fixture.qrPollStatus = 'waiting';
       QKUI.setView('settings');
     `);
     await click('#btn-qr-login-2');
     await until('__fixtureCalls.some(c => c.method === "auth.qrStart")', 'auth.qrStart invoked');
+    await until('!!document.querySelector(".dlg-qr .qr-modal-box img[src^=\\"data:image/svg+xml\\"]")', 'B12 offline SVG rendered in .dlg-qr .qr-modal-box while waiting');
+    // Closing while waiting invokes auth.qrCancel (B02)
+    await click('.dlg-qr .dlg-foot .btn-ghost');
+    await until('!document.querySelector(".dlg-qr") && __fixtureCalls.some(c => c.method === "auth.qrCancel")', 'B02 closing QR modal cancels polling token');
+
+    // Re-open, inspect waiting SVG, then transition to ok and check fastCredReady (B03)
+    await evaluate('__fixtureCalls.length = 0; __fixture.qrPollStatus = "waiting";');
+    await click('#btn-qr-login-2');
+    await until('!!document.querySelector(".dlg-qr .qr-modal-box img[src^=\\"data:image/svg+xml\\"]")', 'QR SVG ready before ok transition');
+    await evaluate('__fixture.qrPollStatus = "ok";');
     await until('__fixtureCalls.some(c => c.method === "auth.qrPoll")', 'auth.qrPoll invoked');
     await until('QKUI.state.account && QKUI.state.account.fastCredReady === true && !document.querySelector(".dlg-qr")', 'QR login confirmed, updated fastCredReady, and closed modal');
 
@@ -1896,5 +1910,21 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
     assert.ok(betaTel.appMetrics.qrLoginOk >= 1);
     assert.ok(betaTel.appMetrics.couponChecks >= 1);
     assert.ok(betaTel.appMetrics.couponConsumes >= 1);
+
+    // 6) R01: Recalled beta rollback banner renders rollback CTA cleanly
+    await evaluate(`
+      __fixture.hubLatest = Object.assign({}, __fixture.hubLatest, {
+        hasUpdate: false,
+        recalled: true,
+        recommendedAction: 'rollback',
+        rollbackToVersion: '1.4.1',
+        latestVersion: '1.4.1',
+        notice: '当前 Beta 版本已撤回，建议回退至 v1.4.1 稳定版'
+      });
+    `);
+    await click('#btn-hub-check');
+    await until('!!document.querySelector("[data-banner=\\"hub-update\\"]")', 'R01 recalled beta rollback banner shown');
+    const rollbackText = await evaluate('document.querySelector("[data-banner=\\"hub-update\\"]").textContent');
+    assert.ok(rollbackText.includes('撤回') || rollbackText.includes('1.4.1'), 'rollback banner mentions recall/1.4.1: ' + rollbackText);
   });
 });

@@ -188,6 +188,10 @@ impl HubClient {
             .unwrap_or_default()
     }
 
+    pub fn feedback_log_preview(&self, _active_transfers: Option<&[Value]>) -> Vec<DiagEntry> {
+        self.log_preview()
+    }
+
     pub fn config_info(&self, app_version: &str) -> Value {
         json!({
             "available": false,
@@ -251,7 +255,11 @@ impl HubClient {
     }
 
     pub async fn list_feedback(&self) -> Result<Value> {
-        Ok(json!({ "ok": true, "items": [] }))
+        self.list_feedback_paged(Value::Null).await
+    }
+
+    pub async fn list_feedback_paged(&self, _input: Value) -> Result<Value> {
+        Ok(json!({ "ok": true, "items": [], "total": 0, "hasMore": false, "nextCursor": null }))
     }
 
     pub async fn reply_feedback(&self, _input: Value) -> Result<Value> {

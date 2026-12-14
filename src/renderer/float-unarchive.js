@@ -18,16 +18,17 @@
   function render(info) {
     if (!info || typeof info !== 'object') info = {};
     var state = info.state || 'idle';
-    dot.className = 'dot' + (state === 'done' ? ' done' : (state === 'error' ? ' error' : ''));
+    var terminalBg = state === 'timeout' || state === 'background';
+    dot.className = 'dot' + (state === 'done' ? ' done' : (state === 'error' ? ' error' : (terminalBg ? ' done' : '')));
     barEl.className = 'bar' + (state === 'done' ? ' done' : (state === 'error' ? ' error' : ''));
     nameEl.textContent = info.name || '云解压任务';
-    stageEl.textContent = info.stage || (state === 'idle' ? '等待解压任务' : '正在云端解压…');
+    stageEl.textContent = info.stage || (state === 'idle' ? '等待解压任务' : (terminalBg ? '云端后台执行中' : '正在云端解压…'));
     var pct = Math.max(0, Math.min(100, Number(info.pct) || 0));
     pctEl.textContent = state === 'idle' ? '—' : (pct + '%');
     fillEl.style.width = (state === 'idle' ? 0 : pct) + '%';
-    hintEl.textContent = info.hint || (state === 'idle' ? '' : '云端执行中，不占用本地带宽');
+    hintEl.textContent = info.hint || (state === 'idle' ? '' : (terminalBg ? '云端仍在后台解压，请前往目标目录确认' : '云端执行中，不占用本地带宽'));
     targetFid = info.targetFid ? String(info.targetFid) : '';
-    openBtn.hidden = !(state === 'done' && targetFid);
+    openBtn.hidden = !((state === 'done' || terminalBg) && targetFid);
   }
 
   function applyTheme(theme) {

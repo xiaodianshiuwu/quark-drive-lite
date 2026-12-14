@@ -110,17 +110,21 @@ fn cookie_header_matching(doc: &Value, request_host: &str, request_path: &str) -
 }
 pub(crate) fn earliest_critical_cookie_expiry_ms(doc: &Value) -> Option<i64> {
     let now = now_ms();
-    doc["cookies"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|c| {
-            let name = c["name"].as_str().unwrap_or("");
-            matches!(name, "__pus" | "__kp" | "__kps" | "__uid" | "__puus")
-        })
-        .filter_map(|c| c["expires"].as_i64())
-        .filter(|&exp| exp > now)
-        .min()
+    let mut earliest: Option<i64> = None;
+    for c in doc["cookies"].as_array().into_iter().flatten() {
+        let name = c["name"].as_str().unwrap_or("");
+        if !matches!(name, "__pus" | "__kp" | "__kps" | "__uid" | "__puus") {
+            continue;
+        }
+        let Some(exp) = c["expires"].as_i64() else {
+            continue;
+        };
+        if exp <= now {
+            return Some(exp);
+        }
+        earliest = Some(earliest.map_or(exp, |cur| cur.min(exp)));
+    }
+    earliest
 }
 
 pub(crate) fn aux_creds_present(doc: &Value) -> bool {
@@ -321,6 +325,17 @@ pub(crate) fn normalize_external(value: Value) -> Result<Value> {
     Ok(Value::Array(out))
 }
 pub(crate) fn merge_set_cookie(doc: &mut Value, headers: &[String], response_path: &str) -> bool {
+    merge_set_cookie_for_host(doc, headers, "drive-pc.quark.cn", response_path, false)
+}
+
+pub(crate) fn merge_set_cookie_for_host(
+    doc: &mut Value,
+    headers: &[String],
+    origin_host: &str,
+    response_path: &str,
+    widen_domainless_auth: bool,
+) -> bool {
+    let origin = origin_host.trim().trim_start_matches('.').to_ascii_lowercase();
     let original = doc["cookies"].clone();
     let mut cookies = doc["cookies"].as_array().cloned().unwrap_or_default();
     let now = now_ms();
@@ -331,15 +346,40 @@ pub(crate) fn merge_set_cookie(doc: &mut Value, headers: &[String], response_pat
         if !cookie_valid(parsed.name(), parsed.value()) {
             continue;
         }
-        let domain = parsed
+        let explicit_domain = parsed
             .domain()
-            .unwrap_or("drive-pc.quark.cn")
-            .trim_start_matches('.')
-            .to_ascii_lowercase();
-        // A response from drive-pc.quark.cn cannot set arbitrary sibling hosts.
-        if domain != "quark.cn" && domain != "drive-pc.quark.cn" {
-            continue;
-        }
+            .map(|d| d.trim_start_matches('.').to_ascii_lowercase())
+            .filter(|d| !d.is_empty());
+        let is_critical_auth = matches!(
+            parsed.name(),
+            "__pus" | "__puus" | "__kp" | "__kps" | "__uid"
+        );
+        let (domain, host_only) = match explicit_domain {
+            Some(dom) => {
+                if !trusted_domain(&dom) {
+                    continue;
+                }
+                let origin_matches_domain = origin == dom
+                    || origin
+                        .strip_suffix(&dom)
+                        .is_some_and(|prefix| prefix.ends_with('.'));
+                if !origin_matches_domain {
+                    continue;
+                }
+                (dom, false)
+            }
+            None if widen_domainless_auth && is_critical_auth && trusted_domain(&origin) => {
+                // Quark's /account/info?lw=scan sometimes sets auth cookies without Domain=;
+                // widen critical Quark auth cookies across *.quark.cn so drive-pc.quark.cn receives them.
+                ("quark.cn".to_owned(), false)
+            }
+            None => {
+                if !trusted_domain(&origin) {
+                    continue;
+                }
+                (origin.clone(), true)
+            }
+        };
         let expires = if let Some(age) = parsed.max_age() {
             Some(now.saturating_add(age.whole_seconds().saturating_mul(1000)))
         } else {
@@ -356,7 +396,7 @@ pub(crate) fn merge_set_cookie(doc: &mut Value, headers: &[String], response_pat
                     .map(|(prefix, _)| if prefix.is_empty() { "/" } else { prefix })
                     .unwrap_or("/")
             });
-        let record = json!({"name":parsed.name(),"value":parsed.value(),"domain":domain,"path":path,"expires":expires,"hostOnly":parsed.domain().is_none(),"httpOnly":parsed.http_only().unwrap_or(false),"secure":parsed.secure().unwrap_or(false),"sameSite":parsed.same_site().map(|s|s.to_string())});
+        let record = json!({"name":parsed.name(),"value":parsed.value(),"domain":domain,"path":path,"expires":expires,"hostOnly":host_only,"httpOnly":parsed.http_only().unwrap_or(false),"secure":parsed.secure().unwrap_or(false),"sameSite":parsed.same_site().map(|s|s.to_string())});
         let old = cookies.iter().position(|c| cookie_identity(c, &record));
         if expires.is_some_and(|v| v <= now) {
             if let Some(index) = old {
@@ -372,7 +412,7 @@ pub(crate) fn merge_set_cookie(doc: &mut Value, headers: &[String], response_pat
                 && prev["secure"] == record["secure"]
                 && prev["sameSite"] == record["sameSite"]
                 && match (prev["expires"].as_i64(), record["expires"].as_i64()) {
-                    (Some(a), Some(b)) => (b - a).abs() < 300_000,
+                    (Some(a), Some(b)) => b.abs_diff(a) < 300_000,
                     (None, None) => true,
                     _ => false,
                 };
@@ -450,7 +490,7 @@ pub(crate) fn merge_settings(mut base: Value, patch: Value) -> Value {
             })
             .filter(|v| v.is_finite())
         {
-            base[key] = json!((value.floor() as i64).max(1));
+            base[key] = json!((value.floor().clamp(1.0, 1_000_000.0) as i64).max(1));
         }
     }
     if let Some(strategy) = p

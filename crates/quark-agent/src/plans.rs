@@ -269,6 +269,45 @@ impl PlanStore {
         Ok(plan.snapshot())
     }
 
+    /// 分页读取计划快照（A02：大整理计划按 offset/limit 分片读取条目，始终保留完整元信息）。
+    pub fn get_paged(&self, plan_id: &str, offset: usize, limit: usize) -> Result<Value, AgentToolError> {
+        let mut inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let now = Self::now();
+        let plan = inner
+            .map
+            .get_mut(plan_id)
+            .ok_or_else(|| AgentToolError::new(AgentError::NotFound, "未找到该计划").with_hint("请重新生成计划"))?;
+        if plan.status == "pending" && plan.expires_at <= now {
+            plan.status = "expired".into();
+        }
+        let total = plan.entries.len();
+        let capped_limit = limit.clamp(1, 200);
+        let start = offset.min(total);
+        let end = start.saturating_add(capped_limit).min(total);
+        let page_entries: Vec<Value> = plan.entries[start..end].iter().map(|e| e.to_json()).collect();
+        let mut out = json!({
+            "plan_id": plan.plan_id,
+            "revision": plan.revision,
+            "content_hash": plan.hash,
+            "type": plan.kind,
+            "root_fid": plan.root_fid,
+            "notes": plan.notes,
+            "status": plan.status,
+            "created_at": plan.created_at,
+            "expires_at": plan.expires_at,
+            "summary": plan.summary,
+            "entries": page_entries,
+            "entries_total": total,
+            "entries_offset": start,
+            "entries_limit": capped_limit,
+            "entries_has_more": end < total,
+        });
+        if let Some(r) = &plan.result {
+            out["result"] = r.clone();
+        }
+        Ok(out)
+    }
+
     /// 授权绑定核心：八步校验全部通过才返回内部计划引用的副本（调用方不得改写 entries）。
     pub fn assert_executable(
         &self,

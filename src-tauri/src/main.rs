@@ -37,6 +37,8 @@ struct State {
     /// L2 前端签名热更新状态与看门狗确认标记。
     hot_ui_confirmed: Arc<AtomicBool>,
     hot_ui_active: Arc<AtomicBool>,
+    hot_ui_generation: Arc<AtomicU64>,
+    shutting_down: Arc<AtomicBool>,
     login: Arc<AtomicBool>,
     logging_out: Arc<AtomicBool>,
     login_generation: Arc<AtomicU64>,
@@ -67,18 +69,77 @@ fn builtin_ui_entry_url() -> tauri::Url {
     tauri::Url::parse(raw).expect("valid builtin url")
 }
 
+fn ui_url_for_page(page: &str, hot_active: bool) -> tauri::WebviewUrl {
+    if hot_active {
+        #[cfg(target_os = "windows")]
+        let raw = format!("http://qdl-ui.localhost/{page}");
+        #[cfg(not(target_os = "windows"))]
+        let raw = format!("qdl-ui://localhost/{page}");
+        tauri::WebviewUrl::External(tauri::Url::parse(&raw).expect("valid hot-ui page url"))
+    } else {
+        tauri::WebviewUrl::App(page.into())
+    }
+}
+
+fn floating_page_for_label(label: &str) -> Option<&'static str> {
+    match label {
+        "float-ball" => Some("float-ball.html"),
+        "float-unarchive" => Some("float-unarchive.html"),
+        _ => None,
+    }
+}
+
+fn floating_uses_hot_ui(app: &tauri::AppHandle, page: &str, hot_active: bool) -> bool {
+    hot_active
+        && app
+            .try_state::<State>()
+            .is_some_and(|st| quark_core::hot_ui::read_verified_asset(&st.core.profile_dir(), page).is_some())
+}
+
+fn sync_floating_windows_ui_origin(app: &tauri::AppHandle, hot_active: bool) {
+    for label in ["float-ball", "float-unarchive"] {
+        let Some(page) = floating_page_for_label(label) else {
+            continue;
+        };
+        let Some(win) = app.get_webview_window(label) else {
+            continue;
+        };
+        let use_hot = floating_uses_hot_ui(app, page, hot_active);
+        let url_str = if use_hot {
+            #[cfg(target_os = "windows")]
+            { format!("http://qdl-ui.localhost/{page}") }
+            #[cfg(not(target_os = "windows"))]
+            { format!("qdl-ui://localhost/{page}") }
+        } else {
+            #[cfg(target_os = "windows")]
+            { format!("http://tauri.localhost/{page}") }
+            #[cfg(not(target_os = "windows"))]
+            { format!("tauri://localhost/{page}") }
+        };
+        if let Ok(url) = tauri::Url::parse(&url_str) {
+            let _ = win.navigate(url);
+        }
+    }
+}
+
 fn arm_hot_ui_watchdog(
+    app: tauri::AppHandle,
     window: tauri::WebviewWindow,
     profile: PathBuf,
     confirmed: Arc<AtomicBool>,
     active: Arc<AtomicBool>,
+    generation: Arc<AtomicU64>,
     hub: HubClient,
 ) {
+    let expected_gen = generation.fetch_add(1, Ordering::SeqCst) + 1;
     confirmed.store(false, Ordering::SeqCst);
     active.store(true, Ordering::SeqCst);
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(Duration::from_secs(8)).await;
-        if active.load(Ordering::SeqCst) && !confirmed.load(Ordering::SeqCst) {
+        if generation.load(Ordering::SeqCst) == expected_gen
+            && active.load(Ordering::SeqCst)
+            && !confirmed.load(Ordering::SeqCst)
+        {
             quark_core::hot_ui::rollback(&profile, env!("CARGO_PKG_VERSION"), true);
             active.store(false, Ordering::SeqCst);
             hub.record_event(
@@ -88,6 +149,7 @@ fn arm_hot_ui_watchdog(
                 "hot UI boot watchdog timed out; rolled back to built-in UI",
             );
             let _ = window.navigate(builtin_ui_entry_url());
+            sync_floating_windows_ui_origin(&app, false);
         }
     });
 }
@@ -161,10 +223,13 @@ fn sync_floating_window(app: &tauri::AppHandle, label: &str, enabled: bool) {
         ),
         _ => return,
     };
+    let use_hot = app
+        .try_state::<State>()
+        .is_some_and(|st| floating_uses_hot_ui(app, page, st.hot_ui_active.load(Ordering::SeqCst)));
     if let Ok(win) = tauri::WebviewWindowBuilder::new(
         app,
         label,
-        tauri::WebviewUrl::App(page.into()),
+        ui_url_for_page(page, use_hot),
     )
     .title(title)
     .inner_size(width, height)
@@ -178,6 +243,9 @@ fn sync_floating_window(app: &tauri::AppHandle, label: &str, enabled: bool) {
         win.on_window_event(move |event| {
             if let tauri::WindowEvent::CloseRequested { .. } = event {
                 if let Some(st) = close_app.try_state::<State>() {
+                    if st.shutting_down.load(Ordering::SeqCst) {
+                        return;
+                    }
                     if st
                         .core
                         .settings()
@@ -212,23 +280,49 @@ async fn qk_call(
     result
 }
 
-#[cfg(target_os = "macos")]
-fn read_clipboard_text_native() -> String {
+#[cfg(unix)]
+fn read_clipboard_command(bin: &str, args: &[&str]) -> Option<String> {
     use std::io::Read;
     use std::process::{Command, Stdio};
-    let Ok(mut child) = Command::new("/usr/bin/pbpaste")
+    let mut child = Command::new(bin)
+        .args(args)
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-    else {
-        return String::new();
-    };
-    let mut buf = Vec::new();
-    if let Some(stdout) = child.stdout.take() {
-        let _ = stdout.take(16 * 1024).read_to_end(&mut buf);
+        .ok()?;
+    let deadline = std::time::Instant::now() + Duration::from_millis(500);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    return None;
+                }
+                let mut buf = Vec::new();
+                if let Some(stdout) = child.stdout.take() {
+                    let _ = stdout.take(16 * 1024).read_to_end(&mut buf);
+                }
+                return Some(String::from_utf8_lossy(&buf).chars().take(4096).collect());
+            }
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
     }
-    let _ = child.wait();
-    String::from_utf8_lossy(&buf).chars().take(4096).collect()
+}
+
+#[cfg(target_os = "macos")]
+fn read_clipboard_text_native() -> String {
+    read_clipboard_command("/usr/bin/pbpaste", &[]).unwrap_or_default()
 }
 
 #[cfg(target_os = "windows")]
@@ -240,6 +334,7 @@ fn read_clipboard_text_native() -> String {
         fn CloseClipboard() -> i32;
         fn GetClipboardData(format: u32) -> *mut std::ffi::c_void;
         fn GlobalLock(hmem: *mut std::ffi::c_void) -> *const u16;
+        fn GlobalSize(hmem: *mut std::ffi::c_void) -> usize;
         fn GlobalUnlock(hmem: *mut std::ffi::c_void) -> i32;
     }
     struct ClipboardGuard;
@@ -259,12 +354,17 @@ fn read_clipboard_text_native() -> String {
         if handle.is_null() {
             return String::new();
         }
+        let byte_size = GlobalSize(handle);
+        let max_len = (byte_size / std::mem::size_of::<u16>()).min(MAX_WCHARS);
+        if max_len == 0 {
+            return String::new();
+        }
         let ptr = GlobalLock(handle);
         if ptr.is_null() {
             return String::new();
         }
         let mut len = 0usize;
-        while len < MAX_WCHARS && *ptr.add(len) != 0 {
+        while len < max_len && *ptr.add(len) != 0 {
             len += 1;
         }
         let slice = std::slice::from_raw_parts(ptr, len);
@@ -276,31 +376,13 @@ fn read_clipboard_text_native() -> String {
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
 fn read_clipboard_text_native() -> String {
-    use std::io::Read;
-    use std::process::{Command, Stdio};
-    let try_cmd = |bin: &str, args: &[&str]| -> Option<String> {
-        let mut child = Command::new(bin)
-            .args(args)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .ok()?;
-        let mut buf = Vec::new();
-        if let Some(stdout) = child.stdout.take() {
-            let _ = stdout.take(16 * 1024).read_to_end(&mut buf);
-        }
-        let status = child.wait().ok()?;
-        status
-            .success()
-            .then(|| String::from_utf8_lossy(&buf).chars().take(4096).collect())
-    };
     if std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty()) {
-        if let Some(text) = try_cmd("wl-paste", &["--no-newline", "--type", "text/plain"]) {
+        if let Some(text) = read_clipboard_command("wl-paste", &["--no-newline", "--type", "text/plain"]) {
             return text;
         }
     }
-    try_cmd("xclip", &["-o", "-selection", "clipboard"])
-        .or_else(|| try_cmd("xsel", &["-ob"]))
+    read_clipboard_command("xclip", &["-o", "-selection", "clipboard"])
+        .or_else(|| read_clipboard_command("xsel", &["-ob"]))
         .unwrap_or_default()
 }
 
@@ -482,10 +564,21 @@ async fn qk_call_inner(
                 let asset_key = params["assetKey"].as_str();
                 let mut managed_package = state.managed_update_package.lock().await;
                 let cache = if params["managed"].as_bool() == Some(true) {
-                    Some(tempfile::Builder::new()
-                        .prefix("qdl-package-")
-                        .tempdir_in(state.core.profile_dir())
-                        .map_err(shell_error)?)
+                    let mut builder = tempfile::Builder::new();
+                    builder.prefix("qdl-package-");
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        builder.permissions(std::fs::Permissions::from_mode(0o700));
+                    }
+                    let dir = builder.tempdir_in(state.core.profile_dir()).map_err(shell_error)?;
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))
+                            .map_err(shell_error)?;
+                    }
+                    Some(dir)
                 } else {
                     None
                 };
@@ -549,19 +642,24 @@ async fn qk_call_inner(
                 let profile = state.core.profile_dir();
                 if let Some(active_ver) = quark_core::hot_ui::prepare_boot(&profile, ver) {
                     arm_hot_ui_watchdog(
+                        app.clone(),
                         window.clone(),
                         profile,
                         state.hot_ui_confirmed.clone(),
                         state.hot_ui_active.clone(),
+                        state.hot_ui_generation.clone(),
                         state.hub.clone(),
                     );
                     window.navigate(hot_ui_entry_url()).map_err(shell_error)?;
+                    sync_floating_windows_ui_origin(app, true);
                     Ok(json!({ "ok": true, "mode": "hot-ui", "version": active_ver }))
                 } else {
+                    state.hot_ui_generation.fetch_add(1, Ordering::SeqCst);
                     state.hot_ui_active.store(false, Ordering::SeqCst);
                     window
                         .navigate(builtin_ui_entry_url())
                         .map_err(shell_error)?;
+                    sync_floating_windows_ui_origin(app, false);
                     Ok(json!({ "ok": true, "mode": "builtin", "version": ver }))
                 }
             }
@@ -573,6 +671,7 @@ async fn qk_call_inner(
                         record_update_phase(&state.hub, "restart_ready", None);
                     }
                 }
+                state.hot_ui_generation.fetch_add(1, Ordering::SeqCst);
                 state.hot_ui_confirmed.store(true, Ordering::SeqCst);
                 let st = quark_core::hot_ui::mark_boot_ready(&state.core.profile_dir(), ver);
                 Ok(json!({
@@ -584,10 +683,12 @@ async fn qk_call_inner(
             "hub.rollbackUi" => {
                 let blacklist = params["blacklist"].as_bool().unwrap_or(false);
                 quark_core::hot_ui::rollback(&state.core.profile_dir(), ver, blacklist);
+                state.hot_ui_generation.fetch_add(1, Ordering::SeqCst);
                 state.hot_ui_active.store(false, Ordering::SeqCst);
                 window
                     .navigate(builtin_ui_entry_url())
                     .map_err(shell_error)?;
+                sync_floating_windows_ui_origin(app, false);
                 Ok(json!({ "ok": true, "rolledBack": true }))
             }
             "hub.sendTelemetry" => state.hub.send_telemetry(ver, params).await,
@@ -596,23 +697,7 @@ async fn qk_call_inner(
                 let mut payload = params;
                 if payload["includeLogs"].as_bool() == Some(true) {
                     if let Some(obj) = payload.as_object_mut() {
-                        let active: Vec<Value> = state
-                            .transfers
-                            .snapshot()
-                            .as_array()
-                            .into_iter()
-                            .flatten()
-                            .filter(|t| matches!(t["status"].as_str(), Some("running" | "pending")))
-                            .take(6)
-                            .map(|t| {
-                                json!({
-                                    "kind": t["kind"],
-                                    "sizeBytes": t["size"],
-                                    "transferredBytes": t["transferred"],
-                                    "speedBps": t["speed"],
-                                })
-                            })
-                            .collect();
+                        let active = collect_active_transfer_hints(&state.transfers);
                         if !active.is_empty() {
                             obj.insert("activeTransfers".into(), Value::Array(active));
                         }
@@ -620,9 +705,13 @@ async fn qk_call_inner(
                 }
                 state.hub.submit_feedback(ver, payload).await
             }
-            "hub.listFeedback" => state.hub.list_feedback().await,
+            "hub.listFeedback" => state.hub.list_feedback_paged(params).await,
             "hub.replyFeedback" => state.hub.reply_feedback(params).await,
-            "hub.logPreview" => Ok(json!({ "logs": state.hub.log_preview() })),
+            "hub.logPreview" => {
+                let active = collect_active_transfer_hints(&state.transfers);
+                let slice = (!active.is_empty()).then_some(active.as_slice());
+                Ok(json!({ "logs": state.hub.feedback_log_preview(slice) }))
+            }
             "hub.recordEvent" => {
                 quark_core::diagnostics::record_renderer_event(&state.hub, &params);
                 Ok(json!({ "ok": true }))
@@ -718,10 +807,20 @@ async fn qk_call_inner(
             .as_ref()
             .is_ok_and(|v| v["state"].as_str() == Some("ok"))
     {
+        let _account_guard = state.account_control.lock().await;
         let _ = state.transfers.pause_all().await;
         reset_unarchive_progress(app, state);
         state.agent.reset_for_account_change();
         state.transfers.notify_change();
+    }
+    if method == "coupon.consume" {
+        if let Ok(ref res) = result {
+            if res["effective"] == true {
+                let ratio = res["accelRatio"].as_f64().filter(|r| *r > 0.0).unwrap_or(2.0);
+                let task_id = res["taskId"].as_str();
+                state.transfers.mark_active_downloads_coupon(task_id, ratio);
+            }
+        }
     }
     if method == "settings.set" {
         if let Ok(ref saved) = result {
@@ -761,6 +860,25 @@ async fn qk_call_inner(
     result
 }
 
+fn collect_active_transfer_hints(transfers: &TransferManager) -> Vec<Value> {
+    transfers
+        .snapshot()
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|t| matches!(t["status"].as_str(), Some("running" | "pending")))
+        .take(6)
+        .map(|t| {
+            json!({
+                "kind": t["kind"],
+                "sizeBytes": t["size"],
+                "transferredBytes": t["transferred"],
+                "speedBps": t["speed"],
+            })
+        })
+        .collect()
+}
+
 fn reset_unarchive_progress(app: &tauri::AppHandle, state: &State) {
     if let Ok(mut cached) = state.last_unarchive.lock() {
         *cached = None;
@@ -786,7 +904,7 @@ async fn login(app: tauri::AppHandle, state: State) -> Result<Value> {
         }
     }
     let _reset = Reset(state.login.clone());
-    state.transfers.pause_all().await?;
+    let paused_ids = state.transfers.pause_all_returning_ids().await?;
     let generation = state.login_generation.fetch_add(1, Ordering::SeqCst) + 1;
     let window = tauri::WebviewWindowBuilder::new(
         &app,
@@ -875,6 +993,13 @@ async fn login(app: tauri::AppHandle, state: State) -> Result<Value> {
     }.await;
     let _ = window.clear_all_browsing_data();
     let _ = window.close();
+    if result.is_err()
+        && state.login_generation.load(Ordering::SeqCst) == generation
+        && !state.logging_out.load(Ordering::SeqCst)
+    {
+        let _ = state.transfers.resume_ids(&paused_ids).await;
+        state.transfers.notify_change();
+    }
     result
 }
 
@@ -922,14 +1047,31 @@ fn windows_explorer_exit_ok(code: Option<i32>) -> bool {
     matches!(code, Some(0) | Some(1))
 }
 
+fn create_private_update_stage(parent: &std::path::Path) -> Result<tempfile::TempDir> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("qdl-update-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    let staging = builder
+        .tempdir_in(parent)
+        .map_err(|e| Error::new("IO", format!("无法创建安装暂存目录：{e}")))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(staging.path(), std::fs::Permissions::from_mode(0o700))
+            .map_err(|e| Error::new("IO", format!("无法设置安装暂存目录权限：{e}")))?;
+    }
+    Ok(staging)
+}
+
 async fn stage_verified_update(
     update: &quark_core::hub::VerifiedUpdate,
     parent: &std::path::Path,
 ) -> Result<(tempfile::TempDir, PathBuf)> {
-    let staging = tempfile::Builder::new()
-        .prefix("qdl-update-")
-        .tempdir_in(parent)
-        .map_err(|e| Error::new("IO", format!("无法创建安装暂存目录：{e}")))?;
+    let staging = create_private_update_stage(parent)?;
     let filename = update
         .path()
         .file_name()
@@ -1016,9 +1158,61 @@ fn report_update_ready() -> bool {
             return false;
         }
     }
-    std::fs::File::create_new(stage.join("ready"))
-        .and_then(|mut marker| writeln!(marker, "{}", std::process::id()))
-        .is_ok()
+    let tmp = stage.join("ready.tmp");
+    let dst = stage.join("ready");
+    let written = (|| -> std::io::Result<()> {
+        let mut marker = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&tmp)?;
+        writeln!(marker, "{}", std::process::id())?;
+        marker.sync_all()?;
+        std::fs::rename(&tmp, &dst)?;
+        Ok(())
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    written.is_ok()
+}
+
+#[cfg(target_os = "macos")]
+fn is_readonly_mount(path: &std::path::Path) -> bool {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(cpath) = CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    unsafe {
+        let mut st: libc::statfs = std::mem::zeroed();
+        if libc::statfs(cpath.as_ptr(), &mut st) != 0 {
+            return false;
+        }
+        (st.f_flags & libc::MNT_RDONLY as u32) != 0
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn linux_relaunch_flags() -> (bool, Vec<String>) {
+    let mut extract_and_run = std::env::var_os("APPIMAGE_EXTRACT_AND_RUN")
+        .is_some_and(|v| v == "1")
+        || std::env::var_os("APPDIR")
+            .and_then(|v| v.into_string().ok())
+            .is_some_and(|s| s.contains("appimage_extracted_"));
+    let mut flags = Vec::new();
+    for arg in std::env::args_os().skip(1) {
+        if let Some(s) = arg.to_str() {
+            match s {
+                "--appimage-extract-and-run" => extract_and_run = true,
+                "--linux-x11" | "--linux-software-rendering" if !flags.iter().any(|x| x == s) => {
+                    flags.push(s.to_string());
+                }
+                _ => {}
+            }
+        }
+    }
+    (extract_and_run, flags)
 }
 
 fn record_update_phase(hub: &HubClient, phase: &str, elapsed: Option<Duration>) {
@@ -1068,8 +1262,7 @@ async fn install_verified_update(
         let profile = state.core.profile_dir();
         let target = std::env::current_exe().map_err(shell_error)?;
         let silent = silent_install;
-        let portable = silent
-            && filename.ends_with("-windows-x64-portable.zip")
+        let portable = filename.ends_with("-windows-x64-portable.zip")
             && state.hub.config_info(env!("CARGO_PKG_VERSION"))["recommendedAssetKey"]
                 == "windows-x64-portable"
             && std::fs::symlink_metadata(&target)
@@ -1084,9 +1277,10 @@ async fn install_verified_update(
                 &profile
             };
             let (staging, staged_path) = stage_verified_update(&update, parent).await?;
-            state.transfers.pause_all().await?;
+            let paused_ids = state.transfers.pause_all_returning_ids().await?;
+            let use_helper = silent || portable;
             let mut cmd;
-            if silent {
+            if use_helper {
                 let system_root = std::env::var_os("SystemRoot")
                     .filter(|path| std::path::Path::new(path).is_absolute())
                     .ok_or_else(|| Error::new("SYSTEM", "无法定位 Windows 系统目录"))?;
@@ -1115,15 +1309,18 @@ async fn install_verified_update(
                 cmd = std::process::Command::new(&staged_path);
                 cmd.current_dir(staging.path());
             }
-            cmd.spawn()
-                .map_err(|e| Error::new("SYSTEM", format!("无法启动 Windows 更新：{e}")))?;
+            if let Err(e) = cmd.spawn() {
+                let _ = state.transfers.resume_ids(&paused_ids).await;
+                state.transfers.notify_change();
+                return Err(Error::new("SYSTEM", format!("无法启动 Windows 更新：{e}")));
+            }
             let _ = staging.keep();
             discard_managed_update(state, update.path()).await;
             return Ok(json!({
                 "ok": true,
                 "mode": if portable { "inplace_swap" } else { "installer_launched" },
                 "restarting": true,
-                "message": if silent { "正在退出当前版本，更新完成后会重新打开" } else { "已启动安装程序并正在退出当前版本，请按提示完成升级" }
+                "message": if use_helper { "正在退出当前版本，更新完成后会重新打开" } else { "已启动安装程序并正在退出当前版本，请按提示完成升级" }
             }));
         }
     }
@@ -1137,20 +1334,25 @@ async fn install_verified_update(
         });
         if let Some(app_bundle) = app_bundle {
             let bundle_str = app_bundle.to_string_lossy();
-            if bundle_str.contains("/AppTranslocation/") || bundle_str.starts_with("/Volumes/") {
-                let _ = open::that(update.path().parent().unwrap_or(update.path()));
+            if bundle_str.contains("/AppTranslocation/") || is_readonly_mount(&app_bundle) {
+                let revealed = open_local(update.path().to_path_buf(), true).await.is_ok();
                 return Ok(json!({
                     "ok": true,
                     "mode": "reveal_translocated",
                     "restarting": false,
-                    "message": "当前应用位于只读磁盘映像或临时隔离路径，无法原地覆盖升级。已打开下载目录，请先将新版拖入「应用程序」文件夹后再运行。"
+                    "revealed": revealed,
+                    "message": if revealed {
+                        "当前应用位于只读磁盘映像或临时隔离路径，无法原地覆盖升级。已打开下载目录，请先将新版拖入「应用程序」文件夹后再运行。"
+                    } else {
+                        "当前应用位于只读磁盘映像或临时隔离路径，无法原地覆盖升级；且自动打开下载目录失败，请手动查看更新包后拖入「应用程序」文件夹。"
+                    }
                 }));
             }
             if let Some(parent) = app_bundle.parent() {
                 match stage_verified_update(&update, parent).await {
                     Ok((staging, staged_path)) => {
-                        state.transfers.pause_all().await?;
-                        std::process::Command::new("/bin/sh")
+                        let paused_ids = state.transfers.pause_all_returning_ids().await?;
+                        if let Err(e) = std::process::Command::new("/bin/sh")
                             .arg("-c")
                             .arg(include_str!("macos_update.sh"))
                             .arg("qdl-updater")
@@ -1160,9 +1362,11 @@ async fn install_verified_update(
                             .arg(app_bundle)
                             .arg(state.core.profile_dir().join("update-result.txt"))
                             .spawn()
-                            .map_err(|e| {
-                                Error::new("SYSTEM", format!("无法启动应用原位升级：{e}"))
-                            })?;
+                        {
+                            let _ = state.transfers.resume_ids(&paused_ids).await;
+                            state.transfers.notify_change();
+                            return Err(Error::new("SYSTEM", format!("无法启动应用原位升级：{e}")));
+                        }
                         let _ = staging.keep();
                         discard_managed_update(state, update.path()).await;
                         return Ok(json!({
@@ -1190,11 +1394,12 @@ async fn install_verified_update(
                 .ok_or_else(|| Error::new("SYSTEM", "无法定位 AppImage 所在目录"))?;
             match stage_verified_update(&update, parent).await {
                 Ok((staging, staged_path)) => {
-                    state.transfers.pause_all().await?;
+                    let paused_ids = state.transfers.pause_all_returning_ids().await?;
                     // Start outside the FUSE mount and give the helper its own process group.
                     use std::os::unix::process::CommandExt;
-                    std::process::Command::new("/bin/sh")
-                        .arg("-c")
+                    let (extract_and_run, extra_flags) = linux_relaunch_flags();
+                    let mut cmd = std::process::Command::new("/bin/sh");
+                    cmd.arg("-c")
                         .arg(include_str!("linux_appimage_update.sh"))
                         .arg("qdl-appimage-update")
                         .arg(std::process::id().to_string())
@@ -1202,13 +1407,18 @@ async fn install_verified_update(
                         .arg(staging.path())
                         .arg(&target)
                         .arg(state.core.profile_dir().join("update-result.txt"))
+                        .args(&extra_flags)
                         .env_remove("LD_LIBRARY_PATH")
                         .current_dir(parent)
-                        .process_group(0)
-                        .spawn()
-                        .map_err(|e| {
-                            Error::new("SYSTEM", format!("无法启动 AppImage 更新：{e}"))
-                        })?;
+                        .process_group(0);
+                    if extract_and_run {
+                        cmd.env("APPIMAGE_EXTRACT_AND_RUN", "1");
+                    }
+                    if let Err(e) = cmd.spawn() {
+                        let _ = state.transfers.resume_ids(&paused_ids).await;
+                        state.transfers.notify_change();
+                        return Err(Error::new("SYSTEM", format!("无法启动 AppImage 更新：{e}")));
+                    }
                     let _ = staging.keep();
                     discard_managed_update(state, update.path()).await;
                     return Ok(json!({
@@ -1233,17 +1443,32 @@ async fn install_verified_update(
         {
             let (staging, staged_path) =
                 stage_verified_update(&update, &state.core.profile_dir()).await?;
-            state.transfers.pause_all().await?;
+            let paused_ids = state.transfers.pause_all_returning_ids().await?;
             // PackageKit handles dependency resolution and the desktop authorization dialog.
             // Keep the current client open until the system confirms the new package is installed.
-            let installed = tauri::async_runtime::spawn_blocking(move || {
+            let joined = tauri::async_runtime::spawn_blocking(move || {
                 let result = install_deb_with_packagekit(&staged_path);
                 drop(staging);
                 result
             })
             .await
-            .map_err(shell_error)??;
+            .map_err(shell_error);
+            let installed = match joined {
+                Ok(Ok(ok)) => ok,
+                Ok(Err(e)) => {
+                    let _ = state.transfers.resume_ids(&paused_ids).await;
+                    state.transfers.notify_change();
+                    return Err(e);
+                }
+                Err(e) => {
+                    let _ = state.transfers.resume_ids(&paused_ids).await;
+                    state.transfers.notify_change();
+                    return Err(e);
+                }
+            };
             if !installed {
+                let _ = state.transfers.resume_ids(&paused_ids).await;
+                state.transfers.notify_change();
                 return Err(Error::new(
                     "INSTALL_FAILED",
                     "系统未完成安装，当前应用仍可使用。可重试或选择「立即打开安装包」。",
@@ -1251,17 +1476,20 @@ async fn install_verified_update(
             }
             discard_managed_update(state, update.path()).await;
             use std::os::unix::process::CommandExt;
+            let (_extract_and_run, extra_flags) = linux_relaunch_flags();
             std::process::Command::new("/bin/sh")
                 .args([
                     "-c",
-                    r#"for i in $(/usr/bin/seq 1 120); do
-                        if ! kill -0 "$1" 2>/dev/null; then exec "$2"; fi
-                        /bin/sleep 0.25
-                    done"#,
+                    r#"pid=$1; target=$2; shift 2
+for i in $(/usr/bin/seq 1 120); do
+    if ! kill -0 "$pid" 2>/dev/null; then exec "$target" "$@"; fi
+    /bin/sleep 0.25
+done"#,
                     "qdl-deb-relaunch",
                 ])
                 .arg(std::process::id().to_string())
                 .arg(target)
+                .args(&extra_flags)
                 .process_group(0)
                 .spawn()
                 .map_err(|e| {
@@ -1377,8 +1605,13 @@ async fn open_local(path: PathBuf, reveal: bool) -> Result<Value> {
             #[cfg(target_os = "windows")]
             {
                 use std::os::windows::process::CommandExt;
+                let explorer = std::env::var_os("SystemRoot")
+                    .filter(|p| std::path::Path::new(p).is_absolute())
+                    .map(|p| PathBuf::from(p).join("explorer.exe"))
+                    .filter(|p| p.is_file())
+                    .unwrap_or_else(|| PathBuf::from("explorer.exe"));
                 let arg = windows_explorer_select_arg(&path)?;
-                let status = std::process::Command::new("explorer")
+                let status = std::process::Command::new(explorer)
                     .raw_arg(&arg)
                     .status()
                     .map_err(|e| file_action_error(action, &e))?;
@@ -1684,8 +1917,24 @@ fn main() {
                 }
                 exit_startup_gracefully(app, false, &err.message);
             });
-            let profile_lock = profile_location.apply_pending(profile_lock);
+            let is_replacement_boot = std::env::var_os("QDL_REPLACEMENT_STAGE").is_some()
+                || std::env::var_os("QDL_MAC_UPDATE_STAGE").is_some();
+            let profile_lock = if is_replacement_boot && profile_location.has_pending() {
+                profile_location.defer_pending("系统更新完成后的下次重启将执行资料目录迁移");
+                profile_lock
+            } else {
+                profile_location.apply_pending(profile_lock)
+            };
             let profile = profile_location.path().to_owned();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if let Err(e) =
+                    std::fs::set_permissions(&profile, std::fs::Permissions::from_mode(0o700))
+                {
+                    exit_startup_gracefully(app, false, &file_action_error(native_text("profile_permissions"), &e).message);
+                }
+            }
             quark_core::diagnostics::install_panic_breadcrumb(profile.clone());
             let core_start = std::time::Instant::now();
             let core = match Core::open(profile.clone()) {
@@ -1744,6 +1993,8 @@ fn main() {
                 hub,
                 hot_ui_confirmed: Arc::new(AtomicBool::new(false)),
                 hot_ui_active: Arc::new(AtomicBool::new(false)),
+                hot_ui_generation: Arc::new(AtomicU64::new(0)),
+                shutting_down: Arc::new(AtomicBool::new(false)),
                 login: Arc::new(AtomicBool::new(false)),
                 logging_out: Arc::new(AtomicBool::new(false)),
                 login_generation: Arc::new(AtomicU64::new(0)),
@@ -1778,10 +2029,12 @@ fn main() {
                         &format!("activating verified UI hotfix {hot_ver}"),
                     );
                     arm_hot_ui_watchdog(
+                        app.handle().clone(),
                         main_window.clone(),
                         profile.clone(),
                         state.hot_ui_confirmed.clone(),
                         state.hot_ui_active.clone(),
+                        state.hot_ui_generation.clone(),
                         state.hub.clone(),
                     );
                     let _ = main_window.navigate(hot_ui_entry_url());
@@ -1790,6 +2043,9 @@ fn main() {
             let init_settings = state.core.settings();
             if init_settings["floatingTransferBall"].as_bool() == Some(true) {
                 sync_floating_window(app.handle(), "float-ball", true);
+            }
+            if init_settings["floatingUnarchiveWindow"].as_bool() == Some(true) {
+                sync_floating_window(app.handle(), "float-unarchive", true);
             }
             if init_settings["aiBetaEnabled"].as_bool() == Some(true) {
                 tauri::async_runtime::spawn(async move {
@@ -1890,6 +2146,9 @@ fn main() {
                     if !shutdown_done.load(Ordering::SeqCst) {
                         api.prevent_exit();
                         if !shutting_down.swap(true, Ordering::SeqCst) {
+                            if let Some(st) = app.try_state::<State>() {
+                                st.shutting_down.store(true, Ordering::SeqCst);
+                            }
                             if let Some(main_win) = app.get_webview_window("main") {
                                 let _ = main_win.hide();
                             }
@@ -1976,5 +2235,34 @@ mod tests {
         assert!(windows_explorer_exit_ok(Some(1)));
         assert!(!windows_explorer_exit_ok(Some(2)));
         assert!(!windows_explorer_exit_ok(None));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn x01_stage_dir_is_0700_under_umask_022_and_report_update_ready_succeeds() {
+        use std::os::unix::fs::PermissionsExt;
+        struct UmaskGuard(libc::mode_t);
+        impl Drop for UmaskGuard {
+            fn drop(&mut self) {
+                unsafe { libc::umask(self.0); }
+            }
+        }
+        let prev = unsafe { libc::umask(0o022) };
+        let _umask_guard = UmaskGuard(prev);
+        let parent = tempfile::tempdir().unwrap();
+        let stage = super::create_private_update_stage(parent.path()).unwrap();
+        let mode = std::fs::metadata(stage.path()).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700, "暂存目录在 umask 022 下仍必须是 0700");
+
+        let prev_env = std::env::var_os("QDL_REPLACEMENT_STAGE");
+        unsafe { std::env::set_var("QDL_REPLACEMENT_STAGE", stage.path()); }
+        let ok = super::report_update_ready();
+        match prev_env {
+            Some(v) => unsafe { std::env::set_var("QDL_REPLACEMENT_STAGE", v); }
+            None => unsafe { std::env::remove_var("QDL_REPLACEMENT_STAGE"); }
+        }
+        assert!(ok, "0700 暂存目录必须能写入 ready 标记");
+        let pid_str = std::fs::read_to_string(stage.path().join("ready")).unwrap();
+        assert_eq!(pid_str.trim(), std::process::id().to_string());
     }
 }

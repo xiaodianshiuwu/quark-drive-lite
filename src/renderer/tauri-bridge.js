@@ -56,7 +56,7 @@
     onToast: function (cb) { return listen('qk:toast', cb); },
     onTransferUpdate: function (cb) { return listen('qk:transfer-update', cb); }
   };
-  ['status', 'verify', 'login', 'logout', 'quota', 'getUserInfo', 'qrStart', 'qrPoll', 'keepalive'].forEach(function (name) {
+  ['status', 'verify', 'login', 'logout', 'quota', 'getUserInfo', 'qrStart', 'qrPoll', 'qrCancel', 'keepalive'].forEach(function (name) {
     api.auth[name] = method('auth.' + name);
   });
   ['check', 'consume'].forEach(function (name) {
@@ -99,7 +99,7 @@
   api.dialog.getPathForFile = function () { return ''; };
   api.dialog.onFilesDropped = function (cb) {
     return listen('tauri://drag-drop', function (payload) {
-      if (payload && Array.isArray(payload.paths)) cb(payload.paths);
+      if (payload && Array.isArray(payload.paths)) cb(payload.paths, payload);
     });
   };
   api.dialog.onDragEnter = function (cb) {
@@ -135,10 +135,13 @@
   // 后端只返回配置本身（无主进程剪贴板能力），复制由渲染层兜底完成
   api.agent.copyMcpConfig = function () { return call('agent.mcpConfig'); };
   // 内置对话：进度事件走 Tauri 事件通道（与 qk:auth-changed 相同的订阅方式）。
-  ['status', 'saveConfig', 'clearConfig', 'test', 'models', 'clear'].forEach(function (name) {
+  ['status', 'saveConfig', 'clearConfig', 'test', 'models', 'clear', 'cancel'].forEach(function (name) {
     api.chat[name] = method('chat.' + name);
   });
-  api.chat.history = function (limit) { return call('chat.history', { limit: Number(limit) || 100 }); };
+  api.chat.history = function (arg) {
+    var params = arg && typeof arg === 'object' ? arg : { limit: Number(arg) || 100 };
+    return call('chat.history', params);
+  };
   api.chat.send = function (text) { return call('chat.send', { text: String(text === undefined ? '' : text) }); };
   api.chat.onEvent = function (cb) { return listen('qk:chat-event', cb); };
   // 可选作者服务器（默认关闭，关闭时后端严格零外传）

@@ -33,4 +33,7 @@ for (const file of ['package.json', 'src-tauri/tauri.conf.json', 'src-tauri/taur
   JSON.parse(fs.readFileSync(path.join(root, file), 'utf8'));
 }
 
+const licResult = spawnSync(process.execPath, [path.join(root, 'scripts', 'sync-third-party-licenses.mjs'), '--check'], { stdio: 'inherit' });
+if (licResult.status !== 0) process.exit(licResult.status || 1);
+
 console.log(`语法与配置检查通过：${checked} 个 JavaScript 文件；JSON 配置有效。`);

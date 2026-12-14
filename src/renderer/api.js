@@ -63,15 +63,18 @@
     if (err instanceof Error) {
       if (!err.code) err.code = code;
       if (!err.message) err.message = message;
-      if (err.raw === undefined && e && typeof e === 'object') err.raw = e;
       return err;
     }
     var e = mkError(code, message, err.raw !== undefined ? err.raw : err);
     // Tauri 侧错误是普通对象（非 Error）：把 UI 依赖的附加字段一并保留，
-    // 尤其是 chat.send 失败时的 hint、登录失效判断用的 bizCode。
+    // 尤其是 chat.send 失败时的 hint、登录失效判断用的 bizCode、批量上传局部进度等。
     if (err.hint !== undefined) e.hint = err.hint;
     if (err.bizCode !== undefined) e.bizCode = err.bizCode;
     if (err.httpStatus !== undefined) e.httpStatus = err.httpStatus;
+    if (err.enqueuedCount !== undefined) e.enqueuedCount = err.enqueuedCount;
+    if (err.taskIds !== undefined) e.taskIds = err.taskIds;
+    if (err.failedPath !== undefined) e.failedPath = err.failedPath;
+    if (err.details !== undefined) e.details = err.details;
     return e;
   }
 
@@ -160,7 +163,7 @@
    * ------------------------------------------------------------------ */
 
   function missingError(what) {
-    return mkError('NO_BRIDGE', '未注入桥接层，' + what + ' 不可用。请通过 npm start 启动桌面端。');
+    return mkError('NO_BRIDGE', '未注入桥接层，' + what + ' 不可用。请通过桌面端或 Web 服务打开应用。');
   }
 
   /**
@@ -221,6 +224,8 @@
   var QKAPI = {
     isMock: isMock,
     injected: !!bridge,
+    runtime: bridge && bridge.runtime ? String(bridge.runtime) : (isMock ? 'mock' : ''),
+    platform: bridge && bridge.platform ? String(bridge.platform) : '',
     CONTRACT: CONTRACT,
     bridgeInfo: bridgeInfo,
     onNeedLogin: onNeedLogin,
@@ -254,6 +259,7 @@
       getUserInfo: expose('auth', 'getUserInfo', { silent: true, fallback: null }),
       qrStart: expose('auth', 'qrStart'),
       qrPoll: expose('auth', 'qrPoll'),
+      qrCancel: expose('auth', 'qrCancel', { silent: true, fallback: null }),
       keepalive: expose('auth', 'keepalive', { silent: true, fallback: null }),
       /** 订阅登录态变化，返回取消订阅函数。 */
       onChange: function (cb) {
@@ -398,6 +404,7 @@
       history: expose('chat', 'history'),
       clear: expose('chat', 'clear'),
       send: expose('chat', 'send'),
+      cancel: expose('chat', 'cancel', { silent: true, fallback: null }),
       /** 订阅对话进度事件（round / assistant_note / tool_start / tool_end / done / error）。 */
       onEvent: function (cb) {
         return subscribe([['chat', 'onEvent'], ['onChatEvent'], ['on', 'qk:chat-event']], cb);
@@ -463,6 +470,8 @@
   /** mock 桥在 QKAPI 之后构造，这里把已导出的方法重新指向 mock 实现。 */
   function rebind(api, qk) {
     bridge = qk;
+    api.runtime = qk && qk.runtime ? String(qk.runtime) : (api.isMock ? 'mock' : '');
+    api.platform = qk && qk.platform ? String(qk.platform) : '';
     api.auth = {
       status: expose('auth', 'status'),
       verify: expose('auth', 'verify'),
@@ -470,6 +479,7 @@
       logout: expose('auth', 'logout'),
       quota: expose('auth', 'quota', { silent: true, fallback: null }),
       getUserInfo: expose('auth', 'getUserInfo', { silent: true, fallback: null }),
+      qrCancel: expose('auth', 'qrCancel', { silent: true, fallback: null }),
       onChange: function (cb) { return subscribe([['auth', 'onChange']], cb); }
     };
     api.fs = {
@@ -562,6 +572,7 @@
       history: expose('chat', 'history'),
       clear: expose('chat', 'clear'),
       send: expose('chat', 'send'),
+      cancel: expose('chat', 'cancel', { silent: true, fallback: null }),
       onEvent: function (cb) { return subscribe([['chat', 'onEvent']], cb); }
     };
     api.hub = {
@@ -997,16 +1008,16 @@
           var pathNo = String(p.pathNo || '');
           var entries = pathNo === '1'
             ? [
-                { name: '说明.md', isFolder: false, path: 'docs/说明.md', pathNo: '1/1', size: 4210, updatedAt: Date.now() - 3600000 },
-                { name: '截图.png', isFolder: false, path: 'docs/截图.png', pathNo: '1/2', size: 325410, updatedAt: Date.now() - 3600000 }
+                { name: '说明.md', dir: false, isFolder: false, path: 'docs/说明.md', pathNo: '1/1', size: 4210, updatedAt: Date.now() - 3600000 },
+                { name: '截图.png', dir: false, isFolder: false, path: 'docs/截图.png', pathNo: '1/2', size: 325410, updatedAt: Date.now() - 3600000 }
               ]
             : [
-                { name: 'docs', isFolder: true, path: 'docs', pathNo: '1', size: 0, updatedAt: Date.now() - 7200000 },
-                { name: 'README.txt', isFolder: false, path: 'README.txt', pathNo: '2', size: 2048, updatedAt: Date.now() - 7200000 },
-                { name: 'app.bin', isFolder: false, path: 'app.bin', pathNo: '3', size: 12 * MB, updatedAt: Date.now() - 7200000 }
+                { name: 'docs', dir: true, isFolder: true, path: 'docs', pathNo: '1', size: 0, updatedAt: Date.now() - 7200000 },
+                { name: 'README.txt', dir: false, isFolder: false, path: 'README.txt', pathNo: '2', size: 2048, updatedAt: Date.now() - 7200000 },
+                { name: 'app.bin', dir: false, isFolder: false, path: 'app.bin', pathNo: '3', size: 12 * MB, updatedAt: Date.now() - 7200000 }
               ];
           return Promise.resolve({
-            finish: true, totalFileCount: entries.length, list: entries,
+            finish: true, hasMore: false, totalFileCount: entries.length, list: entries,
             page: 1, size: 100, count: entries.length, tqGap: 500
           });
         },

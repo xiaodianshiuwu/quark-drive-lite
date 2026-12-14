@@ -14,6 +14,7 @@ const net = require('node:net');
 
 const DEFAULT_TIMEOUT_MS = 120000;
 const CONNECT_TIMEOUT_MS = 5000;
+const MAX_RESPONSE_BYTES = 16 * 1024 * 1024;
 
 /** 桥接错误：带稳定 code，便于 MCP 层转成可读文案。 */
 class BridgeError extends Error {
@@ -74,10 +75,7 @@ class BridgeClient {
       const socket = net.connect(this.endpoint);
       let settled = false;
       const timer = setTimeout(() => {
-        if (settled) return;
-        settled = true;
-        socket.destroy();
-        reject(new BridgeError('连接 Agent 网关超时', {
+        fail(new BridgeError('连接 Agent 网关超时', {
           code: 'BRIDGE_TIMEOUT',
           hint: '请确认夸克网盘客户端仍在运行，且已启用 Agent 接入',
         }));
@@ -168,6 +166,14 @@ class BridgeClient {
 
   _onData(chunk) {
     this.buffer += chunk;
+    if (Buffer.byteLength(this.buffer, 'utf8') > MAX_RESPONSE_BYTES) {
+      this.buffer = '';
+      this.log('桥接响应超过大小上限，已断开连接');
+      if (this.socket) {
+        try { this.socket.destroy(); } catch { /* ignore */ }
+      }
+      return;
+    }
     let idx;
     while ((idx = this.buffer.indexOf('\n')) >= 0) {
       const line = this.buffer.slice(0, idx).trim();
@@ -219,30 +225,72 @@ class BridgeClient {
     }
   }
 
+  cancel(requestId) {
+    if (requestId === undefined || requestId === null) return false;
+    const socket = this.socket;
+    if (!socket || !this.authenticated || socket.destroyed) return false;
+    try {
+      this._write(socket, { id: this._nextId(), method: 'cancel', params: { id: requestId } });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   /**
    * 发送一次请求。
    * @param {string} method
    * @param {object} params
-   * @param {{timeoutMs?:number}} [opts]
+   * @param {{timeoutMs?:number, signal?:AbortSignal, onRequestId?:(id:number)=>void}} [opts]
    */
   async request(method, params = {}, opts = {}) {
     await this.connect();
     const socket = this.socket;
     if (!socket || socket.destroyed) throw new BridgeError('桥接连接不可用', { code: 'BRIDGE_CLOSED' });
     const id = this._nextId();
+    if (typeof opts.onRequestId === 'function') {
+      try { opts.onRequestId(id); } catch { /* ignore */ }
+    }
+    if (opts.signal && opts.signal.aborted) {
+      this.cancel(id);
+      throw new BridgeError('请求已被取消', { code: 'ABORTED' });
+    }
     const timeoutMs = Number.isFinite(Number(opts.timeoutMs)) ? Number(opts.timeoutMs) : this.timeoutMs;
     return new Promise((resolve, reject) => {
+      let onAbort = null;
+      const cleanup = () => {
+        if (opts.signal && onAbort) {
+          opts.signal.removeEventListener('abort', onAbort);
+        }
+      };
       const timer = setTimeout(() => {
+        cleanup();
         this.pending.delete(id);
         reject(new BridgeError('等待客户端响应超时', {
           code: 'BRIDGE_TIMEOUT',
           hint: '操作可能仍在客户端中执行，请稍后用 list_transfers 或 list_journal 复核，不要重复提交',
         }));
       }, timeoutMs);
-      this.pending.set(id, { resolve, reject, timer });
+      this.pending.set(id, {
+        resolve: (v) => { cleanup(); resolve(v); },
+        reject: (e) => { cleanup(); reject(e); },
+        timer,
+      });
+      if (opts.signal) {
+        onAbort = () => {
+          cleanup();
+          clearTimeout(timer);
+          if (this.pending.delete(id)) {
+            this.cancel(id);
+            reject(new BridgeError('请求已被取消', { code: 'ABORTED' }));
+          }
+        };
+        opts.signal.addEventListener('abort', onAbort, { once: true });
+      }
       try {
         this._write(socket, { id, method, params });
       } catch (e) {
+        cleanup();
         clearTimeout(timer);
         this.pending.delete(id);
         reject(e);
@@ -264,6 +312,11 @@ class BridgeClient {
 
   close() {
     this.closed = true;
+    for (const [id, entry] of this.pending) {
+      clearTimeout(entry.timer);
+      entry.reject(new BridgeError('桥接客户端已关闭', { code: 'BRIDGE_CLOSED' }));
+      this.pending.delete(id);
+    }
     if (this.socket) {
       try { this.socket.end(); } catch { /* ignore */ }
       try { this.socket.destroy(); } catch { /* ignore */ }
