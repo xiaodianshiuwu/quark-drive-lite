@@ -30,6 +30,13 @@ const STATE_FILE: &str = "state.json";
 pub const ALLOWED_UI_FILES: &[&str] = &[
     "index.html",
     "app.js",
+    "feature-ai.js",
+    "feature-archive.js",
+    "feature-author.js",
+    "feature-share.js",
+    "feature-preview.js",
+    "feature-library.js",
+    "hls.light.min.js",
     "api.js",
     "styles.css",
     "virtual-list.js",

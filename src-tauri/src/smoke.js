@@ -24,6 +24,12 @@
     const settings = await window.qk.settings.get();
     check('Rust settings command', typeof settings.downloadDir === 'string');
     check('AI Beta defaults off', settings.aiBetaEnabled === false);
+    check('fresh profile is minimal and optional assets are unloaded', settings.featurePreset === 'minimal' &&
+      settings.shareLinksEnabled === false && settings.cloudArchiveEnabled === false &&
+      !window.QDLFeatureFactories.ai);
+    check('first-run presets can be skipped', document.getElementById('feature-welcome')?.hidden === false);
+    document.querySelector('[data-feature-welcome="skip"]').click();
+    check('skipping preserves minimal mode', await waitFor(() => document.getElementById('feature-welcome')?.hidden === true));
     check('askDownloadDir defaults off', settings.askDownloadDir === false);
     check('AI entries hidden when Beta off', document.getElementById('nav-chat')?.hidden === true && document.getElementById('agent-card')?.hidden === true);
     check('backup view removed', !document.querySelector('[data-view="backup"]') && !document.getElementById('view-backup'));
@@ -63,9 +69,13 @@
         let hubBlocked; try { await window.qk.hub.checkUpdate(); } catch (e) { hubBlocked = e.code; }
         check('hub hard-blocks network when opted out', hubBlocked === 'OPT_IN_REQUIRED');
       }
-      document.querySelector('[data-view="feedback"]').click();
-      check('feedback view', !document.getElementById('view-feedback').hidden);
-      document.querySelector('[data-view="files"]').click();
+      if (requiredTelemetry) {
+        document.querySelector('[data-view="feedback"]').click();
+        check('feedback view', !document.getElementById('view-feedback').hidden);
+        document.querySelector('[data-view="files"]').click();
+      } else {
+        check('author interface is unloaded while opted out', document.getElementById('nav-feedback')?.hidden === true && !window.QDLFeatureFactories.author);
+      }
     } else {
       check('Public hub stub reports unavailable and opt-in off', hubCfg && hubCfg.available === false && hubCfg.optIn === false);
       let hubBlocked; try { await window.qk.hub.checkUpdate(); } catch (e) { hubBlocked = e.code; }
@@ -93,19 +103,31 @@
     let code; try { await window.qk.fs.list({pdirFid:'0'}); } catch (e) { code = e.code; }
     check('NEED_LOGIN error bridge', auth.loggedIn || code === 'NEED_LOGIN');
     document.querySelector('[data-view="settings"]').click();
+    check('dedicated feature panel', document.querySelectorAll('#view-features input[role=switch]').length === 25 && !document.querySelector('#view-settings #feature-management'));
     check('settings view', !document.querySelector('#view-settings').hidden);
     document.querySelector('[data-view="transfers"]').click();
     check('transfers view', !document.querySelector('#view-transfers').hidden);
-    const agent=await window.qk.agent.status();check('Rust agent status',typeof agent.enabled==='boolean');
-    const mcp=await window.qk.agent.mcpConfig();check('packaged MCP adapter path',mcp.mcpServers['quark-mini'].args[0].includes('adapters'));
-    document.querySelector('[data-view="settings"]').click();
-    document.querySelector('#set-ai-beta [data-ai-beta="on"]').click();
+    let aiDisabled;
+    try { await window.qk.agent.status(); } catch (error) { aiDisabled = error.code; }
+    check('disabled agent commands do not initialize the module', aiDisabled === 'FEATURE_DISABLED');
+    const standard = await window.qk.settings.applyPreset('standard');
+    check('standard preset enables share and archive only', standard.shareLinksEnabled && standard.cloudArchiveEnabled && !standard.aiBetaEnabled);
+    await window.qk.settings.applyPreset('minimal');
+    document.querySelector('[data-view="features"]').click();
+    document.querySelector('#set-ai-beta').click();
     check('AI Beta opt-in reveals chat and agent', await waitFor(() => document.getElementById('nav-chat')?.hidden === false && document.getElementById('agent-card')?.hidden === false));
-    document.querySelector('[data-view="chat"]').click();check('chat view',!document.getElementById('view-chat').hidden);
+    const agent = await window.qk.agent.status();
+    check('Rust agent status', typeof agent.enabled === 'boolean');
+    const mcp = await window.qk.agent.mcpConfig();
+    check('packaged MCP adapter path', mcp.mcpServers['quark-mini'].args[0].includes('adapters'));
+    document.querySelector('[data-view="chat"]').click();
+    check('chat view loads on demand', await waitFor(() => !document.getElementById('view-chat').hidden &&
+      !!document.getElementById('chat-input') && typeof window.QDLFeatureFactories.ai === 'function'));
     const chat=await window.qk.chat.status();check('Rust chat status',chat.configured===false);
-    document.querySelector('[data-view="settings"]').click();
-    document.querySelector('#set-ai-beta [data-ai-beta="off"]').click();
-    check('AI Beta opt-out restores minimal mode', await waitFor(() => document.getElementById('nav-chat')?.hidden === true && document.getElementById('agent-card')?.hidden === true));
+    document.querySelector('[data-view="features"]').click();
+    document.querySelector('#set-ai-beta').click();
+    check('AI Beta opt-out removes the live views', await waitFor(() => document.getElementById('nav-chat')?.hidden === true &&
+      document.getElementById('agent-card')?.hidden === true && !document.getElementById('chat-input')));
     document.querySelector('[data-view="files"]').click();
     check('no mock data', !location.search.includes('mock=1'));
     if (window.__qkSmokeDesktop) {

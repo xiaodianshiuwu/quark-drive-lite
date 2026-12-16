@@ -761,6 +761,10 @@ pub(crate) struct Task {
     pub was_share: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub channel: Option<String>,
+    /// None for standard/legacy tasks. "new" can be claimed exactly once,
+    /// "pending" may already have been sent. A receipt allows link renewal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) self_delivery: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fallback_reason: Option<String>,
     #[serde(skip)]
@@ -2045,7 +2049,9 @@ impl TransferManager {
         let tasks = self.inner.tasks.lock().unwrap();
         tasks
             .iter()
-            .filter(|t| t.kind == "upload")
+            // Completed Web uploads no longer need the staged source. Retain
+            // paused, failed and canceled tasks because they support retry.
+            .filter(|t| t.kind == "upload" && t.status != "done")
             .filter_map(|t| t.local_path.as_deref())
             .map(PathBuf::from)
             .collect()
@@ -2163,10 +2169,6 @@ impl TransferManager {
             Ok(())
         }
     }
-    #[cfg(test)]
-    fn append_and_persist_tasks(&self, additions: &mut Vec<Task>) -> Result<()> {
-        self.append_and_persist_tasks_inner(additions, true)
-    }
     fn append_and_persist_tasks_inner(&self, additions: &mut Vec<Task>, notify: bool) -> Result<()> {
         if additions.is_empty() {
             return Ok(());
@@ -2228,7 +2230,9 @@ impl TransferManager {
         );
     }
 
-    pub(crate) fn pause_pending_downloads_on_disk_full(&self) -> usize {
+    // A cloud quota failure must not burn through a whole queue of uploads.
+    // Keep other accounts, the opposite direction and running tasks untouched.
+    fn pause_pending_for_capacity(&self, kind: &str, account: Option<&str>) -> usize {
         let mut paused = 0usize;
         {
             let mut tasks = self
@@ -2239,8 +2243,9 @@ impl TransferManager {
             let ts = now();
             let rev = self.next_revision();
             for t in tasks.iter_mut() {
-                if t.kind == "download" && t.status == "pending" {
+                if t.kind == kind && t.status == "pending" && t.account_key.as_deref() == account {
                     t.status = "paused".into();
+                    t.error = Some(if kind == "upload" { "网盘空间不足，已暂停等待上传的任务" } else { "本地磁盘空间不足，已暂停等待下载的任务" }.into());
                     t.updated_at = ts;
                     t.view_revision = rev;
                     paused += 1;
@@ -2505,9 +2510,13 @@ impl TransferManager {
                         &result,
                         Err(e) if e.io_kind.as_deref() == Some("StorageFull")
                     );
-                    let mut is_download_task = false;
+                    let quota_full = matches!(&result, Err(e) if e.code == "NO_SPACE");
+                    let mut blocked = None;
                     let saved_seq = manager.update_returning_seq(&id, |t| {
-                        is_download_task = t.kind == "download";
+                        if t.status == "running" && ((t.kind == "download" && disk_full_download)
+                            || (t.kind == "upload" && quota_full)) {
+                            blocked = Some((t.kind.clone(), t.account_key.clone()));
+                        }
                         match &result {
                             Ok(()) => {
                                 // Even if pause raced right after final publication, never lose a completed transfer.
@@ -2517,6 +2526,7 @@ impl TransferManager {
                                     t.eta = 0;
                                     t.checkpoint = compact_completed_checkpoint(&t.kind, &t.checkpoint);
                                     t.share_context = None;
+                                    t.self_delivery = None;
                                     outcome_opt = Some(("done", None));
                                 }
                             }
@@ -2558,8 +2568,8 @@ impl TransferManager {
                         }
                         t.speed = 0;
                     });
-                    if disk_full_download && is_download_task {
-                        manager.pause_pending_downloads_on_disk_full();
+                    if let Some((kind, account)) = blocked {
+                        manager.pause_pending_for_capacity(&kind, account.as_deref());
                     }
                     let has_more_work = {
                         let active_cnt = manager.inner.active.lock().unwrap().len();
@@ -2632,6 +2642,11 @@ impl TransferManager {
             "transfer.sync" => Ok(self.snapshot_since(params["after"].as_u64())),
             "transfer.activity" => Ok(self.activity()),
             "transfer.upload" | "transfer.download" => {
+                let expected_gen = match params.get("_expectedSessionGeneration") {
+                    Some(value) => value.as_u64().ok_or_else(|| err("INVALID_ARG", "账号会话参数无效"))?,
+                    None => self.inner.core.session_generation(),
+                };
+                self.inner.core.ensure_session(expected_gen)?;
                 if self.inner.core.account_key().is_none()
                     && !self.inner.core.cookie_header().is_empty()
                 {
@@ -2640,19 +2655,13 @@ impl TransferManager {
                         .call("auth.getUserInfo", Value::Null)
                         .await?;
                 }
-                let expected_gen = params["_expectedSessionGeneration"].as_u64();
-                if let Some(g) = expected_gen {
-                    self.inner.core.ensure_session(g)?;
-                }
                 let account_key = self
                     .inner
                     .core
                     .account_key()
                     .ok_or_else(|| err("NEED_LOGIN", "请先登录并验证账号，再创建传输任务"))?;
                 let account_uid = self.inner.core.account_user_id();
-                if let Some(g) = expected_gen {
-                    self.inner.core.ensure_session(g)?;
-                }
+                self.inner.core.ensure_session(expected_gen)?;
                 let upload = method == "transfer.upload";
                 let key = if upload { "localPaths" } else { "fids" };
                 let items = params[key]
@@ -2695,19 +2704,11 @@ impl TransferManager {
                     self.set_upload_prep(prep_id, true, "scanning", 0, 0, 0);
                     let scan_mgr = self.clone();
                     let scan_core = self.inner.core.clone();
-                    let session_gen = expected_gen.unwrap_or_else(|| scan_core.session_generation());
                     let plan = tokio::task::spawn_blocking(move || {
                         expand_upload_sources_with_options(
                             &raw_paths,
                             merge_duplicate_root_dirs,
-                            || {
-                                if let Some(g) = expected_gen {
-                                    scan_core.ensure_session(g)?;
-                                } else {
-                                    scan_core.ensure_session(session_gen)?;
-                                }
-                                Ok(())
-                            },
+                            || scan_core.ensure_session(expected_gen),
                             |dirs, files| {
                                 scan_mgr.set_upload_prep(prep_id, true, "scanning", 0, dirs, files);
                             },
@@ -2768,6 +2769,7 @@ impl TransferManager {
                             rate_limit_bps: rate_limit,
                             share_context: None,
                             was_share: false,
+                            self_delivery: None,
                             channel: None,
                             fallback_reason: None,
                             sample: None,
@@ -2799,12 +2801,7 @@ impl TransferManager {
                     let dir_res = ensure_cloud_upload_dirs(
                         &base_pdir_fid,
                         &plan.dirs_to_ensure,
-                        || {
-                            if let Some(g) = expected_gen {
-                                core.ensure_session(g)?;
-                            }
-                            Ok(())
-                        },
+                        || core.ensure_session(expected_gen),
                         |m, p| {
                             let core = core.clone();
                             async move { core.call(m, p).await }
@@ -2827,7 +2824,7 @@ impl TransferManager {
                                 if !fresh.is_empty() {
                                     partial_created.fetch_add(fresh.len(), Ordering::Relaxed);
                                 }
-                                prep_mgr.register_fresh_upload_dirs(session_gen, &fresh);
+                                prep_mgr.register_fresh_upload_dirs(expected_gen, &fresh);
 
                                 let mut level_batch = Vec::new();
                                 {
@@ -3018,6 +3015,9 @@ impl TransferManager {
                             rate_limit_bps: rate_limit,
                             share_context,
                             was_share,
+                            self_delivery: (!was_share && settings["downloadChannel"] == "fast"
+                                && params["sendToSelf"] == true && !(size_known && seeded_size == 0))
+                                .then(|| "new".to_owned()),
                             channel: None,
                             fallback_reason: None,
                             sample: None,
@@ -3232,7 +3232,7 @@ impl TransferManager {
     }
     async fn commit_tasks_checked(
         &self,
-        expected_gen: Option<u64>,
+        expected_gen: u64,
         account_key: &str,
         batch: &mut Vec<Task>,
     ) -> Result<()> {
@@ -3240,9 +3240,7 @@ impl TransferManager {
             return Ok(());
         }
         let _control = self.inner.controls.lock().await;
-        if let Some(g) = expected_gen {
-            self.inner.core.ensure_session(g)?;
-        }
+        self.inner.core.ensure_session(expected_gen)?;
         let cur_key = self
             .inner
             .core
@@ -3443,13 +3441,19 @@ impl TransferManager {
         let (count, skipped_mismatch) = {
             let _control = self.inner.controls.lock().await;
             self.inner.core.ensure_session(generation)?;
-            let ts = now();
-            let (candidate, target_ids, skipped) = {
-                let tasks = self.inner.tasks.lock().unwrap();
+            // Workers also publish while a batch resumes. Serialize the read, edit
+            // and durable write with worker checkpoints, including unrelated tasks.
+            let manager = self.clone();
+            let from_status = from_status.to_owned();
+            tokio::task::spawn_blocking(move || -> Result<(usize, usize)> {
+                let _disk = manager.inner.disk.lock().unwrap();
+                manager.inner.core.ensure_session(generation)?;
+                let mut tasks = manager.inner.tasks.lock().unwrap();
                 let mut candidate = tasks.clone();
-                let mut target_ids = Vec::new();
-                let mut skipped = 0usize;
-                for t in candidate.iter_mut() {
+                let mut changed = Vec::new();
+                let mut skipped = 0;
+                let ts = now();
+                for (index, t) in candidate.iter_mut().enumerate() {
                     if t.status != from_status {
                         continue;
                     }
@@ -3460,11 +3464,9 @@ impl TransferManager {
                     if t.was_share && t.share_context.is_none() {
                         continue;
                     }
-                    if t.account_key != account {
-                        t.account_key = account.clone();
-                    }
+                    t.account_key.clone_from(&account);
                     if t.account_uid.is_none() {
-                        t.account_uid = account_uid.clone();
+                        t.account_uid.clone_from(&account_uid);
                     }
                     t.status = "pending".into();
                     t.error = None;
@@ -3473,53 +3475,23 @@ impl TransferManager {
                     t.fallback_reason = None;
                     t.sample = None;
                     t.updated_at = ts;
-                    target_ids.push(t.id.clone());
+                    changed.push(index);
                 }
-                (candidate, target_ids, skipped)
-            };
-            if !target_ids.is_empty() {
-                let target_set: HashSet<String> = target_ids.into_iter().collect();
-                let seq = self.mark_dirty();
-                let path = self.inner.path.clone();
-                let disk_mgr = self.clone();
-                let persisted = tokio::task::spawn_blocking(move || -> Result<()> {
-                    let _disk = disk_mgr.inner.disk.lock().unwrap();
-                    atomic_json(&path, &candidate)?;
-                    disk_mgr.mark_persisted(seq);
-                    Ok(())
-                })
-                .await
-                .map_err(|_| err("LOCAL_IO", "无法保存批量恢复的任务列表"))?;
-                persisted?;
-                let count = {
-                    let mut tasks = self.inner.tasks.lock().unwrap();
-                    let mut n = 0usize;
-                    for t in tasks.iter_mut() {
-                        if target_set.contains(&t.id) && t.status == from_status {
-                            if t.account_key != account {
-                                t.account_key = account.clone();
-                            }
-                            if t.account_uid.is_none() {
-                                t.account_uid = account_uid.clone();
-                            }
-                            t.status = "pending".into();
-                            t.error = None;
-                            t.error_code = None;
-                            t.channel = None;
-                            t.fallback_reason = None;
-                            t.sample = None;
-                            t.updated_at = ts;
-                            t.view_revision = self.next_revision();
-                            n += 1;
-                        }
+                if !changed.is_empty() {
+                    let seq = manager.mark_dirty();
+                    atomic_json(&manager.inner.path, &candidate)?;
+                    manager.mark_persisted(seq);
+                    for &i in &changed {
+                        candidate[i].view_revision = manager.next_revision();
                     }
-                    n
-                };
-                self.inner.changed.notify_waiters();
-                (count, skipped)
-            } else {
-                (0, skipped)
-            }
+                    *tasks = candidate;
+                    drop(tasks);
+                    manager.inner.changed.notify_waiters();
+                }
+                Ok((changed.len(), skipped))
+            })
+            .await
+            .map_err(|_| err("LOCAL_IO", "无法保存批量恢复的任务列表"))??
         };
         if count > 0 {
             self.notify_scheduler();
@@ -3916,6 +3888,36 @@ mod tests {
         assert_eq!(m.snapshot(), json!([]));
     }
     #[tokio::test]
+    async fn self_delivery_requires_current_session_and_explicit_consent() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = Core::open_no_proxy(dir.path().join("profile")).unwrap();
+        let login = || core.replace_cookies(json!([{"name":"fixture","value":"test","domain":"quark.cn"}])).unwrap();
+        login();
+        let old = core.session_generation();
+        login();
+        let manager = TransferManager::open(core.clone()).unwrap();
+        let mut p = json!({"fids":["sample"],"localDir":dir.path(),"sendToSelf":true,"_expectedSessionGeneration":old});
+        let enqueue = |params| manager.call("transfer.download", params);
+        assert_eq!(enqueue(p.clone()).await.unwrap_err().code, "ABORTED");
+        assert_eq!(manager.snapshot(), json!([]));
+        p["_expectedSessionGeneration"] = json!(core.session_generation());
+        let standard = enqueue(p.clone()).await.unwrap();
+        core.set_settings(json!({"downloadChannel":"fast"})).unwrap();
+        p["sendToSelf"] = json!(false);
+        let declined = enqueue(p.clone()).await.unwrap();
+        p["sendToSelf"] = json!(true);
+        let opted_in = enqueue(p.clone()).await.unwrap();
+        p["share"] = json!({"pwdId":"test","stoken":"fixture"});
+        p["fidTokens"] = json!(["fixture"]);
+        let share = enqueue(p).await.unwrap();
+        for ids in [standard, declined, share] {
+            assert!(manager.task(ids[0].as_str().unwrap()).unwrap().self_delivery.is_none());
+        }
+        assert_eq!(manager.task(opted_in[0].as_str().unwrap()).unwrap().self_delivery.as_deref(), Some("new"));
+        assert!(!manager.snapshot().to_string().contains("selfDelivery"));
+    }
+
+    #[tokio::test]
     async fn download_with_rel_dirs_preserves_sanitized_nested_subdirectories() {
         let dir = tempfile::tempdir().unwrap();
         let core = Core::open(dir.path().join("profile")).unwrap();
@@ -4025,6 +4027,7 @@ mod tests {
             rate_limit_bps: 0,
             share_context: None,
             was_share: false,
+            self_delivery: None,
             channel: None,
             fallback_reason: None,
             sample: None,
@@ -4079,6 +4082,8 @@ mod tests {
         core.replace_cookies(json!([{"name":"fixture","value":"synthetic","domain":"quark.cn"}]))
             .unwrap();
         let manager = TransferManager::open(core.clone()).unwrap();
+        // Exercise control operations without dispatching synthetic tasks to a worker.
+        manager.inner.started.store(true, Ordering::SeqCst);
         let account = core.account_key();
 
         let mk = |id: &str, status: &str| Task {
@@ -4106,6 +4111,7 @@ mod tests {
             rate_limit_bps: 0,
             share_context: None,
             was_share: false,
+            self_delivery: None,
             channel: None,
             fallback_reason: None,
             sample: None,
@@ -4137,6 +4143,19 @@ mod tests {
         assert!(manager.revision() > rev2);
         assert_eq!(manager.task("t-error").unwrap().status, "pending");
         assert!(manager.task("t-error").unwrap().error.is_none());
+
+        {
+            let mut list = manager.inner.tasks.lock().unwrap();
+            for status in ["done", "paused", "error", "canceled", "running"] {
+                let mut upload = mk(status, status);
+                upload.kind = "upload".into();
+                upload.local_path = Some(temp.path().join(status).to_string_lossy().into());
+                list.push(upload);
+            }
+        }
+        let refs = manager.referenced_upload_paths();
+        assert_eq!(refs.len(), 4);
+        assert!(!refs.contains(&temp.path().join("done")));
 
         // wait_change returns immediately when seen revision is behind current revision
         assert_eq!(manager.wait_change(rev0).await, manager.revision());
@@ -4661,6 +4680,7 @@ mod tests {
             rate_limit_bps: 0,
             share_context: None,
             was_share: false,
+            self_delivery: None,
             channel: None,
             fallback_reason: None,
             sample: None,
@@ -4745,6 +4765,7 @@ mod tests {
             rate_limit_bps: 0,
             share_context: None,
             was_share: false,
+            self_delivery: None,
             channel: None,
             fallback_reason: None,
             sample: None,
@@ -4756,11 +4777,19 @@ mod tests {
             list.push(mk("dl-1", "download", "pending"));
             list.push(mk("dl-2", "download", "pending"));
             list.push(mk("ul-1", "upload", "pending"));
+            list.push(mk("ul-running", "upload", "running"));
+            let mut foreign = mk("ul-foreign", "upload", "pending");
+            foreign.account_key = Some("different".into());
+            list.push(foreign);
         }
-        assert_eq!(manager.pause_pending_downloads_on_disk_full(), 2);
+        assert_eq!(manager.pause_pending_for_capacity("download", account.as_deref()), 2);
         assert_eq!(manager.task("dl-1").unwrap().status, "paused");
         assert_eq!(manager.task("dl-2").unwrap().status, "paused");
         assert_eq!(manager.task("ul-1").unwrap().status, "pending");
+        assert_eq!(manager.pause_pending_for_capacity("upload", account.as_deref()), 1);
+        assert_eq!(manager.task("ul-1").unwrap().status, "paused");
+        assert_eq!(manager.task("ul-running").unwrap().status, "running");
+        assert_eq!(manager.task("ul-foreign").unwrap().status, "pending");
     }
 
     #[tokio::test]
@@ -4806,6 +4835,7 @@ mod tests {
             rate_limit_bps: 0,
             share_context: None,
             was_share: false,
+            self_delivery: None,
             channel: Some("standard".into()),
             fallback_reason: Some("cdn_412".into()),
             sample: None,
@@ -4818,6 +4848,7 @@ mod tests {
             size: 0,
             size_known: true,
             checkpoint: json!({}),
+            self_delivery: None,
             channel: None,
             fallback_reason: None,
             ..dl_task.clone()
@@ -5021,6 +5052,7 @@ mod tests {
             rate_limit_bps: 0,
             share_context: None,
             was_share: false,
+            self_delivery: None,
             channel: None,
             fallback_reason: None,
             sample: None,
@@ -5034,4 +5066,83 @@ mod tests {
         assert_eq!(resumed, 1);
         assert_eq!(manager.task("q06-1").unwrap().status, "pending");
     }
+}
+
+#[cfg(test)]
+#[test]
+fn audit_bulk_preserves_concurrent_publication() {
+    use std::sync::mpsc;
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2).max_blocking_threads(1).enable_all().build().unwrap();
+    rt.block_on(async {
+        let temp = tempfile::tempdir().unwrap();
+        let core = Core::open_no_proxy(temp.path().join("fixture")).unwrap();
+        core.replace_cookies(json!([{"name":"fixture","value":"test","domain":"quark.cn"}])).unwrap();
+        let manager = TransferManager::open(core).unwrap();
+        // Exercise control operations without dispatching synthetic tasks to a worker.
+        manager.inner.started.store(true, Ordering::SeqCst);
+        let ids = manager.call("transfer.download",json!({"fids":["a","b"],"localDir":temp.path(),"sizes":[2048,1024]})).await.unwrap();
+        let a=ids[0].as_str().unwrap();
+        let b=ids[1].as_str().unwrap();
+        manager.update_durable(a, |t| t.status = "paused".into()).unwrap();
+        manager.update_durable(b, |t| t.status = "running".into()).unwrap();
+        let (tx,rx) = mpsc::channel();
+        let (entered,ready) = tokio::sync::oneshot::channel();
+        let gate = tokio::task::spawn_blocking(move || {
+            entered.send(()).unwrap();
+            rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+        });
+        ready.await.unwrap();
+        // Poll the resume future right up to its queued blocking write.
+        let mut action = Box::pin(manager.call("transfer.resumeAll",json!({})));
+        std::future::poll_fn(|cx| {
+            assert!(std::future::Future::poll(action.as_mut(),cx).is_pending());
+            std::task::Poll::Ready(())
+        }).await;
+        manager.update_durable(b,|t|{t.status="done".into();t.transferred=1024;}).unwrap();
+        tx.send(()).unwrap();
+        gate.await.unwrap();
+        assert_eq!(action.await.unwrap()["resumed"],1);
+        manager.flush_pending().await.unwrap();
+        assert_eq!(manager.task(b).unwrap().status,"done");
+        let disk: Vec<Task>=serde_json::from_slice(&std::fs::read(&manager.inner.path).unwrap()).unwrap();
+        assert_eq!(disk.iter().find(|t|t.id==b).unwrap().status,"done","other completed task on disk");
+    });
+}
+
+#[tokio::test]
+async fn bulk_write_failure_keeps_paused_and_failed_records() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = Core::open_no_proxy(dir.path().join("profile")).unwrap();
+    core.replace_cookies(json!([{"name":"fixture","value":"test","domain":"quark.cn"}])).unwrap();
+    let manager = TransferManager::open(core).unwrap();
+    manager.inner.started.store(true, Ordering::SeqCst);
+    let ids = manager.call("transfer.download", json!({
+        "fids":["first", "second"], "localDir": dir.path(), "sizes":[42, 43]
+    })).await.unwrap();
+    let a = ids[0].as_str().unwrap();
+    let b = ids[1].as_str().unwrap();
+    manager.update_durable(a, |t| t.status = "paused".into()).unwrap();
+    manager.update_durable(b, |t| {
+        t.status = "error".into();
+        t.error_code = Some("NETWORK".into());
+    }).unwrap();
+    let revision = manager.revision();
+    let path = &manager.inner.path;
+    let saved = path.with_extension("fixture");
+    std::fs::rename(path, &saved).unwrap();
+    std::fs::create_dir(path).unwrap();
+    for method in ["transfer.resumeAll", "transfer.retryFailed"] {
+        assert!(manager.call(method, json!({})).await.is_err());
+        assert_eq!(manager.revision(), revision);
+        assert_eq!(manager.task(a).unwrap().status, "paused");
+        assert_eq!(manager.task(b).unwrap().status, "error");
+        assert_eq!(manager.task(b).unwrap().error_code.as_deref(), Some("NETWORK"));
+    }
+    std::fs::remove_dir(path).unwrap();
+    std::fs::rename(saved, path).unwrap();
+    assert_eq!(manager.call("transfer.retryFailed", json!({})).await.unwrap()["retried"], 1);
+    let records: Vec<Task> = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    assert_eq!(records.iter().find(|t| t.id == b).unwrap().status, "pending");
+    assert_eq!(records.iter().find(|t| t.id == a).unwrap().status, "paused");
 }

@@ -54,6 +54,18 @@ pub fn record_rpc(
         return;
     }
     let duration = elapsed.as_millis() as u64;
+    if !known_method(method) {
+        return;
+    }
+    let canceled = matches!(result, Err(e) if matches!(e.code.as_str(), "ABORTED" | "CANCELED" | "FEATURE_DISABLED"));
+    if matches!(result, Err(e) if matches!(e.code.as_str(), "OPT_IN_REQUIRED" | "TELEMETRY_OPT_IN_REQUIRED" | "WEB_ACCESS"))
+    {
+        return;
+    }
+    hub.observe_call(method, background, duration, result.is_err(), canceled);
+    if canceled || result.is_ok() && duration < slow_call_threshold_ms(background) {
+        return;
+    }
     let mut meta = json!({"method": method, "background": background});
     match result {
         Err(error)
@@ -108,7 +120,11 @@ pub fn record_rpc(
 }
 
 fn slow_call_threshold_ms(background: bool) -> u64 {
-    if background { 8000 } else { 3000 }
+    if background {
+        8000
+    } else {
+        3000
+    }
 }
 
 fn rpc_error_level(method: &str, background: bool, error: &crate::Error) -> &'static str {
@@ -131,15 +147,10 @@ fn rpc_error_level(method: &str, background: bool, error: &crate::Error) -> &'st
                     | "SHARE_DIRECT_FORBIDDEN"
             ))
         || (background
-            && ((matches!(
-                error.code.as_str(),
-                "TIMEOUT" | "HTTP" | "NETWORK"
-            ) && matches!(method, "hub.checkUpdate" | "hub.listFeedback"))
+            && ((matches!(error.code.as_str(), "TIMEOUT" | "HTTP" | "NETWORK")
+                && matches!(method, "hub.checkUpdate" | "hub.listFeedback"))
                 || (error.code == "TIMEOUT"
-                    && matches!(
-                        method,
-                        "auth.quota" | "auth.getUserInfo" | "fs.dirDetail"
-                    ))))
+                    && matches!(method, "auth.quota" | "auth.getUserInfo" | "fs.dirDetail"))))
         || (background
             && method == "fs.dirDetail"
             && error.code == "SERVER"
@@ -154,15 +165,20 @@ fn rpc_error_level(method: &str, background: bool, error: &crate::Error) -> &'st
 pub fn record_renderer_event(hub: &HubClient, params: &Value) {
     hub.record_event_rich(
         params["level"].as_str().unwrap_or("info"),
-        params["category"].as_str().unwrap_or("ui"),
-        params["code"].as_str(),
-        params["msg"].as_str().unwrap_or(""),
+        cloud_category(params["category"].as_str().unwrap_or("ui")),
+        params["code"].as_str().filter(|s| {
+            (2..=48).contains(&s.len())
+                && s.as_bytes()[0].is_ascii_uppercase()
+                && s.bytes()
+                    .all(|c| c.is_ascii_uppercase() || c == b'_' || c.is_ascii_digit())
+        }),
+        "",
         params["httpStatus"]
             .as_u64()
             .and_then(|n| u16::try_from(n).ok()),
         params["bizCode"].as_i64(),
         params["durationMs"].as_u64(),
-        params.get("meta").cloned(),
+        params.get("meta").and_then(cloud_meta),
     );
 }
 
@@ -182,6 +198,9 @@ pub fn cloud_category(category: &str) -> &'static str {
         "archive" => "archive",
         "recycle" => "recycle",
         "share" => "share",
+        "preview" => "preview",
+        "features" => "features",
+        "coupon" => "coupon",
         "clipboard" => "ui",
         "agent" => "agent",
         "chat" => "chat",
@@ -202,7 +221,8 @@ pub fn cloud_meta(meta: &Value) -> Option<Value> {
             "osErrno" => value
                 .as_i64()
                 .is_some_and(|v| (-1_000_000..=1_000_000).contains(&v)),
-            "thresholdMs" | "count" | "elapsedMs" | "blockingMs" | "delayMs" | "bootMs"
+            "successCount" | "errorCount" | "cancelCount" | "slowCount" | "maxMs" | "meanMs"
+            | "thresholdMs" | "count" | "elapsedMs" | "blockingMs" | "delayMs" | "bootMs"
             | "navigationToBootMs" | "uiInitMs" | "settingsMs" | "authStatusMs" | "firstListMs"
             | "firstUsableMs" | "nativeInitMs" | "profileMs" | "coreMs" | "queueOpenMs"
             | "hubInitMs" | "agentInitMs" | "items" | "directories" | "failedDirectories"
@@ -230,7 +250,15 @@ pub fn cloud_meta(meta: &Value) -> Option<Value> {
             ),
             "view" => matches!(
                 value.as_str(),
-                Some("files" | "transfers" | "settings" | "recycle" | "chat" | "feedback")
+                Some(
+                    "files"
+                        | "transfers"
+                        | "settings"
+                        | "features"
+                        | "recycle"
+                        | "chat"
+                        | "feedback"
+                )
             ),
             "surface" => matches!(value.as_str(), Some("desktop" | "web")),
             "crashArea" => matches!(
@@ -250,7 +278,14 @@ pub fn cloud_meta(meta: &Value) -> Option<Value> {
             }),
             "netKind" => matches!(
                 value.as_str(),
-                Some("timeout" | "connect_failed" | "body_error" | "decode_error" | "request_error" | "network_other")
+                Some(
+                    "timeout"
+                        | "connect_failed"
+                        | "body_error"
+                        | "decode_error"
+                        | "request_error"
+                        | "network_other"
+                )
             ),
             "ioKind" => matches!(
                 value.as_str(),
@@ -298,6 +333,13 @@ fn known_method(value: &str) -> bool {
             | "auth.keepalive"
             | "coupon.check"
             | "coupon.consume"
+            | "auth.qrCancel"
+            | "fs.category"
+            | "fs.library"
+            | "features.applyPreset"
+            | "preview.open"
+            | "preview.close"
+            | "preview.bytes"
             | "fs.list"
             | "fs.search"
             | "fs.info"
@@ -356,6 +398,14 @@ fn known_method(value: &str) -> bool {
             | "hub.applyUiHotfix"
             | "hub.rollbackUi"
             | "hub.reloadUi"
+            | "agent.updateScope"
+            | "agent.scope"
+            | "agent.rotate"
+            | "agent.recentJournal"
+            | "agent.mcp-config"
+            | "agent.copyMcpConfig"
+            | "agent.tools"
+            | "chat.cancel"
             | "agent.status"
             | "agent.boot"
             | "agent.shutdown"
@@ -420,22 +470,137 @@ mod tests {
             "hub.checkUpdate",
             "hub.listFeedback",
         ] {
-            assert_eq!(rpc_error_level(method, true, &auth_timeout), "warn", "{method}");
-            assert_eq!(rpc_error_level(method, false, &auth_timeout), "error", "{method}");
+            assert_eq!(
+                rpc_error_level(method, true, &auth_timeout),
+                "warn",
+                "{method}"
+            );
+            assert_eq!(
+                rpc_error_level(method, false, &auth_timeout),
+                "error",
+                "{method}"
+            );
         }
         let hub_http = crate::Error::new("HTTP", "502");
         let hub_net = crate::Error::new("NETWORK", "eof");
         for method in ["hub.checkUpdate", "hub.listFeedback"] {
             assert_eq!(rpc_error_level(method, true, &hub_http), "warn", "{method}");
             assert_eq!(rpc_error_level(method, true, &hub_net), "warn", "{method}");
-            assert_eq!(rpc_error_level(method, false, &hub_http), "error", "{method}");
+            assert_eq!(
+                rpc_error_level(method, false, &hub_http),
+                "error",
+                "{method}"
+            );
         }
         assert_eq!(rpc_error_level("fs.list", true, &auth_timeout), "error");
         let loc_err = crate::Error::new("PROFILE_LOCATION", "bad dir");
-        assert_eq!(rpc_error_level("app.scheduleProfileMove", false, &loc_err), "warn");
+        assert_eq!(
+            rpc_error_level("app.scheduleProfileMove", false, &loc_err),
+            "warn"
+        );
         let share_pwd = crate::Error::new("SHARE_NEED_PASSCODE", "need pwd");
         assert_eq!(rpc_error_level("share.token", false, &share_pwd), "warn");
         assert_eq!(slow_call_threshold_ms(false), 3000);
         assert_eq!(slow_call_threshold_ms(true), 8000);
     }
+}
+
+/// Method names are allowlisted. Never retain arguments, identifiers or response text.
+#[derive(Default)]
+pub struct CallLedger(std::collections::BTreeMap<(String, bool), CallStats>);
+#[derive(Default)]
+struct CallStats {
+    ok: u64,
+    errors: u64,
+    canceled: u64,
+    slow: u64,
+    total_ms: u64,
+    max_ms: u64,
+}
+
+impl CallLedger {
+    pub fn observe(
+        &mut self,
+        method: &str,
+        background: bool,
+        ms: u64,
+        error: bool,
+        canceled: bool,
+    ) {
+        if !known_method(method) {
+            return;
+        }
+        let stats = self.0.entry((method.to_owned(), background)).or_default();
+        if stats.ok + stats.errors + stats.canceled >= 86_400_000 {
+            return;
+        }
+        if canceled {
+            stats.canceled += 1;
+        } else if error {
+            stats.errors += 1;
+        } else {
+            stats.ok += 1;
+        }
+        let ms = ms.min(86_400_000);
+        stats.total_ms += ms;
+        stats.max_ms = stats.max_ms.max(ms);
+        stats.slow += u64::from(!canceled && ms >= slow_call_threshold_ms(background));
+    }
+    pub fn snapshot(&self) -> Vec<Value> {
+        self.0
+            .iter()
+            .map(|((name, bg), s)| Self::row(name, *bg, s))
+            .collect()
+    }
+    fn row(name: &str, bg: bool, s: &CallStats) -> Value {
+        let count = s.ok + s.errors + s.canceled;
+        json!({"method":name, "background":bg, "count":count, "successCount":s.ok,
+            "errorCount":s.errors, "cancelCount":s.canceled, "slowCount":s.slow,
+            "maxMs":s.max_ms, "meanMs":s.total_ms / count.max(1)})
+    }
+    pub fn take(&mut self, limit: usize) -> Vec<Value> {
+        (0..limit)
+            .map_while(|_| self.0.pop_first())
+            .map(|((name, bg), s)| Self::row(&name, bg, &s))
+            .collect()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+#[cfg(test)]
+mod ledger_tests {
+    use super::*;
+    #[test]
+    fn bounded_deltas_keep_cancel_separate_and_filter_untrusted_labels() {
+        let mut l = CallLedger::default();
+        l.observe("private.file", false, 1, false, false);
+        l.observe("preview.open", false, 100, false, false);
+        l.observe("preview.open", false, 4000, true, false);
+        l.observe("preview.open", false, 100, true, true);
+        l.observe("preview.open", true, 4000, false, false);
+        assert_eq!(l.snapshot().len(), 2);
+        let rows = l.take(1);
+        let row = &rows[0];
+        assert_eq!(row["count"], 3);
+        assert_eq!(row["meanMs"], 1400);
+        assert_eq!(row["successCount"], 1);
+        assert_eq!(row["errorCount"], 1);
+        assert_eq!(row["slowCount"], 1);
+        assert_eq!(row["cancelCount"], 1);
+        assert_eq!(cloud_meta(row).as_ref(), Some(row));
+        assert_eq!(l.take(2)[0]["slowCount"], 0);
+        assert!(l.is_empty());
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn audit_active_message_names_reach_bounded_ledger() {
+    let mut ledger = CallLedger::default();
+    for method in ["chat.cancel", "agent.rotate", "agent.updateScope", "agent.tools"] {
+        ledger.observe(method, false, 10, false, false);
+    }
+    ledger.observe("chat.userText", false, 10, false, false);
+    assert_eq!(ledger.snapshot().len(), 4);
 }

@@ -8,7 +8,20 @@
   var transferRevision = null;
   var activeChatSends = 0;
   var pollTimer = null;
-  var activeStageBatchId = '';
+  var activeStageBatches = new Set();
+  var stagedBatches = new WeakMap();
+  var sessionGeneration = null;
+  var pollEpoch = 0;
+  var polling = false;
+  var featureRevision = null;
+  var shareClipboard = false;
+  var clipboardDetection = false;
+
+  function rememberSettings(settings) {
+    featureRevision = settings.featureRevision;
+    shareClipboard = settings.shareLinksEnabled === true;
+    clipboardDetection = shareClipboard && settings.clipboardShareDetect === true;
+  }
 
   function secret(title, detail, save) {
     return new Promise(function (resolve) {
@@ -92,8 +105,10 @@
   }
 
   async function syncCursorTip() {
+    var epoch = ++pollEpoch;
     try {
       var res = await request('/api/events?init=1&transfers=revision', undefined, false);
+      if (epoch !== pollEpoch) return;
       if (typeof res.after === 'number') cursor = res.after;
       if (res.transferRevision !== transferRevision) {
         transferRevision = res.transferRevision;
@@ -109,6 +124,9 @@
     }
     try {
       var res = (await request('/api/rpc', json({ method: method, params: params }))).result;
+      if (method === 'auth.status' && res && sessionGeneration === null) sessionGeneration = res.sessionGeneration;
+      if (method === 'auth.login' && res) sessionGeneration = res.sessionGeneration;
+      if (method === 'auth.qrPoll' && res && res.account) sessionGeneration = res.account.sessionGeneration;
       if (method === 'chat.clear' || method === 'auth.login' || method === 'auth.logout' ||
           (method === 'auth.qrPoll' && res && res.state === 'ok')) {
         await syncCursorTip();
@@ -126,8 +144,7 @@
     var payload = JSON.stringify({ batchId: batchId });
     if (useBeacon && navigator.sendBeacon) {
       try {
-        navigator.sendBeacon('/api/upload/abort', new Blob([payload], { type: 'application/json' }));
-        return;
+        if (navigator.sendBeacon('/api/upload/abort', new Blob([payload], { type: 'application/json' }))) return;
       } catch (_) {}
     }
     fetch('/api/upload/abort', {
@@ -139,10 +156,8 @@
   }
 
   window.addEventListener('pagehide', function () {
-    if (activeStageBatchId) {
-      abortStagedBatch(activeStageBatchId, true);
-      activeStageBatchId = '';
-    }
+    activeStageBatches.forEach(function (id) { abortStagedBatch(id, true); });
+    activeStageBatches.clear();
   });
 
   function uploadToHost(file, progress, batchId, relPath, signal) {
@@ -237,7 +252,7 @@
     var paths = [];
     var seenRoots = new Set();
     var batchId = newBatchId();
-    activeStageBatchId = batchId;
+    activeStageBatches.add(batchId);
     var sent = 0;
     var completed = false;
     try {
@@ -264,10 +279,11 @@
         }
       }
       completed = true;
+      stagedBatches.set(paths, batchId);
       return paths;
     } finally {
       if (!completed) abortStagedBatch(batchId, false);
-      if (activeStageBatchId === batchId) activeStageBatchId = '';
+      activeStageBatches.delete(batchId);
       status.remove();
     }
   }
@@ -323,6 +339,7 @@
     var method = message.method;
     var params = message.params || {};
     if (method === 'clipboard.readText') {
+      if (!shareClipboard || (params.background === true && !clipboardDetection)) return { text: '' };
       try {
         if (navigator.clipboard && typeof navigator.clipboard.readText === 'function') {
           var clipText = await navigator.clipboard.readText();
@@ -386,7 +403,11 @@
       window.open(url.href, '_blank', 'noopener,noreferrer');
       return { ok: true };
     }
-    return rpc(method, params);
+    var result = await rpc(method, params);
+    if (result && ['settings.get', 'settings.set', 'features.applyPreset'].indexOf(method) >= 0) {
+      rememberSettings(result);
+    }
+    return result;
   }
 
   async function collectDroppedEntries(entries) {
@@ -449,6 +470,7 @@
       if (staged.length) {
         emit('tauri://drag-drop', {
           paths: staged,
+          targetGeneration: dropTarget && dropTarget.generation,
           targetFid: dropTarget && dropTarget.fid,
           targetName: dropTarget && dropTarget.name
         });
@@ -463,6 +485,9 @@
   });
 
   async function poll() {
+    if (polling) return;
+    polling = true;
+    var epoch = pollEpoch;
     var nextDelay = activeChatSends > 0 ? 250 : 1000;
     try {
       if (unlocked && !document.hidden) {
@@ -470,6 +495,24 @@
           ? '/api/events?init=1&transfers=revision'
           : '/api/events?after=' + cursor + '&transfers=revision';
         var result = await request(route, undefined, false);
+        if (epoch !== pollEpoch) return;
+        if (typeof result.sessionGeneration === 'number' && sessionGeneration !== null &&
+            result.sessionGeneration !== sessionGeneration) {
+          var account = await rpc('auth.status', {});
+          if (epoch !== pollEpoch || !account || account.sessionGeneration !== result.sessionGeneration) return;
+          sessionGeneration = account.sessionGeneration;
+          cursor = result.after;
+          transferRevision = null;
+          emit('qk:auth-changed', account);
+          // Events accumulated before an account switch belong to the previous view.
+          result.chat = [];
+        }
+        if (typeof result.featureRevision === 'number' && result.featureRevision !== featureRevision) {
+          var settings = await rpc('settings.get', {});
+          if (epoch !== pollEpoch) return;
+          rememberSettings(settings);
+          emit('qk:settings-sync', settings);
+        }
         cursor = result.after;
         (result.chat || []).forEach(function (event) { emit('qk:chat-event', event); });
         if (result.transferRevision !== transferRevision) {
@@ -482,14 +525,22 @@
         unlocked = false;
         cursor = null;
         transferRevision = null;
+        featureRevision = null;
+        shareClipboard = false;
+        clipboardDetection = false;
         emit('qk:transfer-access-reset');
       }
     } finally {
-      schedulePoll(nextDelay);
+      polling = false;
+      schedulePoll(activeChatSends > 0 ? 250 : nextDelay);
     }
   }
 
   window.__QDL_WEB_BRIDGE__ = {
+    discardUpload: function (paths) {
+      var id = stagedBatches.get(paths);
+      if (id) { stagedBatches.delete(paths); abortStagedBatch(id, false); }
+    },
     core: { invoke: invoke },
     event: {
       listen: function (event, handler) {

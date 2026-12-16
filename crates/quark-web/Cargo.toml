@@ -1,6 +1,6 @@
 [package]
 name = "quark-web"
-version = "1.5.0-beta.4"
+version = "1.5.0-beta.5"
 edition = "2021"
 license = "AGPL-3.0-only"
 
@@ -10,6 +10,7 @@ proprietary-engine = ["quark-transfer/proprietary-engine"]
 
 [dependencies]
 quark-agent = { path = "../quark-agent" }
+quark-app = { path = "../quark-app" }
 quark-core = { path = "../quark-core" }
 quark-transfer = { path = "../quark-transfer" }
 fs2 = "0.4"

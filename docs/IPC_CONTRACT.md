@@ -81,13 +81,21 @@ interface AccountState {
   avatar?: string;
   memberLabel?: string;   // 如 "普通用户" / "SVIP"
   userId?: string;
+  sessionGeneration: number; // 进程内会话代数，替换账号或登出时改变
+  fastSelected: boolean;      // 本账号主动选择快传优先
+  fastCredReady: boolean;     // 兼容旧界面，仅表示本地网盘会话可用
+  fastReauthRequired: false;  // 旧字段，始终为 false
 }
 
 interface QuotaInfo { total: number; used: number; free: number }
-interface Settings { downloadDir: string; uploadConcurrency: number; downloadConcurrency: number; downloadParallel: number; uploadPartConcurrency: number; theme: 'light' | 'dark' }
+interface Settings { downloadChannel: 'standard' | 'fast'; downloadDir: string; uploadConcurrency: number; downloadConcurrency: number; downloadParallel: number; uploadPartConcurrency: number; theme: 'light' | 'dark' }
 ```
 
 ## 2. `window.qk.auth`
+
+扫码为默认入口，网页登录可作备用。取消或更换二维码后，旧轮询结果不得替换当前会话。快传复用网盘会话，启动时清除旧版的独立授权数据。只使用与请求域和路径匹配、且与网盘身份一致的 Cookie。快传能力由服务端逐次判断。
+
+快传或单次下载凭证被拒绝（包括 HTTP 401 和业务码 31004）时，本次任务回退普通下载。拒绝响应不能更改网盘 Cookie、标记网盘过期或触发扫码。普通网盘请求确认失效时才提示登录。
 
 | 方法 | 签名 | 说明 |
 |---|---|---|
@@ -124,8 +132,8 @@ interface Settings { downloadDir: string; uploadConcurrency: number; downloadCon
 | 方法 | 签名 | 说明 |
 |---|---|---|
 | `list()` | `() => Promise<TransferTask[]>` | 当前全部传输任务快照 |
-| `upload(p)` | `({ localPaths: string[], pdirFid: string }) => Promise<string[]>` | 入队上传，返回任务 id 数组 |
-| `download(p)` | `({ fids: string[], localDir: string, names?: string[], sizes?: number[], relDirs?: (string \| string[])[], share?: { pwdId: string, stoken: string, passcode?: string }, fidTokens?: string[] }) => Promise<string[]>` | 入队下载（支持直连分享外链免转存下载；`share_context` 仅存于后端队列且完成/取消即清除），返回任务 id 数组 |
+| `upload(p)` | `({ localPaths: string[], pdirFid: string, _expectedSessionGeneration?: number }) => Promise<string[]>` | 入队上传，返回任务 id 数组 |
+| `download(p)` | `({ fids: string[], localDir: string, _expectedSessionGeneration?: number, sendToSelf?: boolean, names?: string[], sizes?: number[], relDirs?: (string \| string[])[], share?: { pwdId: string, stoken: string, passcode?: string }, fidTokens?: string[] }) => Promise<string[]>` | 入队下载（支持直连分享外链免转存下载；`share_context` 仅存于后端队列且完成/取消即清除），返回任务 id 数组 |
 | `pause(id)` | `(id: string) => Promise<void>` | 暂停并等待旧执行器退出 |
 | `resume(id)` | `(id: string) => Promise<void>` | 当前进程内继续，下载续用临时文件、上传续用已完成分片 |
 | `retry(id)` | `(id: string) => Promise<void>` | 失败重试 |
@@ -135,6 +143,10 @@ interface Settings { downloadDir: string; uploadConcurrency: number; downloadCon
 | `on('qk:chat-event')` | 对话进度事件（round/assistant_note/tool_start/tool_end/done/error） | Agent 内置对话（0.3.0-alpha，见下方新章节） |
 
 **行为要求**
+- 上传和下载通过 `_expectedSessionGeneration` 传入发起操作时的会话代数。会话过期的请求以 `ABORTED` 结束。兼容旧调用时，后端会在入口固定当前代数。
+- 默认 `standard`。在功能管理或设置中切换通道时，传入 `downloadChannel` 和 `channelGeneration`。开关与当前账号绑定，切换账号后默认普通下载。
+- 仅用户为当前账号开启快传、请求明确指定 `sendToSelf: true` 且为个人网盘文件时，才能尝试发给自己。分享直下不发送。快传不可用时记录回退原因。
+- 每个任务只发起一次自发请求。发送前持久化待确认状态，恢复时沿用已确认的回执。结果不明时使用普通下载。回执和下载凭证不进入前端任务数据或遥测。
 - 上传/下载均在主进程异步执行，`upload()`/`download()` 立即返回，**不得阻塞 UI**。
 - 下载须支持 HTTP Range 断点续传：临时文件 `<name>.qkdownloading` + 同名 `.cfg` 记录进度。
 - 下载瞬时错误最多重试 3 次，链接失效重取；上传在分片级重试，整次预登记不自动重放。未登录、容量不足和无效参数不自动重试。
@@ -154,6 +166,24 @@ interface Settings { downloadDir: string; uploadConcurrency: number; downloadCon
 | `settings.get()` | `() => Promise<Settings>` | 读取设置 |
 | `settings.set(patch)` | `(patch: Partial<Settings>) => Promise<Settings>` | 写入设置 |
 
+### 功能管理
+
+`window.qk.settings.applyPreset(mode)` 接受 `minimal`、`standard`、`advanced` 或 `custom`，返回持久化后的完整设置。逐项修改仍走 `settings.set`。前端使用 `featureRevision` 忽略过期的设置快照。可选入口关闭时返回 `FEATURE_DISABLED`，运行中的传输控制仍可用。Web 预设保留资料目录中仅供桌面使用的配置。
+
+### 分类与预览
+
+单项设置键包括 `mediaPlayback`、`imagePreview`、`textPreview`、`globalCategories` 与 `sessionKeepalive`。播放器不要求安装官方应用。桌面和 Web 均由 Rust 验证会话及功能开关。
+
+| 方法 | 参数 | 返回与约束 |
+| --- | --- | --- |
+| `fs.library` | `{action, ...}` | 固定操作白名单。pins、pin、unpin、common、layout、setLayout、clearLayout、progress、saveProgress、clearProgress、recent、created、saved、shares、expiry、content、scan、digest。各自独立检查开关。修改本机偏好时携带读取时返回的 scope，账号切换后失效。 |
+| `fs.category` | `{cat, page, size, sort}` | cat 支持 video、image、document、audio、package。每页最多 200 条，与目录列表使用相同返回结构。 |
+| `fs.search` | `{keyword, page, size, sort?}` | 服务器排序。切换排序后从第 1 页开始。 |
+| `preview.open` | `{fid, name, size?, quality?}` | 图片、音频返回 ticket、mime、size。视频返回 ticket、source、quality、qualities 和 mime。无可播档位返回 unavailable，前端不可凭会员名称解锁。文本直接返回 text、mime、truncated。字幕设置 subtitle 为 true，返回限长的 encoded。文档以 ticket、pages 和 pending 返回，页面资源按从零开始的序号读取。 |
+| `preview.close` | `{ticket}` | 幂等撤销票据。切换账号、注销、关闭对应模块时也会撤销。 |
+
+票据只在本进程当前会话可用，闲置 30 分钟后过期，每个 Core 最多保留 4 张。Web 使用已认证的 `/api/preview/{ticket}`，桌面使用 `qdl-media` 协议及 `preview_bytes` 二进制消息。视频资源追加 `/play.m3u8` 或分片序号。无效或过期票据返回 404。预览界面不接收远程播放地址或登录凭据。
+
 ## 6. 主进程推送通道（renderer 订阅）
 
 | 通道 | 载荷 | 频率 |
@@ -166,7 +196,7 @@ interface Settings { downloadDir: string; uploadConcurrency: number; downloadCon
 
 **保留**：文件浏览（面包屑 + 列表 + 目录分页加载）、搜索、新建文件夹、移动、复制、重命名、批量删除、上传、下载、传输任务管理、网盘外链导入/直下、云解压与空间分析、回收站管理（查看/恢复/确认清空）、登录/退出、设置（下载目录/并发数/下载通道）。
 
-**禁止出现**：音视频播放器、推广/会员购买/活动入口、自动同步盘、相册/时间线、文档预览转换、加速器。（`0.3.0-alpha` 起批准 Agent 接入与内置对话；`v1.0.0` 起移除独立全盘备份并新增轻量回收站/云解压/空间明细；`v1.4.0` 起新增外链导入与本地剪贴板探测。）
+**禁止出现**：推广/会员购买/活动入口、自动同步盘、相册/时间线、文档预览转换、加速器。（`0.3.0-alpha` 起批准 Agent 接入与内置对话；`v1.0.0` 起移除独立全盘备份并新增轻量回收站/云解压/空间明细；`v1.4.0` 起新增外链导入与本地剪贴板探测。）
 
 ## 8. 视觉要求
 
@@ -209,7 +239,7 @@ interface Settings { downloadDir: string; uploadConcurrency: number; downloadCon
 | `hub.downloadUpdate` | `{ assetKey?, localDir? }` | 需 `serverOptIn=true`；从已验证直链下载安装包并校验 SHA-256，进度经 `qk:update-progress` 推送 |
 | `hub.sendTelemetry` | 脱敏指标对象 | 需开启连接并确认统计上报。经 X25519+AES-256-GCM 加密上报脱敏性能和错误摘要 |
 | `hub.submitFeedback` | `{ category, message, contact?, includeLogs }` | 需 `serverOptIn=true`；端到端加密提交用户反馈（可选附带脱敏诊断日志） |
-| `hub.logPreview` | `{}` | 返回内存环形缓冲区中的脱敏日志供用户发送前预览（纯本地读取） |
+| `hub.logPreview` | `{includeFeedbackContext?, activeTransfers?}` | 仅读取本机。返回 `{logs,calls}`，分别记录脱敏事件与本次进程内的操作汇总。按操作和前后台区分成功、失败、取消、慢调用、平均及最大耗时。 |
 
 正式版关闭连接时，上述网络命令均在 Rust 后端返回 `OPT_IN_REQUIRED`。官方 Beta 的连接和脱敏遥测固定开启，关闭请求返回 `BETA_TELEMETRY_REQUIRED`，正式版中保存的选择继续适用。
 

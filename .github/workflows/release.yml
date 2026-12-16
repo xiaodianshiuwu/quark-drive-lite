@@ -755,8 +755,8 @@ jobs:
             badgeLine,
             '',
             '<table><tr>',
-            '<td width="50%"><img src="https://raw.githubusercontent.com/xiaodianshiuwu/quark-drive-lite/main/docs/assets/workspace-light.png" alt="文件工作台" /></td>',
-            '<td width="50%"><img src="https://raw.githubusercontent.com/xiaodianshiuwu/quark-drive-lite/main/docs/assets/fast-transfer.png" alt="快传与传输队列" /></td>',
+            `<td width="50%"><img src="https://raw.githubusercontent.com/xiaodianshiuwu/quark-drive-lite/v${ver}/docs/assets/modules-fast.png" alt="功能管理中的快传开关（演示数据）" /></td>`,
+            `<td width="50%"><img src="https://raw.githubusercontent.com/xiaodianshiuwu/quark-drive-lite/v${ver}/docs/assets/modules-preview.png" alt="双击预览提示（演示数据）" /></td>`,
             '</tr></table>',
             '',
             section,
@@ -770,14 +770,11 @@ jobs:
             '### 🧭 升级提示与实用指引',
             '',
             isBeta
-              ? '- **升级与回退提示**：正式版用户可继续使用当前稳定版本；如需抢先体验公测，请优先使用应用内一键升级或退出旧版后覆盖启动。Beta 版默认优先测试快传通道，VIP 用户亦可随时在传输列表顶栏或「设置 → 下载通道」一键切回普通通道。'
+              ? '- **升级提示**　请先完全退出旧版本。默认使用普通下载，需要快传时请在「功能管理」中开启「快传优先」。新建个人网盘下载会在「发给自己」留下记录。'
               : '- **应用内无感升级**：`v1.3.7+` 已启用更新服务的桌面用户可直接在应用内通过 **Ed25519 验签**一键升级重启（覆盖旧版前如提示文件占用，请先从托盘 / `⌘Q` 完全退出旧进程）。',
-            '- **Linux 无桌面 Web**：服务器 / NAS 下载对应 `-Web.tar.gz`，解压后执行 `./quark-web` 即可在浏览器使用包含外链导入、扫码登录与高速直下在内的全部核心能力。',
+            '- **Linux 无桌面 Web**　解压对应架构的 `-Web.tar.gz`，运行 `./quark-web`，按启动提示在浏览器打开。',
             '- **交流与反馈（自愿加入）**：QQ 群 **`1054152586`**（夸克网盘项目交流群），也可直接在应用内「反馈」页或 GitHub Issues 留言。',
-            '- **macOS 首次启动**：未签名预编译包若提示「无法验证开发者」，拖入「应用程序」后执行一次即可：',
-            '  ```sh',
-            '  xattr -dr com.apple.quarantine "/Applications/QuarkDriveLite.app"',
-            '  ```',
+            '- **macOS 首次启动**　安装包未经 Apple 公证。请核对下载来源和校验值，再按照系统提示操作。',
             '',
             '<details>',
             '<summary>🔐 完整性校验、开源授权与隐私说明（点击展开）</summary>',

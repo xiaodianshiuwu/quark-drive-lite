@@ -127,34 +127,17 @@ pub(crate) fn earliest_critical_cookie_expiry_ms(doc: &Value) -> Option<i64> {
     earliest
 }
 
-pub(crate) fn aux_creds_present(doc: &Value) -> bool {
-    let aux = &doc["auxAuth"];
-    aux["ticket"].as_str().is_some_and(|s| !s.is_empty())
-        && aux["uid"].as_str().is_some_and(|s| !s.is_empty())
-        && aux["nick"].as_str().is_some_and(|s| !s.is_empty())
+/// Retire the separate authorization material left by older builds.
+/// Never copy a ticket, device ID or an old rejection into the active session.
+pub(crate) fn retire_legacy_auth(doc: &mut Value) -> bool {
+    doc.as_object_mut().is_some_and(|obj| obj.remove("auxAuth").is_some())
 }
 
-pub(crate) fn device_id_or_new(doc: &Value) -> String {
-    if let Some(existing) = doc["auxAuth"]["did"].as_str().filter(|s| !s.is_empty()) {
-        return existing.to_owned();
-    }
-    uuid::Uuid::new_v4().simple().to_string()
-}
-
-pub(crate) fn save_aux_auth(doc: &mut Value, ticket: &str, uid: &str, nick: &str) {
-    let did = device_id_or_new(doc);
-    doc["auxAuth"] = json!({
-        "ticket": ticket,
-        "uid": uid,
-        "nick": nick,
-        "did": did,
-    });
-}
-
-pub(crate) fn clear_aux_auth(doc: &mut Value) {
-    if let Some(obj) = doc.as_object_mut() {
-        obj.remove("auxAuth");
-    }
+pub(crate) fn fast_selected(doc: &Value) -> bool {
+    doc["settings"]["downloadChannel"] == "fast"
+        && doc["expired"] != true
+        && doc["accountBinding"].as_str().is_some_and(|v| !v.is_empty())
+        && doc["fastDownloadBinding"] == doc["accountBinding"]
 }
 
 pub(crate) fn account_state(doc: &Value) -> Value {
@@ -168,7 +151,8 @@ pub(crate) fn account_state(doc: &Value) -> Value {
         "memberLabel": member_label(account),
         "memberTier": normalized_member_tier_token(account["memberTier"].as_str().unwrap_or("")),
         "userId": account["userId"].as_str().unwrap_or(""),
-        "fastCredReady": logged_in && aux_creds_present(doc)
+        "fastCredReady": logged_in,
+        "fastReauthRequired": false
     })
 }
 pub(crate) fn member_label(account: &Value) -> &str {
@@ -344,6 +328,29 @@ fn is_quark_auth_cookie(name: &str) -> bool {
     ) || name.starts_with("__")
 }
 
+/// A browser import may contain unrelated sessions for the two hosts.
+/// Use only unambiguous credentials applicable to both exact request URLs.
+pub(crate) fn shared_login_header(doc: &Value, profile_url: &reqwest::Url) -> Option<String> {
+    let drive = cookie_header_for_path(doc, "/1/clouddrive/config");
+    let profile = cookie_header_for_url(doc, profile_url);
+    fn auth_pairs(header: &str) -> Vec<(&str, &str)> {
+        let mut pairs: Vec<_> = header.split("; ")
+            .filter_map(|pair| pair.split_once('='))
+            .filter(|(name, _)| is_quark_auth_cookie(name))
+            .collect();
+        pairs.sort_unstable();
+        pairs
+    }
+    let pairs = auth_pairs(&drive);
+    if !pairs.iter().any(|(name, value)| matches!(*name, "__pus" | "__puus" | "__kps") && !value.is_empty())
+        || pairs.windows(2).any(|p| p[0].0 == p[1].0)
+        || pairs != auth_pairs(&profile)
+    {
+        return None;
+    }
+    Some(profile)
+}
+
 pub(crate) fn summarize_set_cookie_names(headers: &[String]) -> Vec<String> {
     let mut out = Vec::new();
     for raw in headers {
@@ -513,13 +520,12 @@ pub(crate) fn merge_set_cookie_for_host(
     true
 }
 pub(crate) fn settings(doc: &Value) -> Value {
-    merge_settings(
-        json!({
+    let mut defaults = json!({
             "downloadDir":dirs::download_dir().unwrap_or_else(std::env::temp_dir).to_string_lossy(),
             "askDownloadDir":false,
             "uploadConcurrency":3,
             "downloadConcurrency":2,
-            "downloadChannel":"fast",
+            "downloadChannel":"standard",
             "downloadParallel":16,
             "backgroundMetadataTimeoutSeconds":6,
             "downloadStrategy":"auto",
@@ -537,14 +543,19 @@ pub(crate) fn settings(doc: &Value) -> Value {
             "clipboardShareDetect":true,
             "viewMode":"list",
             "sortBy":"file_type:asc,updated_at:desc"
-        }),
-        doc["settings"].clone(),
-    )
+        });
+    crate::features::legacy_defaults(&mut defaults);
+    let mut result = merge_settings(defaults, doc["settings"].clone());
+    if !fast_selected(doc) {
+        result["downloadChannel"] = json!("standard");
+    }
+    result
 }
 pub(crate) fn merge_settings(mut base: Value, patch: Value) -> Value {
     let Some(p) = patch.as_object() else {
         return base;
     };
+    crate::features::merge(&mut base, p);
     if let Some(dir) = p
         .get("downloadDir")
         .and_then(Value::as_str)
@@ -592,15 +603,6 @@ pub(crate) fn merge_settings(mut base: Value, patch: Value) -> Value {
     if let Some(theme) = p.get("theme") {
         base["theme"] = json!(if theme == "dark" { "dark" } else { "light" });
     }
-    if let Some(ai_beta) = p.get("aiBetaEnabled").and_then(Value::as_bool) {
-        base["aiBetaEnabled"] = json!(ai_beta);
-    }
-    if let Some(ball) = p.get("floatingTransferBall").and_then(Value::as_bool) {
-        base["floatingTransferBall"] = json!(ball);
-    }
-    if let Some(unarchive_win) = p.get("floatingUnarchiveWindow").and_then(Value::as_bool) {
-        base["floatingUnarchiveWindow"] = json!(unarchive_win);
-    }
     if let Some(channel @ ("stable" | "beta")) = p.get("updateChannel").and_then(Value::as_str) {
         base["updateChannel"] = json!(channel);
     }
@@ -618,9 +620,6 @@ pub(crate) fn merge_settings(mut base: Value, patch: Value) -> Value {
     }
     if let Some(tut) = p.get("tutorialSeen").and_then(Value::as_bool) {
         base["tutorialSeen"] = json!(tut);
-    }
-    if let Some(detect) = p.get("clipboardShareDetect").and_then(Value::as_bool) {
-        base["clipboardShareDetect"] = json!(detect);
     }
     if let Some(view_mode) = p
         .get("viewMode")
@@ -908,7 +907,7 @@ mod tests {
         assert_eq!(defaults["downloadParallel"], 16);
         assert_eq!(defaults["uploadConcurrency"], 3);
         assert_eq!(defaults["uploadPartConcurrency"], 4);
-        assert_eq!(defaults["downloadChannel"], "fast");
+        assert_eq!(defaults["downloadChannel"], "standard");
         assert_eq!(defaults["downloadStrategy"], "auto");
         let patched = merge_settings(defaults, json!({"downloadStrategy":"parallel"}));
         assert_eq!(patched["downloadStrategy"], "parallel");

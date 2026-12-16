@@ -75,6 +75,12 @@ test('Web server serves the desktop renderer and protects its headless RPC', { t
   const rpc = async (method, params = {}) => (await post('/api/rpc', { method, params }, { Cookie })).json();
   assert.equal((await rpc('app.info')).result.runtime, 'Web + Rust');
   assert.equal((await rpc('auth.status')).result.loggedIn, false);
+  assert.equal((await fetch(base + '/api/preview/missing/play.m3u8')).status, 401);
+  assert.equal((await fetch(base + '/api/preview/missing/play.m3u8', { headers: { Cookie } })).status, 404);
+  assert.equal((await rpc('preview.open', { fid: 'test', name: 'test.mp4' })).error.code, 'FEATURE_DISABLED');
+  assert.equal((await rpc('fs.library', { action: 'shares' })).error.code, 'FEATURE_DISABLED');
+  assert.equal((await rpc('preview.open', { fid: 'file', name: 'file.docx' })).error.code, 'FEATURE_DISABLED');
+  assert.equal((await rpc('fs.category', { cat: 'video' })).error.code, 'FEATURE_DISABLED');
   assert.equal((await rpc('auth.login', { cookie: '[]' })).error.code, 'INVALID_ARG');
   const initial = (await rpc('transfer.sync')).result;
   assert.equal(initial.full, true);
@@ -153,8 +159,8 @@ test('Web server serves the desktop renderer and protects its headless RPC', { t
   t.after(() => mockAi.close());
 
   const browserProfile = await mkdtemp(join(tmpdir(), 'qdl-web-chrome-'));
-  const browser = spawn(browserPath, ['--headless', '--no-first-run', '--no-default-browser-check',
-    '--remote-debugging-port=0', '--user-data-dir=' + browserProfile, base], { stdio: 'ignore' });
+  const browser = spawn(browserPath, ['--headless', '--disable-gpu', '--no-proxy-server', '--disable-extensions', '--use-mock-keychain', '--no-first-run', '--no-default-browser-check',
+    '--remote-debugging-port=0', '--user-data-dir=' + browserProfile, 'about:blank'], { stdio: 'ignore' });
   t.after(async () => {
     if (browser.pid && browser.exitCode == null && browser.signalCode == null) {
       const stopped = once(browser, 'close');
@@ -168,7 +174,7 @@ test('Web server serves the desktop renderer and protects its headless RPC', { t
   const port = await wait(() => readFile(join(browserProfile, 'DevToolsActivePort'), 'utf8')
     .then(data => data.split('\n')[0]).catch(() => null));
   const page = await wait(() => fetch('http://127.0.0.1:' + port + '/json/list')
-    .then(response => response.json()).then(list => list.find(entry => entry.type === 'page' && entry.url.startsWith(base))));
+    .then(response => response.json()).then(list => list.find(entry => entry.type === 'page' && entry.url === 'about:blank')));
   const socket = new WebSocket(page.webSocketDebuggerUrl);
   await new Promise((resolve, reject) => {
     socket.addEventListener('open', resolve, { once: true });
@@ -191,6 +197,19 @@ test('Web server serves the desktop renderer and protects its headless RPC', { t
       socket.send(JSON.stringify({ id, method: 'Runtime.evaluate', params: { expression, returnByValue: true, awaitPromise: true } }));
     });
   }
+  await new Promise((resolve, reject) => {
+    const id = ++requestId;
+    const navigated = event => {
+      const reply = JSON.parse(event.data);
+      if (reply.id !== id) return;
+      socket.removeEventListener('message', navigated);
+      const failure = reply.error?.message || reply.result?.errorText;
+      if (failure) reject(new Error(failure));
+      else resolve();
+    };
+    socket.addEventListener('message', navigated);
+    socket.send(JSON.stringify({ id, method: 'Page.navigate', params: { url: base } }));
+  });
   await wait(() => evaluate('!!document.querySelector("dialog[open] input[type=password]")'));
   await evaluate(`(() => {
     const modal = document.querySelector('dialog[open]');
@@ -202,20 +221,41 @@ test('Web server serves the desktop renderer and protects its headless RPC', { t
   // W08: profileInfo.active exposed and desktop float settings hidden in Web runtime
   const activeProfile = await evaluate('window.qk.app.profileInfo().then(p => p.active)');
   assert.equal(activeProfile, profile);
+  assert.equal(await evaluate('QKUI.state.settings.featurePreset'), 'minimal');
+  assert.equal(await evaluate('!!window.QDLFeatureFactories.ai'), false);
+  await wait(() => evaluate('!!document.getElementById("tut-btn-skip")'));
+  await evaluate('document.getElementById("tut-btn-skip").click()');
+  if ((await rpc('hub.config')).result.available) {
+    await wait(() => evaluate('!!document.getElementById("optin-btn-decline")'));
+    await evaluate('document.getElementById("optin-btn-decline").click()');
+  }
+  await wait(() => evaluate('document.getElementById("feature-welcome").hidden === false'));
+  await evaluate("document.querySelector('[data-feature-welcome=standard]').click()");
+  await wait(() => evaluate('QKUI.state.settings.featurePreset === "standard"'));
+  assert.equal(await evaluate('QKUI.state.settings.cloudArchiveEnabled && QKUI.state.settings.shareLinksEnabled'), true);
+  assert.equal(await evaluate('window.QDLFeatureFactories.archive === undefined'), true);
+  assert.equal(await evaluate('!!window.Hls || !!window.QDLFeatureFactories.preview'), false);
+  assert.equal(await evaluate('QKUI.state.settings.mediaPlayback && QKUI.state.settings.globalCategories'), true);
+  assert.equal(await evaluate('QKUI.state.settings.folderLayout && QKUI.state.settings.documentPreview && !QKUI.state.settings.myShares'), true);
+  assert.equal(await evaluate('!!QDLFeatureFactories.library'), false);
+  assert.equal(await evaluate('typeof QKAPI.fs.library === "function" && typeof QKAPI.auth.qrStart === "function"'), true);
   await evaluate('QKUI.setView("settings")');
   assert.equal(await evaluate('QKUI.state.view'), 'settings');
   assert.equal(await evaluate('Boolean(document.getElementById("btn-hub-check"))'), true);
-  assert.equal(await evaluate('document.getElementById("row-float-ball").hidden'), true);
-  assert.equal(await evaluate('document.getElementById("row-float-unarchive").hidden'), true);
+  assert.equal(await evaluate('document.getElementById("set-float-ball").closest(".setrow").hidden'), true);
+  assert.equal(await evaluate('document.getElementById("set-float-unarchive").closest(".setrow").hidden'), true);
 
   // W03: aiBetaEnabled=false keeps gateway suspended/disabled
-  await evaluate('document.querySelector("[data-ai-beta=\\"off\\"]")?.click()');
-  const agentDisabled = await evaluate('window.qk.agent.status().then(s => ({ enabled: s.enabled, running: s.running }))');
-  assert.equal(agentDisabled.running, false);
+  await evaluate('QKUI.setView("features")');
+  const agentDisabled = await evaluate('window.qk.agent.status().then(() => false, () => true)');
+  assert.equal(agentDisabled, true);
+  assert.equal((await rpc('agent.status')).error.code, 'FEATURE_DISABLED');
 
   // W04: Enable AI Beta, save mock OpenAI config, send message -> exactly 1 assistant bubble, then clear
-  await evaluate('document.querySelector("#set-ai-beta [data-ai-beta=\\"on\\"]").click()');
+  await evaluate('document.getElementById("set-ai-beta").click()');
   await wait(() => evaluate('document.querySelector("[data-view=\\"chat\\"]") && !document.querySelector("[data-view=\\"chat\\"]").hidden'));
+  await evaluate('QKUI.setView("settings")');
+  await wait(() => evaluate('QKUI.state.settings.aiBetaEnabled && !!document.getElementById("agent-status-text")'));
   await evaluate('QKUI.setView("chat")');
   await wait(() => evaluate('QKUI.state.view === "chat" && !!document.getElementById("chat-base-url")'));
   await evaluate(`(() => {
@@ -235,4 +275,25 @@ test('Web server serves the desktop renderer and protects its headless RPC', { t
   assert.equal(await evaluate('document.querySelectorAll("#chat-messages .chat-msg-assistant").length'), 1);
   await evaluate('document.getElementById("chat-btn-clear").click()');
   await wait(() => evaluate('document.getElementById("chat-messages").textContent.includes("暂无对话") && !QKUI.state.chat?.sending'));
+  // Apply from a second client and let the browser receive the change through its normal poll.
+  await rpc('features.applyPreset', { mode: 'minimal' });
+  await wait(() => evaluate('!QKUI.state.settings.aiBetaEnabled && !document.getElementById("chat-input")'));
+  // A preset that turns off the active assistant returns to its switch in Feature Management.
+  assert.equal(await evaluate('document.getElementById("set-ai-beta").checked'), false);
+  assert.equal(await evaluate('QKUI.state.view'), 'features');
+  assert.equal((await rpc('agent.status')).error.code, 'FEATURE_DISABLED');
+
+  // A stale write must fail even before the next poll.
+  const old = (await rpc('auth.status')).result.sessionGeneration;
+  // Another client ends the session while this tab remains open.
+  const generation = (await rpc('auth.status')).result.sessionGeneration;
+  assert.equal(await evaluate('QKUI.state.account.sessionGeneration'), generation);
+  assert.equal((await rpc('auth.logout')).result, null);
+  const next = (await rpc('auth.status')).result.sessionGeneration;
+  assert.notEqual(next, generation);
+  assert.equal((await rpc('fs.mkdir', { _expectedSessionGeneration: old })).error.code, 'ABORTED');
+  const afterLogout = await fetch(base+'/api/events?after=0&transfers=revision',{headers:{Cookie}}).then(r => r.json());
+  assert.equal(afterLogout.sessionGeneration, next, 'web events must expose session changes');
+  await wait(() => evaluate('QKUI.state.account.sessionGeneration === ' + next));
+  assert.equal(await evaluate('QKUI.state.account.loggedIn'), false);
 });

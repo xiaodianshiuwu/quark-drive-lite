@@ -15,7 +15,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 
 const {
-  html, appSrc, apiSrc, stylesSrc,
+  html, appSrc, aiSrc, apiSrc, stylesSrc,
   loadApi, fakeQk, bootApp, plain,
   UNCONFIGURED_CHAT, CONFIGURED_CHAT
 } = require('./renderer-harness');
@@ -72,7 +72,7 @@ function referencedIds() {
   const refs = new Set();
   const re = /(?:\$\(|getElementById\()\s*'([^']+)'/g;
   let m;
-  while ((m = re.exec(appSrc)) !== null) refs.add(m[1]);
+  while ((m = re.exec(appSrc + aiSrc)) !== null) refs.add(m[1]);
   return refs;
 }
 
@@ -80,7 +80,7 @@ function dynamicIds() {
   const ids = new Set();
   const re = /\.id\s*=\s*'([^']+)'/g;
   let m;
-  while ((m = re.exec(appSrc)) !== null) ids.add(m[1]);
+  while ((m = re.exec(appSrc + aiSrc)) !== null) ids.add(m[1]);
   return ids;
 }
 
@@ -90,12 +90,12 @@ function stripComments(source) {
 
 /** app.js 中「对话（Chat 视图）」代码段（含块注释起始符）。 */
 function chatSectionSource() {
-  const startMarker = appSrc.indexOf('* 对话（Chat 视图）');
-  const endMarker = appSrc.search(/\* 设置\r?\n/);
-  const start = startMarker > 0 ? appSrc.lastIndexOf('/*', startMarker) : -1;
-  const end = endMarker > 0 ? appSrc.lastIndexOf('/*', endMarker) : -1;
+  const startMarker = aiSrc.indexOf('* 对话（Chat 视图）');
+  const endMarker = aiSrc.indexOf('  var removeAgent =');
+  const start = startMarker > 0 ? aiSrc.lastIndexOf('/*', startMarker) : -1;
+  const end = endMarker > 0 ? aiSrc.lastIndexOf('/*', endMarker) : -1;
   assert.ok(start >= 0 && end > start, 'app.js 中未找到对话视图代码段');
-  return appSrc.slice(start, end);
+  return aiSrc.slice(start, end);
 }
 
 /* ==================================================================== *
@@ -136,13 +136,13 @@ test('导航新增「对话」项（位于传输列表与设置之间），对�
 });
 
 test('隐私与工具说明文案齐全，渲染不使用 innerHTML，样式类真实存在', () => {
-  assert.ok(appSrc.includes('API Key 只写入本机加密存储') ||
+  assert.ok(aiSrc.includes('API Key 只写入本机加密存储') ||
     html.includes('API Key 只写入本机加密存储'), '缺少 API Key 存储说明');
   assert.ok(html.includes('工具结果已脱敏'), '缺少脱敏说明');
   assert.ok(html.includes('与「Agent 接入」完全相同'), '缺少工具授权同源说明');
-  assert.ok(appSrc.includes('请先配置大模型'), '缺少未配置时的引导文案');
-  assert.ok(appSrc.includes('（模型没有返回内容）'), '缺少空回复兜底文案');
-  assert.ok(appSrc.includes('已达到轮次上限'), '缺少轮次上限文案');
+  assert.ok(aiSrc.includes('请先配置大模型'), '缺少未配置时的引导文案');
+  assert.ok(aiSrc.includes('（模型没有返回内容）'), '缺少空回复兜底文案');
+  assert.ok(aiSrc.includes('已达到轮次上限'), '缺少轮次上限文案');
 
   const chatCode = stripComments(chatSectionSource());
   assert.ok(!chatCode.includes('innerHTML'), '对话渲染不得使用 innerHTML');
@@ -224,7 +224,7 @@ test('base 桥（真实 alpha 过渡形态）下 chat.* 返回 NO_BRIDGE，onEve
  * C. 真实渲染与交互
  * ==================================================================== */
 
-test('AI 对话默认关闭（Beta 测试功能）：隐藏入口并拦截直达，手动在设置开启后才可进入对话', async () => {
+test('AI 对话默认关闭（Beta 测试功能）：隐藏入口并拦截直达，手动在功能管理开启后才可进入对话', async () => {
   const navChatMatch = html.match(/id="nav-chat"[\s\S]*?<\/button>/);
   assert.ok(navChatMatch && navChatMatch[0].includes('Beta'), 'index.html 侧边栏对话入口应标注 Beta');
   const viewChatIdx = html.indexOf('id="view-chat"');
@@ -235,7 +235,7 @@ test('AI 对话默认关闭（Beta 测试功能）：隐藏入口并拦截直达
 
   // 未开启时尝试切入 chat 视图，应被拦回设置页且不发任何 chat.* 调用
   await app.openChat();
-  assert.equal(app.ui.state.view, 'settings', '未开启 AI Beta 时进入对话应引导回设置页');
+  assert.equal(app.ui.state.view, 'features', '未开启 AI Beta 时进入对话应引导至功能管理');
   assert.equal(app.$('view-chat').hidden, true);
   assert.deepEqual(app.chatCalls(), [], 'AI Beta 关闭时不得发起 chat.* 调用');
 
@@ -248,22 +248,29 @@ test('AI 对话默认关闭（Beta 测试功能）：隐藏入口并拦截直达
   assert.equal(app.text('chat-card-status'), 'deepseek-chat · api.deepseek.com/v1');
 });
 
-test('未注入桥接层：对话视图整块降级，输入禁用，不发起任何 chat 调用', async () => {
+test('未注入桥接层时保持 AI 视图未挂载，不加载功能脚本或发出请求', async () => {
   const app = await bootApp({ bridge: 'none' });
+  assert.equal(app.$('view-chat').hidden, true);
+  assert.equal(app.$('chat-card'), null);
+  assert.equal(app.loadedFeatureAssets.includes('feature-ai.js'), false);
+  assert.deepEqual(app.chatCalls(), []);
+});
 
-  assert.equal(app.$('nav-chat').hidden, true);
-  assert.ok(app.$('chat-card').hasClass('chat-off'));
-  assert.equal(app.text('chat-card-status'), '未注入桥接层');
-  assert.ok(app.text('chat-card-hint').includes('window.qk 不存在'));
-  assert.ok(app.text('chat-messages').includes('未注入桥接层，无法读取对话历史'));
-  assert.ok(app.text('chat-status').includes('未注入桥接层，无法使用对话'));
-  assert.equal(app.$('chat-input').disabled, true);
-  assert.equal(app.$('chat-btn-send').disabled, true);
-  assert.equal(app.$('chat-btn-save').disabled, true);
-  assert.equal(app.$('chat-btn-test').disabled, true);
-  assert.equal(app.$('chat-btn-models').disabled, true);
-  assert.equal(app.$('chat-btn-clear').disabled, true);
-  assert.deepEqual(app.chatCalls(), [], '未注入桥接层时不得发起 chat.* 调用');
+test('关闭 AI 会卸载在途对话，旧结果不会回到重新打开的界面', async () => {
+  let finish;
+  const pending = new Promise(resolve => { finish = resolve; });
+  const app = await bootApp({ aiBetaEnabled: true, chatStatus: CONFIGURED_CHAT, sendImpl: () => pending });
+  await app.openChat();
+  await app.typeAndSend(app.$('chat-input'), '关闭前发出的消息');
+  await app.openSettings();
+  await app.disableAiBeta();
+  assert.equal(app.$('chat-messages'), null);
+  await app.enableAiBeta();
+  await app.openChat();
+  finish({ reply: '过期的会话回复' });
+  await app.flush();
+  assert.ok(!app.text('chat-messages').includes('过期的会话回复'));
+  assert.equal(app.loadedFeatureAssets.filter(name => name === 'feature-ai.js').length, 1);
 });
 
 test('base 桥（命令未接线）：显示「对话命令未接线」，不发起 chat 调用', async () => {

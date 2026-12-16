@@ -39,7 +39,7 @@
   var platform = /Mac/i.test(global.navigator.platform) ? 'darwin' :
     (/Win/i.test(global.navigator.platform) ? 'win32' : 'linux');
   var api = {
-    auth: {}, coupon: {}, fs: {}, archive: {}, recycle: {}, share: {}, clipboard: {}, transfer: {}, dialog: {}, settings: {},
+    preview: { open: method("preview.open"), close: method("preview.close") }, auth: {}, coupon: {}, fs: {}, archive: {}, recycle: {}, share: {}, clipboard: {}, transfer: {}, dialog: {}, settings: {},
     agent: {}, chat: {}, hub: {},
     platform: platform, runtime: web ? 'web' : 'tauri',
     app: {
@@ -63,10 +63,11 @@
     api.coupon[name] = method('coupon.' + name);
   });
   api.auth.onChange = function (cb) { return listen('qk:auth-changed', cb); };
-  ['list', 'search', 'mkdir', 'rename', 'move', 'copy', 'remove', 'taskStatus', 'revertRevision', 'storageDetail'].forEach(function (name) {
+  ['list', 'search', 'category', 'library', 'mkdir', 'rename', 'move', 'copy', 'remove', 'taskStatus', 'revertRevision', 'storageDetail'].forEach(function (name) {
     api.fs[name] = method('fs.' + name);
   });
-  ['info', 'crumbs', 'revisions'].forEach(function (name) { api.fs[name] = method('fs.' + name, 'fid'); });
+  api.fs.revisions = function (fid) { return call('fs.revisions', typeof fid === 'object' ? fid : { fid: fid }); };
+  ['info', 'crumbs'].forEach(function (name) { api.fs[name] = method('fs.' + name, 'fid'); });
   api.fs.dirDetail = function (fid, options) {
     return call('fs.dirDetail', options && options.background ? { fid: fid, background: true } : { fid: fid });
   };
@@ -114,6 +115,7 @@
   };
   api.settings.get = method('settings.get');
   api.settings.set = method('settings.set');
+  api.settings.applyPreset = method('features.applyPreset', 'mode');
   // 外部 Agent 接入（crates/quark-agent 的 runtime.handle 分发；方法名与其 match 分支一致）。
   ['status', 'enable', 'disable', 'rotate'].forEach(function (name) {
     api.agent[name] = method('agent.' + name);

@@ -35,7 +35,7 @@ Quark Drive Lite 使用并依赖下列第三方开源软件与对照材料。所
 
 ## 3. Node.js 开发期构建依赖（`package-lock.json`，不随桌面客户端分发）
 
-共 12 个锁定包（均为开发/打包期 CLI 工具）：
+共 13 个锁定包（均为开发/打包期 CLI 工具）：
 
 | 包名 | 版本 | 许可证 | 类型 |
 |---|---|---|---|
@@ -51,6 +51,7 @@ Quark Drive Lite 使用并依赖下列第三方开源软件与对照材料。所
 | `@tauri-apps/cli-win32-arm64-msvc` | `2.12.3` | `Apache-2.0 OR MIT` | devDependency |
 | `@tauri-apps/cli-win32-ia32-msvc` | `2.12.3` | `Apache-2.0 OR MIT` | devDependency |
 | `@tauri-apps/cli-win32-x64-msvc` | `2.12.3` | `Apache-2.0 OR MIT` | devDependency |
+| `hls.js` | `1.7.5` | `Apache-2.0` | devDependency |
 
 ## 4. 全部锁定 Rust 外部依赖清单（共 547 项）
 

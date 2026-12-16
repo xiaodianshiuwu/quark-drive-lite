@@ -172,7 +172,7 @@ pub(crate) fn parse_share_text(raw: &str) -> Vec<Value> {
 
 impl Core {
     pub(crate) async fn share_call(&self, method: &str, params: Value) -> Result<Value> {
-        let generation = self.session_generation();
+        let generation = self.request_generation(&params)?;
         match method {
             "share.parse" => {
                 let text = params["text"]

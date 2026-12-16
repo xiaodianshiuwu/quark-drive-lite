@@ -26,6 +26,7 @@ const STYLES_PATH = path.join(ROOT, 'src/renderer/styles.css');
 
 const html = fs.readFileSync(HTML_PATH, 'utf8');
 const appSrc = fs.readFileSync(APP_PATH, 'utf8');
+const aiSrc = fs.readFileSync(path.join(path.dirname(APP_PATH), 'feature-ai.js'), 'utf8');
 const apiSrc = fs.readFileSync(API_PATH, 'utf8');
 const virtualSrc = fs.readFileSync(VIRTUAL_PATH, 'utf8');
 const stylesSrc = fs.readFileSync(STYLES_PATH, 'utf8');
@@ -78,7 +79,8 @@ function parseHtml(source, doc) {
     const node = doc.createElement(opening.toLowerCase());
     const attrs = parseAttributes(m[3] || '');
     for (const key of Object.keys(attrs)) node.setAttribute(key, attrs[key]);
-    stack[stack.length - 1].appendChild(node);
+    const parent = stack[stack.length - 1];
+    (parent.content || parent).appendChild(node);
     if (!VOID_TAGS.has(node.tagName) && !token.endsWith('/>')) stack.push(node);
   }
   return root;
@@ -221,6 +223,15 @@ class Element {
   }
   hasClass(name) { return this.classList.has(name); }
 
+  get childNodes() { return this.children; }
+  cloneNode(deep) {
+    const copy = new Element(this.tagName);
+    for (const [name, value] of Object.entries(this.attributes)) copy.setAttribute(name, value);
+    copy.ownText = this.ownText;
+    if (deep) this.children.forEach((child) => copy.appendChild(child.cloneNode(true)));
+    return copy;
+  }
+
   /* ---- 树 ---- */
   appendChild(node) {
     if (!node) return node;
@@ -340,7 +351,11 @@ class Document extends Element {
     this.documentElement.appendChild(this.body);
     this.appendChild(this.documentElement);
   }
-  createElement(tag) { return new Element(tag); }
+  createElement(tag) {
+    const element = new Element(tag);
+    if (tag === 'template') element.content = new Element('#fragment');
+    return element;
+  }
   createElementNS(_ns, tag) { return new Element(tag); }
   createTextNode(text) { const n = new Element('#text'); n.textContent = String(text); return n; }
   getElementById(id) {
@@ -522,6 +537,21 @@ async function bootApp(opts = {}) {
     qk.settings.set = (patch) => {
       calls.push({ ns: 'settings', name: 'set', args: [patch] });
       Object.assign(settingsState, clone(patch || {}));
+      return Promise.resolve(clone(settingsState));
+    };
+    qk.settings.applyPreset = (mode) => {
+      calls.push({ ns: 'settings', name: 'applyPreset', args: [mode] });
+      if (mode !== 'custom') {
+        Object.assign(settingsState, {
+          shareLinksEnabled: mode !== 'minimal',
+          cloudArchiveEnabled: mode !== 'minimal',
+          clipboardShareDetect: mode === 'advanced',
+          floatingTransferBall: mode === 'advanced',
+          floatingUnarchiveWindow: mode === 'advanced',
+          aiBetaEnabled: mode === 'advanced'
+        });
+      }
+      Object.assign(settingsState, { featurePreset: mode, featuresConfigured: true });
       return Promise.resolve(clone(settingsState));
     };
     qk.fs.list = (p) => Promise.resolve({ list: [], total: 0, page: (p && p.page) || 1, size: 100, hasMore: false });
@@ -744,7 +774,7 @@ async function bootApp(opts = {}) {
     document: doc,
     location: win.location,
     navigator: win.navigator,
-    performance,
+    performance, AbortController,
     console,
     setTimeout,
     clearTimeout,
@@ -759,6 +789,18 @@ async function bootApp(opts = {}) {
   sandbox.self = win;
   vm.createContext(sandbox);
 
+  const loadedFeatureAssets = [];
+  const appendToBody = doc.body.appendChild.bind(doc.body);
+  doc.body.appendChild = (element) => {
+    const result = appendToBody(element);
+    if (element.tagName === 'script' && /^feature-[a-z]+\.js$/.test(element.src || '')) {
+      const feature = path.join(path.dirname(APP_PATH), element.src);
+      loadedFeatureAssets.push(element.src);
+      vm.runInContext(fs.readFileSync(feature, 'utf8'), sandbox, { filename: feature });
+      element.onload();
+    }
+    return result;
+  };
   vm.runInContext(apiSrc, sandbox, { filename: API_PATH });
   vm.runInContext(virtualSrc, sandbox, { filename: VIRTUAL_PATH });
   vm.runInContext(appSrc, sandbox, { filename: APP_PATH });
@@ -816,6 +858,7 @@ async function bootApp(opts = {}) {
   }
 
   return {
+    loadedFeatureAssets,
     calls,
     doc,
     win,
@@ -844,16 +887,19 @@ async function bootApp(opts = {}) {
     openSettings: async () => { ui.setView('settings'); await flush(); await flush(); await flush(); },
     openChat: async () => { ui.setView('chat'); await flush(); await flush(); await flush(); },
     enableAiBeta: async () => {
-      ui.setView('settings'); await flush();
-      const onBtn = $('set-ai-beta').querySelector('[data-ai-beta="on"]');
-      assert.ok(onBtn, '缺少 AI Beta 开启按钮');
-      await click(onBtn);
+      ui.setView('features'); await flush();
+      const input = $('set-ai-beta');
+      input.checked = true;
+      input.dispatchEvent({ type: 'change' });
+      await flush(); await flush();
+      ui.setView('settings'); await flush(); await flush();
     },
     disableAiBeta: async () => {
-      ui.setView('settings'); await flush();
-      const offBtn = $('set-ai-beta').querySelector('[data-ai-beta="off"]');
-      assert.ok(offBtn, '缺少 AI Beta 关闭按钮');
-      await click(offBtn);
+      ui.setView('features'); await flush();
+      const input = $('set-ai-beta');
+      input.checked = false;
+      input.dispatchEvent({ type: 'change' });
+      await flush(); await flush();
     },
     /** 当前仍在挂着的周期回调数（app.js 的 setInterval 句柄）。 */
     timerCount: () => timers.size,
@@ -874,7 +920,7 @@ async function bootApp(opts = {}) {
 module.exports = {
   ROOT,
   HTML_PATH, APP_PATH, API_PATH, VIRTUAL_PATH, STYLES_PATH,
-  html, appSrc, apiSrc, virtualSrc, stylesSrc,
+  html, appSrc, aiSrc, apiSrc, virtualSrc, stylesSrc,
   loadApi, fakeQk, bootApp, flush, plain, clone,
   Document, Element,
   BASE_AGENT_STATUS, BASE_JOURNAL, BASE_MCP,

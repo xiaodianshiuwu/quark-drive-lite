@@ -1,7 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use quark_agent::host::ToolHost;
-use quark_agent::runtime::AgentRuntime;
+use quark_app::{agent::AgentModule, settings::FeatureSettings};
 use quark_core::{
     hub::{HubClient, HubConfig},
     Core, Error, Result,
@@ -31,7 +30,8 @@ struct State {
     core: Core,
     transfers: TransferManager,
     /// Agent 子系统（工具层 + 网关 + 内置对话）。
-    agent: Arc<AgentRuntime>,
+    agent: Arc<AgentModule>,
+    features: Arc<FeatureSettings>,
     /// 可选作者服务器客户端（默认关闭，未开启时零外传）。
     hub: HubClient,
     /// L2 前端签名热更新状态与看门狗确认标记。
@@ -51,7 +51,7 @@ struct State {
     _profile_lock: Arc<std::fs::File>,
 }
 
-const HOT_UI_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src ipc: http://ipc.localhost https://ipc.localhost; object-src 'none'; frame-src 'none'; base-uri 'none'; form-action 'none'";
+const HOT_UI_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' qdl-media: http://qdl-media.localhost https://qdl-media.localhost data:; media-src 'self' blob: qdl-media: http://qdl-media.localhost https://qdl-media.localhost; connect-src ipc: http://ipc.localhost https://ipc.localhost; object-src 'none'; frame-src 'none'; base-uri 'none'; form-action 'none'";
 
 fn hot_ui_entry_url() -> tauri::Url {
     #[cfg(target_os = "windows")]
@@ -263,6 +263,14 @@ fn sync_floating_window(app: &tauri::AppHandle, label: &str, enabled: bool) {
 }
 
 #[tauri::command]
+async fn preview_bytes(window:tauri::WebviewWindow,state:tauri::State<'_,State>,id:String) -> Result<tauri::ipc::Response> {
+    if !trusted(&window) { return Err(Error::new("FORBIDDEN","仅限主窗口使用")); }
+    let part=state.core.preview_part(&id,None,false).await;
+    if part.status!=200 { return Err(Error::new("PREVIEW","播放片段请求失败")); }
+    Ok(tauri::ipc::Response::new(part.bytes))
+}
+
+#[tauri::command]
 async fn qk_call(
     window: tauri::WebviewWindow,
     app: tauri::AppHandle,
@@ -398,6 +406,9 @@ async fn qk_call_inner(
         return Ok(Value::Null);
     }
     if method == "clipboard.readText" {
+        if !state.core.feature_enabled(quark_core::features::Feature::Clipboard) {
+            return Err(quark_core::features::disabled());
+        }
         let text = tokio::time::timeout(
             Duration::from_millis(600),
             tokio::task::spawn_blocking(read_clipboard_text_native),
@@ -710,7 +721,7 @@ async fn qk_call_inner(
             "hub.logPreview" => {
                 let active = collect_active_transfer_hints(&state.transfers);
                 let slice = (!active.is_empty()).then_some(active.as_slice());
-                Ok(json!({ "logs": state.hub.feedback_log_preview(slice) }))
+                Ok(json!({ "logs": state.hub.feedback_log_preview(slice), "calls": state.hub.call_summary() }))
             }
             "hub.recordEvent" => {
                 quark_core::diagnostics::record_renderer_event(&state.hub, &params);
@@ -763,43 +774,24 @@ async fn qk_call_inner(
         }
         state.transfers.pause_all().await?;
     }
-    let ai_beta_patched = method == "settings.set" && params.get("aiBetaEnabled").is_some();
     let mut result = if method.starts_with("agent.") || method.starts_with("chat.") {
         // 事件回调：对话过程中的工具进度实时推送到界面（事件不含凭据）。
         let event_handle = app.clone();
         let event: quark_agent::chat::EventCallback = Arc::new(move |ev: Value| {
             let _ = event_handle.emit_to("main", "qk:chat-event", ev);
         });
-        state
-            .agent
-            .handle(method, params, Some(event))
-            .await
-            .map_err(|e| {
-                // ① code：raw_code（白名单上游语义，如 NEED_LOGIN）优先——
-                //    保证下方 NEED_LOGIN → qk:auth-changed 重新登录链路对 agent/chat 失败同样生效；
-                //    其余用 AGENT_ 前缀稳定码。② core::Error 无 hint 字段：操作提示并入 message
-                //    （渲染层展示 message），避免「只读模式不能写」这类可操作指引丢失。
-                let code_out = e.raw_code.clone().unwrap_or_else(|| e.code.as_str().to_string());
-                let mut message = e.message.clone();
-                if let Some(h) = &e.hint {
-                    message.push_str("（提示：");
-                    message.push_str(h);
-                    message.push('）');
-                }
-                if let Some(u) = &e.upstream_message {
-                    message.push_str(&format!("（上游：{u}）"));
-                }
-                Error::new(code_out, message)
-            })
+        state.agent.call(method, params, Some(event)).await
+    } else if matches!(method, "settings.set" | "features.applyPreset") {
+        state.features.apply(method, params).await
     } else if method.starts_with("transfer.") {
-        state.transfers.call(method, params).await
+        quark_app::transfer_call(&state.core, &state.transfers, method, params).await
     } else {
         state.core.call(method, params).await
     };
     if method == "auth.logout" && result.is_ok() {
         // 必须在 state.core.call("auth.logout") 递增 session_generation 之后再清空 Agent 内存态，
         // 消除在途 chat.send() 在登出窗口内回写旧账号消息的竞态。
-        state.agent.reset_for_account_change();
+        state.agent.reset_for_account_change().await;
         state.transfers.notify_change();
     }
     if method == "auth.qrPoll"
@@ -810,7 +802,7 @@ async fn qk_call_inner(
         let _account_guard = state.account_control.lock().await;
         let _ = state.transfers.pause_all().await;
         reset_unarchive_progress(app, state);
-        state.agent.reset_for_account_change();
+        state.agent.reset_for_account_change().await;
         let _ = state.core.call("auth.getUserInfo", Value::Null).await;
         if let Ok(auth) = state.core.call("auth.status", Value::Null).await {
             if let Ok(ref mut val) = result {
@@ -830,20 +822,14 @@ async fn qk_call_inner(
             }
         }
     }
-    if method == "settings.set" {
+    if matches!(method, "settings.set" | "features.applyPreset") {
         if let Ok(ref saved) = result {
             state.transfers.notify_scheduler();
-            if ai_beta_patched {
-                if saved.get("aiBetaEnabled").and_then(|v| v.as_bool()) == Some(true) {
-                    state.agent.boot().await;
-                } else {
-                    state.agent.suspend_gateway().await;
-                }
-            }
             if let Some(ball) = saved.get("floatingTransferBall").and_then(|v| v.as_bool()) {
                 sync_floating_window(app, "float-ball", ball);
             }
             if let Some(unarch) = saved.get("floatingUnarchiveWindow").and_then(|v| v.as_bool()) {
+                let unarch = unarch && saved["cloudArchiveEnabled"] == true;
                 if !unarch {
                     reset_unarchive_progress(app, state);
                 }
@@ -912,7 +898,7 @@ async fn login(app: tauri::AppHandle, state: State) -> Result<Value> {
         }
     }
     let _reset = Reset(state.login.clone());
-    let paused_ids = state.transfers.pause_all_returning_ids().await?;
+    let session = state.core.session_generation();
     let generation = state.login_generation.fetch_add(1, Ordering::SeqCst) + 1;
     let window = tauri::WebviewWindowBuilder::new(
         &app,
@@ -954,60 +940,50 @@ async fn login(app: tauri::AppHandle, state: State) -> Result<Value> {
             }).map(|c|json!({"name":c.name(),"value":c.value(),"domain":c.domain(),"path":c.path().unwrap_or("/"),"httpOnly":c.http_only().unwrap_or(false),"secure":c.secure().unwrap_or(false),"expires":c.expires_datetime().map(|t|t.unix_timestamp())})).collect();
             let header=Core::cookies_for_api(Value::Array(items.clone()))?;
             if header.is_empty()||header==last {continue;}
-            let Ok(mut cookie_hdr) = tauri::http::HeaderValue::from_str(&header) else {
-                continue;
+            let candidate = match state.core.verify_login(Value::Array(items)).await {
+                Ok(login) => login,
+                Err(e) if e.code == "NEED_LOGIN" || e.http_status == Some(401) => {
+                    last = header;
+                    continue;
+                }
+                Err(e) if e.code == "NETWORK" || e.http_status.is_some_and(|s| s >= 500) => continue,
+                Err(e) => return Err(e),
             };
-            cookie_hdr.set_sensitive(true);
-            let response=state.core.http_client().get("https://drive-pc.quark.cn/1/clouddrive/config?pr=ucpro&fr=pc")
-                .query(&[("uc_param_str",quark_core::UC_PARAMS),("device_model","pc")])
-                .header("cookie",cookie_hdr).header("referer","https://pan.quark.cn/").header("origin","https://pan.quark.cn")
-                .timeout(Duration::from_secs(20)).send().await;
-            if let Ok(response)=response {
-                if response.status().as_u16()==401 {last=header.clone();}
-                if response.status().is_success() {
-                if let Ok(envelope)=response.json::<Value>().await {
-                    let biz_code = envelope["code"].as_i64().or_else(|| envelope["code"].as_str().and_then(|s| s.parse().ok()));
-                    if biz_code == Some(31001) {
-                        last = header.clone();
-                        continue;
-                    }
-                    if biz_code == Some(0) {
-                    let _account_guard=state.account_control.lock().await;
-                    if app.get_webview_window("login").is_none() || state.login_generation.load(Ordering::SeqCst)!=generation {return Err(Error::new("ABORTED","登录已取消"));}
-                    state.transfers.pause_all().await?;
-                    state.core.replace_cookies(Value::Array(items))?;
-                    reset_unarchive_progress(&app, &state);
-                    state.agent.reset_for_account_change();
-                    let verify_res = state.core.call("auth.verify",Value::Null).await;
-                    if verify_res.is_err() {
-                        if let Ok(auth) = state.core.call("auth.status", Value::Null).await {
-                            let _ = app.emit_to("main", "qk:auth-changed", &auth);
-                        }
-                        verify_res?;
-                    }
-                    let _=state.core.call("auth.getUserInfo",Value::Null).await;
-                    let auth=state.core.call("auth.status",Value::Null).await?;
-                    if state.login_generation.load(Ordering::SeqCst)!=generation {return Err(Error::new("ABORTED","登录已取消"));}
-                    let _=app.emit_to("main","qk:auth-changed",&auth);
-                    #[cfg(debug_assertions)]
-                    if let Some(path)=std::env::var_os("QK_AUTH_REPORT") {
-                        let _=std::fs::write(path,serde_json::to_vec(&json!({"loggedIn":auth["loggedIn"],"identified":state.core.account_key().is_some()})).unwrap_or_default());
-                    }
-                    return Ok(auth);
-                }}
-            }}
+            let _account_guard = state.account_control.lock().await;
+            state.core.ensure_session(session)?;
+            if !is_current_login() { return Err(Error::new("ABORTED", "登录已取消")); }
+            // Keep the previous account running until the candidate has been verified.
+            let paused = state.transfers.pause_all_returning_ids().await?;
+            let committed = if is_current_login() {
+                state.core.commit_login(candidate)
+            } else {
+                Err(Error::new("ABORTED", "登录已取消"))
+            };
+            if let Err(err) = committed {
+                if !state.logging_out.load(Ordering::SeqCst) && state.core.ensure_session(session).is_ok() {
+                    let _ = state.transfers.resume_ids(&paused).await;
+                    state.transfers.notify_change();
+                }
+                return Err(err);
+            }
+            reset_unarchive_progress(&app, &state);
+            state.agent.reset_for_account_change().await;
+            let _ = state.core.call("auth.getUserInfo", Value::Null).await;
+            let auth = state.core.call("auth.status", Value::Null).await?;
+            if state.login_generation.load(Ordering::SeqCst) != generation {
+                return Err(Error::new("ABORTED", "登录已取消"));
+            }
+            let _ = app.emit_to("main", "qk:auth-changed", &auth);
+            #[cfg(debug_assertions)]
+            if let Some(path) = std::env::var_os("QK_AUTH_REPORT") {
+                let _ = std::fs::write(path, serde_json::to_vec(&json!({"loggedIn":auth["loggedIn"],"identified":state.core.account_key().is_some()})).unwrap_or_default());
+            }
+            return Ok(auth);
         }
-        Err(Error::new("TIMEOUT","登录超时，请重新扫码"))
+        Err(Error::new("TIMEOUT","登录超时，请重新登录"))
     }.await;
     let _ = window.clear_all_browsing_data();
     let _ = window.close();
-    if result.is_err()
-        && state.login_generation.load(Ordering::SeqCst) == generation
-        && !state.logging_out.load(Ordering::SeqCst)
-    {
-        let _ = state.transfers.resume_ids(&paused_ids).await;
-        state.transfers.notify_change();
-    }
     result
 }
 
@@ -1823,6 +1799,25 @@ fn main() {
         context
     };
     let app = tauri::Builder::default()
+        .register_asynchronous_uri_scheme_protocol("qdl-media", |ctx, request, responder| {
+            let core = ctx.app_handle().try_state::<State>().map(|s| s.core.clone());
+            let trusted_view = ctx.webview_label() == "main";
+            tauri::async_runtime::spawn(async move {
+                let part = match core {
+                    Some(core) if trusted_view && matches!(request.method().as_str(), "GET" | "HEAD") => {
+                        let range = request.headers().get("range").and_then(|v| v.to_str().ok());
+                        core.preview_part(request.uri().path().trim_start_matches('/'),range,request.method()=="HEAD").await
+                    }
+                    _ => quark_core::preview::Part::error(403),
+                };
+                let mut response = tauri::http::Response::builder()
+                    .status(part.status).header("Content-Type",part.mime)
+                    .header("Accept-Ranges","bytes").header("Content-Length",part.length)
+                    .header("Cache-Control","no-store").header("X-Content-Type-Options","nosniff");
+                if let Some(range)=part.content_range { response=response.header("Content-Range",range); }
+                responder.respond(response.body(part.bytes).unwrap_or_default());
+            });
+        })
         .register_uri_scheme_protocol("qdl-ui", |ctx, request| {
             let profile = ctx
                 .app_handle()
@@ -1850,7 +1845,7 @@ fn main() {
                 .body(b"hot-ui asset not found".to_vec())
                 .unwrap()
         })
-        .invoke_handler(tauri::generate_handler![qk_call, smoke_report])
+        .invoke_handler(tauri::generate_handler![qk_call, preview_bytes, smoke_report])
         .setup(move |app| {
             let install_menu = || -> tauri::Result<()> {
                 #[cfg(target_os = "macos")]
@@ -1972,17 +1967,8 @@ fn main() {
                 });
             }
             let agent_start = std::time::Instant::now();
-            // Agent 子系统：工具宿主 = 真实 Core/TransferManager；generation 供会话绑定。
-            let host = ToolHost::new(core.clone(), transfers.clone());
-            let generation_core = core.clone();
-            let agent = match AgentRuntime::new(
-                profile.clone(),
-                host,
-                Arc::new(move || generation_core.session_generation()),
-            ) {
-                Ok(a) => a,
-                Err(e) => exit_startup_gracefully(app, false, &e.message),
-            };
+            let agent = AgentModule::new(core.clone(), transfers.clone());
+            let features = FeatureSettings::new(core.clone(), agent.clone(), quark_core::diagnostics::Surface::Desktop);
             let init_ms = begun.elapsed().as_millis() as u64;
             hub.record_event_rich(if init_ms >= 4000 { "warn" } else { "info" },
                 "startup", Some("NATIVE_INIT"), "", None, None, Some(init_ms), Some(json!({
@@ -1998,6 +1984,7 @@ fn main() {
                 core,
                 transfers: transfers.clone(),
                 agent: agent.clone(),
+                features: features.clone(),
                 hub,
                 hot_ui_confirmed: Arc::new(AtomicBool::new(false)),
                 hot_ui_active: Arc::new(AtomicBool::new(false)),
@@ -2052,17 +2039,14 @@ fn main() {
             if init_settings["floatingTransferBall"].as_bool() == Some(true) {
                 sync_floating_window(app.handle(), "float-ball", true);
             }
-            if init_settings["floatingUnarchiveWindow"].as_bool() == Some(true) {
+            if quark_core::features::Feature::ArchiveFloat.enabled(&init_settings) {
                 sync_floating_window(app.handle(), "float-unarchive", true);
             }
-            if init_settings["aiBetaEnabled"].as_bool() == Some(true) {
-                tauri::async_runtime::spawn(async move {
-                    agent.boot().await;
-                });
-            }
+            tauri::async_runtime::spawn(async move {
+                features.restore().await;
+                let _ = agent.restore().await;
+            });
             let hot_ui_active = state.hot_ui_active.clone();
-            let keepalive_core = state.core.clone();
-            let keepalive_hub = state.hub.clone();
             #[cfg(debug_assertions)]
             if std::env::var_os("QK_LOGIN_ON_START").is_some() {
                 let login_handle = app.handle().clone();
@@ -2077,25 +2061,6 @@ fn main() {
                     }
                 });
             }
-            tauri::async_runtime::spawn(async move {
-                let scheduler = quark_core::KeepaliveScheduler::new();
-                let mut ticker = tokio::time::interval(Duration::from_secs(60));
-                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-                ticker.tick().await;
-                loop {
-                    ticker.tick().await;
-                    let started = std::time::Instant::now();
-                    if let Some(res) = scheduler.tick(&keepalive_core).await {
-                        quark_core::diagnostics::record_rpc(
-                            &keepalive_hub,
-                            "auth.keepalive",
-                            true,
-                            started.elapsed(),
-                            &res,
-                        );
-                    }
-                }
-            });
             let handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 let mut last_rev = transfers.revision();
@@ -2165,6 +2130,7 @@ fn main() {
                             let handle = app.clone();
                             let manager = app.state::<State>().transfers.clone();
                             let agent = app.state::<State>().agent.clone();
+                            let features = app.state::<State>().features.clone();
                             let hub = app.state::<State>().hub.clone();
                             let done = shutdown_done.clone();
                             tauri::async_runtime::spawn(async move {
@@ -2187,7 +2153,7 @@ fn main() {
                                 }
                                 let _ = tokio::time::timeout(
                                     Duration::from_secs(2),
-                                    agent.gateway.stop(),
+                                    async { features.shutdown().await; agent.stop().await; },
                                 )
                                 .await;
                                 done.store(true, Ordering::SeqCst);

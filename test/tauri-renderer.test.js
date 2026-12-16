@@ -234,7 +234,7 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
     window.__fixtureEmit = (name, payload) => (window.__fixtureListeners[name] || []).forEach(cb => cb({payload:structuredClone(payload)}));
     window.__fixture = {
       account:{loggedIn:true,expired:false,nickname:'Fixture',userId:'fixture-user'},
-      settings:{downloadDir:'/fixture',askDownloadDir:false,uploadConcurrency:2,downloadConcurrency:2,downloadParallel:16,downloadStrategy:'auto',downloadChannel:'fast',uploadPartConcurrency:3,theme:'light',aiBetaEnabled:false,serverOptIn:hubBeforeAuth,serverPrompted:true,tutorialSeen:true},
+      settings:{downloadDir:'/fixture',askDownloadDir:false,uploadConcurrency:2,downloadConcurrency:2,downloadParallel:16,downloadStrategy:'auto',downloadChannel:'standard',uploadPartConcurrency:3,theme:'light',aiBetaEnabled:false,serverOptIn:hubBeforeAuth,serverPrompted:true,tutorialSeen:true},
       tasks:[], names:{}, serial:0, customSaveDir:null, deltaTransfers: deltaTransfersOnBoot,
       hubLatest:{
         ok:true,hasUpdate:true,currentVersion:'1.0.0',latestVersion:'1.0.1',
@@ -268,6 +268,7 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
             if (fixture.failLoginCode) throw {code:fixture.failLoginCode,message:'login timeout'};
             fixture.account={loggedIn:true,expired:false,nickname:'Fixture',userId:'fixture-user'};window.__fixtureEmit('qk:auth-changed',fixture.account);return snapshot(fixture.account);
           case 'auth.qrStart':
+            if (fixture.holdQr) return new Promise(resolve => fixture.sendQr = resolve);
             return {token:'qr-tok-1',requestId:'qr-req-1',qrUrl:'https://su.quark.cn/4_test',qrSvg:'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 21 21"><rect width="21" height="21" fill="#fff"/></svg>',expiresInSec:180};
           case 'auth.qrCancel':
             return { canceled: true };
@@ -284,7 +285,7 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
           case 'coupon.check':
             return fixture.couponCheck || {available:false,productId:'',durationSec:0,ratio:1};
           case 'coupon.consume':
-            return {ok:true,productId:p.productId||'c-30s',durationSec:p.durationSec||30,expiresAt:Date.now()+30000};
+            return fixture.couponReply || {consumed:true,effective:true,accelRatio:2,productId:p.productId||'c-30s',durationSec:p.durationSec||30,expiresAtMs:Date.now()+30000};
           case 'auth.logout': fixture.account={loggedIn:false,expired:false};window.__fixtureEmit('qk:auth-changed',fixture.account);return snapshot(fixture.account);
           case 'auth.quota':
             if (fixture.rejectQuota) throw new Error('Fixture quota unavailable');
@@ -353,7 +354,7 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
             target.updatedAt = reply.createdAt;
             return {ok:true,reply,updatedAt:reply.createdAt};
           }
-          case 'hub.logPreview': return {logs:[{ts:1763817600000,level:'info',category:'lifecycle',code:'APP_START',msg:'app started (darwin/aarch64)'}]};
+          case 'hub.logPreview': return {calls:[{method:'fs.list',count:1,errorCount:1,slowCount:0,meanMs:27,maxMs:27},{method:'fs.search',count:1,successCount:1,errorCount:0,slowCount:0,meanMs:49,maxMs:49}],logs:[{ts:1763817600000,level:'info',category:'lifecycle',code:'APP_START',msg:'app started (darwin/aarch64)'}]};
           case 'hub.installUpdate': return {ok:true,mode:'installer_launched',restarting:false,path:p.path||'',message:'已启动一键升级'};
           case 'hub.openReleasePage': return {ok:true,url:'https://github.com/xiaodianshiuwu/quark-drive-lite/releases/latest'};
           case 'hub.runtimeStatus': return {ok:true,tuning:{version:0,dirDetailNegCacheMs:300000,dirDetailConcurrency:2},hotUi:{activeVersion:null}};
@@ -363,7 +364,15 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
           case 'hub.rollbackUi': return {ok:true,rolledBack:true};
           case 'hub.recordEvent': return {ok:true};
           case 'settings.get': return snapshot(fixture.settings);
-          case 'settings.set': Object.assign(fixture.settings,p);return snapshot(fixture.settings);
+          case 'settings.set':
+            if(fixture.rejectModuleSave && p.textPreview) throw {code:'LOCAL_IO',message:'保存失败'};
+            Object.assign(fixture.settings,p);return snapshot(fixture.settings);
+          case 'preview.open':return {mime:'text/plain',text:'Preview fixture'};
+          case 'preview.close':return {};
+          case 'fs.library': {
+            if (p.action==='shares') return {list:[{name:'Example',url:'https://pan.quark.cn/s/demo',status:1,visits:1}]};
+            return {list:[]};
+          }
           case 'fs.crumbs': {
             if (fixture.holdCrumbs && p.fid==='folder-A') return new Promise(resolve=>fixture.releaseCrumbs=resolve);
             if (fixture.crumbFailure) throw {code:'NETWORK',message:'路径服务暂不可用'};
@@ -391,7 +400,9 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
             return { fid: p.fid, finished: true, size: hit.size, items: hit.items };
           }
           case 'fs.revisions': {
+            if (p.page === 2) return { hasMore: false, list: [{version:2},{version:1,fid:p.fid,size:32}] };
             return {
+              hasMore: true,
               list: [
                 { version: 3, fid: p.fid, name: 'doc.txt', size: 8192, updatedAt: 1763817600000, current: true },
                 { version: 2, fid: p.fid, name: 'doc.txt', size: 6144, updatedAt: 1763731200000, current: false }
@@ -559,6 +570,10 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
             const start=(p.page-1)*p.size;
             return {list:Array.from({length:Math.min(p.size,5100-start)},(_,i)=>item(start+i+1)),total:5100,page:p.page,size:p.size,hasMore:start+p.size<5100};
           }
+          case 'fs.category': return {
+            list:Array.from({length:p.size},(_,i)=>item(10000+(p.page-1)*p.size+i)),
+            total:p.size*2,page:p.page,size:p.size,hasMore:p.page===1
+          };
           case 'fs.search': return {list:fixture.searchFolder?[{fid:'folder-deep',name:'二级目录',dir:true,pdirFid:'folder-A'}]:[item(7000)],total:1,page:1,size:p.size,hasMore:false};
           case 'fs.mkdir': case 'fs.move': case 'fs.copy': return {done:true};
           case 'fs.remove': {
@@ -675,10 +690,10 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
   assert.ok(await evaluate('QKUI.getRowCount() <= 40 && document.querySelectorAll(".row").length <= 40'));
   await evaluate('document.querySelector(".row input").click()');
   assert.ok(await evaluate('QKUI.state.selected.has("1")'));
-  await evaluate('(() => { const lw = document.getElementById("listwrap"); void lw.scrollHeight; lw.scrollTop = 46 * 2500; lw.dispatchEvent(new Event("scroll")); })()');
-  await until('(() => { const lw = document.getElementById("listwrap"); if (lw && lw.scrollTop < 46 * 2450) { lw.scrollTop = 46 * 2500; lw.dispatchEvent(new Event("scroll")); } const r = document.querySelector(".row"); return !!(r && Number(r.dataset.fid) > 2400); })()', 'virtual list middle rendered');
+  await evaluate('(() => { const lw = document.getElementById("listwrap"); void lw.scrollHeight; lw.scrollTop = document.querySelector(".row").offsetHeight * 2500; lw.dispatchEvent(new Event("scroll")); })()');
+  await until('(() => { const lw = document.getElementById("listwrap"); if (lw && lw.scrollTop < document.querySelector(".row").offsetHeight * 2450) { lw.scrollTop = document.querySelector(".row").offsetHeight * 2500; lw.dispatchEvent(new Event("scroll")); } const r = document.querySelector(".row"); return !!(r && Number(r.dataset.fid) > 2400); })()', 'virtual list middle rendered');
   assert.ok(await evaluate('Number(document.querySelector(".row").dataset.fid)>2400 && QKUI.getRowCount()<=40'));
-  await evaluate('var lw=document.getElementById("listwrap");lw.scrollTop=46*5100;lw.dispatchEvent(new Event("scroll"))');
+  await evaluate('var lw=document.getElementById("listwrap");lw.scrollTop=lw.scrollHeight;lw.dispatchEvent(new Event("scroll"))');
   await until('!!document.querySelector(".row[data-fid=\\"5100\\"]")','virtual list final row rendered');
   assert.ok(await evaluate('QKUI.getRowCount()<=40'));
   await evaluate('var lw=document.getElementById("listwrap");lw.scrollTop=0;lw.dispatchEvent(new Event("scroll"))');
@@ -747,6 +762,126 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
       await evaluate('document.getElementById("search-input").value="fixture";document.getElementById("search-input").dispatchEvent(new KeyboardEvent("keydown",{key:"Enter",bubbles:true}))');
       await until('QKUI.state.items[0]?.fid==="7000" && !QKUI.state.loading','restore file search');
     }
+  });
+
+  await t.test('classic sidebar, directory toolbar and feature settings remain reachable', async () => {
+    assert.equal(await evaluate('!!document.querySelector(".app > .sidebar > #nav")'), true);
+    assert.equal(await evaluate('!!document.querySelector(".main > .topbar #search-box")'), true);
+    assert.equal(await evaluate('!!document.querySelector("#view-files #file-subbar #filter-pills")'), true);
+    assert.equal(await evaluate('document.querySelectorAll("#category-scope").length'), 1);
+    await click('[data-view="settings"]');
+    await click('#btn-manage-features');
+    assert.equal(await evaluate('QKUI.state.view'), 'features');
+    assert.equal(await evaluate('document.activeElement.closest("#feature-preset")?.id'), 'feature-preset');
+    assert.equal(await evaluate('document.querySelectorAll("#view-features input[role=switch]").length'), 25);
+    assert.equal(await evaluate('document.getElementById("feature-management").getBoundingClientRect().top < innerHeight / 2'), true);
+    await click('[data-view="files"]');
+    try {
+      for (const width of [390, 760, 1021, 1200, 1340]) {
+        await cdp('Emulation.setDeviceMetricsOverride', {width, height:800, deviceScaleFactor:1, mobile:false});
+        assert.equal(await evaluate('document.body.scrollWidth <= innerWidth'), true, 'toolbar fits at '+width);
+        assert.equal(await evaluate('document.getElementById("crumbs").clientWidth >= 60'), true, 'visible path at '+width);
+      }
+    } finally {
+      await cdp('Emulation.clearDeviceMetricsOverride');
+    }
+  });
+
+  await t.test('tools load on demand and revoke the open panel when disabled', async () => {
+    assert.equal(await evaluate('document.getElementById("library-tools").hidden && !QDLFeatureFactories.library'),true);
+    await click('#set-myShares');
+    await until('!document.getElementById("library-tools").hidden', 'tool menu enabled');
+    assert.equal(await evaluate('!!QDLFeatureFactories.library'),false);
+    await click('#library-tools');
+    await until('document.querySelector(".lib-info strong")?.textContent === "Example"', 'shares loaded');
+    await click('#set-myShares');
+    await until('document.getElementById("library-tools").hidden && !document.querySelector(".lib-panel")', 'tools detached');
+  });
+  await t.test('closing a pending QR cancels only its own late response', async () => {
+    await evaluate('__fixture.holdQr=true;__fixtureCalls.length=0');
+    await click('#btn-qr-login-2');
+    await until('!!__fixture.sendQr', 'pending QR start');
+    await click('.dlg-qr .dlg-foot .btn:last-child');
+    await evaluate('__fixture.holdQr=false;__fixture.sendQr({token:"old-flow",flowId:39})');
+    await until('__fixtureCalls.some(c=>c.method==="auth.qrCancel" && c.params.token==="old-flow" && c.params.flowId===39)', 'old flow revoked');
+    assert.equal(await evaluate('__fixtureCalls.some(c=>c.method==="auth.login" || c.method==="auth.qrPoll")'), false);
+    await until('!document.querySelector(".dlg-qr")', 'old QR removed');
+  });
+
+  await t.test('feature search, linked activation, rapid toggles and hot disable', async () => {
+    await click('#nav-features');
+    await evaluate('const modInput=document.getElementById("module-search");modInput.value="mp4";modInput.dispatchEvent(new Event("input"))');
+    assert.equal(await evaluate('document.querySelectorAll(".module-row:not([hidden])").length'),1);
+    await evaluate('modInput.value=".M4A";modInput.dispatchEvent(new Event("input"))');
+    assert.equal(await evaluate('document.querySelector(".module-row:not([hidden])").dataset.feature'),'mediaPlayback');
+    await evaluate('modInput.value="影音播放";modInput.dispatchEvent(new Event("input"))');
+    assert.equal(await evaluate('document.querySelectorAll(".module-row:not([hidden])").length'),4);
+    await evaluate('modInput.value="";modInput.dispatchEvent(new Event("input"))');
+    await click('label[for=set-externalSubtitles]');
+    await until('QKUI.state.settings.mediaPlayback && QKUI.state.settings.externalSubtitles', 'child enables its parent');
+    await evaluate('for(let i=0;i<3;i++) document.getElementById("set-mediaPlayback").click()');
+    await until('!QKUI.state.settings.mediaPlayback && document.getElementById("module-count").textContent.includes("/")', 'last toggle wins');
+    assert.equal(await evaluate('document.getElementById("set-externalSubtitles").checked'),false);
+    await click('[data-filter-enabled=enabled]');
+    assert.equal(await evaluate('document.querySelectorAll(".module-row:not([hidden]) input:not(:checked)").length'),0);
+    await click('[data-filter-enabled=all]');
+    await click('[data-view=files]');
+  });
+  await t.test('double-click suggests preview, cancel is inert and failed opt-in never starts a download', async () => {
+    await evaluate('QKUI.navigate("0","全部文件",undefined,{skipCache:true})');
+    await until('!!document.querySelector(".row[data-fid=\\"1\\"]") && !QKUI.state.loading', 'preview fixture ready');
+    const dbl = () => evaluate('document.querySelector(".row").dispatchEvent(new MouseEvent("dblclick",{bubbles:true}))');
+    await evaluate('__fixtureCalls.length=0;localStorage.removeItem("qdl-preview-hints-v1")');
+    await dbl();
+    await click('.preview-offer .btn-ghost');
+    await until('!document.querySelector(".preview-offer")','preview canceled');
+    assert.equal(await evaluate('__fixtureCalls.some(c=>["transfer.download","settings.set","preview.open"].includes(c.method))'),false);
+    await evaluate('__fixture.rejectModuleSave=true');
+    await dbl();
+    await click('.preview-offer .btn-primary');
+    await until('document.querySelector(".preview-offer .btn-primary")?.textContent==="重试开启"', 'retry option');
+    assert.equal(await evaluate('__fixtureCalls.some(c=>["transfer.download","preview.open"].includes(c.method))'),false);
+    await evaluate('__fixture.rejectModuleSave=false');
+    await click('.preview-offer .btn-primary');
+    await until('!!document.querySelector(".viewer-reader")','opens preview right away');
+    assert.equal(await evaluate('__fixtureCalls.filter(c=>c.method==="preview.open").length'),1);
+    assert.equal(await evaluate('__fixtureCalls.some(c=>c.method==="transfer.download")'),false);
+    await click('#set-textPreview');
+    await until('!document.querySelector(".viewer") && !QKUI.state.settings.textPreview','disabled viewer released');
+  });
+
+  await t.test('global category paging, sort, history, scope and hot disable', async () => {
+    await evaluate('QKUI.navigate("0")');
+    await until('!QKUI.state.loading && QKUI.state.mode==="browse"', 'category start');
+    await click('#set-globalCategories');
+    await until('!document.getElementById("category-scope").hidden', 'category module enabled');
+    await click('#category-scope');
+    await click('#filter-pills [data-filter=video]');
+    await until('QKUI.state.category==="video" && !QKUI.state.loading', 'global videos');
+    await evaluate('QKUI.loadPage({})');
+    assert.equal(await evaluate('QKUI.state.page'), 2);
+    assert.equal(await evaluate('QKUI.state.items.length === QKUI.state.total'), true);
+    await click('[data-sort-col="size"]');
+    await until('QKUI.state.page===1 && !QKUI.state.loading','sort reloads first page');
+    assert.equal(await evaluate('__fixtureCalls.filter(c=>c.method==="fs.category").at(-1).params.sort'), 'file_type:asc,size:desc');
+    await click('#btn-back');
+    await until('QKUI.state.mode==="browse" && !QKUI.state.loading','history back to directory');
+    assert.equal(await evaluate('document.getElementById("category-scope").getAttribute("aria-pressed")'), 'false');
+    await click('#btn-forward');
+    await until('QKUI.state.category==="video" && !QKUI.state.loading', 'history forward to category');
+    assert.equal(await evaluate('document.getElementById("category-scope").getAttribute("aria-pressed")'), 'true');
+    await click('#category-scope');
+    await until('QKUI.state.mode==="browse" && QKUI.state.filter==="video" && !QKUI.state.loading', 'local videos');
+    await click('#category-scope');
+    await until('QKUI.state.category==="video" && !QKUI.state.loading', 'switch local to global');
+    await click('#set-globalCategories');
+    await until('!QKUI.state.settings.globalCategories && QKUI.state.mode==="browse" && !QKUI.state.loading', 'module cleanup');
+    assert.equal(await evaluate('QKUI.state.history.some(e=>e.category)'), false);
+    await evaluate('document.getElementById("search-input").value="fixture";document.getElementById("search-input").dispatchEvent(new KeyboardEvent("keydown",{key:"Enter",bubbles:true}))');
+    await until('QKUI.state.mode==="search" && !QKUI.state.loading','search');
+    await click('[data-sort-col="updated_at"]');
+    await until('!QKUI.state.loading && QKUI.state.items[0]?.fid==="7000"', 'search reloaded');
+    assert.equal(await evaluate('__fixtureCalls.filter(c=>c.method==="fs.search").at(-1).params.sort'), 'file_type:asc,updated_at:desc');
   });
 
   await t.test('settings persist upload PUT concurrency, download strategy, connection limit and theme', async () => {
@@ -949,6 +1084,26 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
     await evaluate('__fixture.delayedMkdirCleanup && __fixture.delayedMkdirCleanup(); delete __fixture.delayedMkdirCleanup;');
   });
 
+  await t.test('a burst of uploads coalesces quota checks without polling the profile', async () => {
+    await evaluate(`(async () => {
+      const tasks = Array.from({ length: 12 }, (_, n) => ({id:"burst"+n, name:"item"+n, kind:"upload", status:"running", size:50, transferred:0}));
+      await QKUI.silentRefreshAccountAndQuota({force:true});
+      __fixtureCalls.length=0;
+      const emit = () => __fixtureEmit("qk:transfer-update",JSON.parse(JSON.stringify(tasks)));
+      emit();
+      for (const task of tasks) {
+        task.status = "done";
+        task.transferred = 50;
+        emit();
+        await new Promise(resolve => setTimeout(resolve, 5));
+      }
+    })()`);
+    await until('__fixtureCalls.some(c=>c.method==="auth.quota")','trailing capacity update');
+    assert.equal(await evaluate('__fixtureCalls.filter(c=>c.method==="auth.quota").length'),1);
+    assert.equal(await evaluate('__fixtureCalls.filter(c=>c.method==="auth.getUserInfo").length'),0);
+    await evaluate('__fixtureEmit("qk:transfer-update",__fixture.tasks)');
+  });
+
   await t.test('a pushed task snapshot wins over an older in-flight task listing', async () => {
     await evaluate('__fixture.holdTransfers=true;QKUI.setView("transfers")');
     await until('typeof __fixture.releaseTransfers==="function"', 'pending task snapshot');
@@ -990,8 +1145,9 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
     await new Promise(r => setTimeout(r, 30));
     assert.equal(await evaluate('QKUI.state.items.length'), 0);
     await click('#account .btn');
-    await until('document.querySelector(".dlg-qr [data-qr-fallback=\\"1\\"]") !== null', 'unified QR login opens by default');
-    await click('.dlg-qr [data-qr-fallback="1"]');
+    await until('!!document.querySelector(".overlay:not(.overlay-out) .dlg-qr img")', '默认登录显示本地二维码');
+    assert.equal(await evaluate('__fixtureCalls.slice(__fixtureCalls.map(c=>c.method).lastIndexOf("auth.qrStart")).some(c=>c.method==="auth.login")'), false);
+    await click('.overlay:not(.overlay-out) [data-qr-fallback]');
     await until('QKUI.state.account.loggedIn && QKUI.state.loadedOnce && !QKUI.state.loading && QKUI.state.items.length===2', 'login reload');
   });
   await t.test('file workspace upgrades: history, self-only crumbs, filters, sort, grid, inspector, additive checkbox, batch transfers and 760px layout', async () => {
@@ -1296,6 +1452,8 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
     await until('document.getElementById("inspector-body").textContent.includes("02:05") && document.getElementById("inspector-body").textContent.includes("60 fps") && document.getElementById("inspector-body").textContent.includes("手动上传")', 'enriched media details shown');
     await click('#btn-inspector-revisions');
     await until('document.querySelectorAll(".inspector-rev-item").length===2', 'file revisions loaded');
+    await click('.inspector-rev-next');
+    await until('document.querySelectorAll(".inspector-rev-item").length===3 && !document.querySelector(".inspector-rev-next")', 'revision pagination deduplicates the previous page');
     await click('.inspector-rev-item button');
     await until('!!document.querySelector(".overlay:not(.overlay-out) .dlg-confirm")', 'revision revert confirm dialog opened');
     await click('.overlay:not(.overlay-out) .dlg-foot .btn:last-child');
@@ -1708,13 +1866,13 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
     assert.equal(await evaluate('!!document.querySelector(".share-clip-toast")'), false, 'ignored clipboard link must not re-prompt');
 
     // Turning clipboardShareDetect off suppresses even new clipboard links
-    await evaluate('QKUI.setView("settings");');
-    await click('#set-clipboard-share-detect [data-clipboard-share-detect="off"]');
+    await evaluate('QKUI.setView("features");');
+    await click('#set-clipboard-share-detect');
     await until('QKUI.state.settings.clipboardShareDetect === false', 'clipboard detect disabled');
     await evaluate('__fixture.clipboardText = "https://pan.quark.cn/s/mutedLink777"; QKUI.checkClipboardForShareLink(true);');
     await new Promise(r => setTimeout(r, 120));
     assert.equal(await evaluate('!!document.querySelector(".share-clip-toast")'), false, 'disabled toggle prevents prompt');
-    await click('#set-clipboard-share-detect [data-clipboard-share-detect="on"]');
+    await click('#set-clipboard-share-detect');
     await until('QKUI.state.settings.clipboardShareDetect === true', 'clipboard detect re-enabled');
     await evaluate('QKUI.setView("files"); __fixture.clipboardText = "";');
 
@@ -1804,8 +1962,9 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
       __fixtureCalls.length = 0;
     `);
     await click('#account .btn');
-    await until('__fixtureCalls.some(c => c.method === "auth.qrStart") && document.querySelector(".dlg-qr [data-qr-fallback=\\"1\\"]") !== null', 'unified QR login opens first');
-    await click('.dlg-qr [data-qr-fallback="1"]');
+    await until('!!document.querySelector(".overlay:not(.overlay-out) .dlg-qr img")', '默认登录显示本地二维码');
+    assert.equal(await evaluate('__fixtureCalls.slice(__fixtureCalls.map(c=>c.method).lastIndexOf("auth.qrStart")).some(c=>c.method==="auth.login")'), false);
+    await click('.overlay:not(.overlay-out) [data-qr-fallback]');
     await until('__fixtureCalls.some(c => c.method === "auth.login")', 'auth.login attempted');
     await until('Array.from(document.querySelectorAll(".toast-msg")).some(n => n.textContent.includes("超时"))', 'warn toast shown for timeout');
     const loginErrDiag = await evaluate('__fixtureCalls.filter(c => c.method === "hub.recordDiag" && c.params && c.params.level === "error").length');
@@ -1835,9 +1994,14 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
     await cdp('Page.navigate', { url: rendererUrl + '?deltaTransfers=1' });
     await until('performance.getEntriesByName("qdl-ui-ready").length > 0 && !QKUI.state.loading', 'boot ready for v1.5.0-beta.1 checks');
 
-    // 1) Settings downloadChannel defaults to fast
-    await evaluate('QKUI.setView("settings");');
-    await until('document.getElementById("set-down-channel") && document.getElementById("set-down-channel").value === "fast"', 'downloadChannel defaults to fast');
+    // 1) Fast self-delivery is opt-in and never starts another login.
+    await evaluate('QKUI.setView("features"); __fixtureCalls.length = 0;');
+    assert.equal(await evaluate('document.getElementById("set-down-channel").value'), 'standard');
+    await click('#set-fast-self');
+    await until('document.getElementById("set-down-channel").value === "fast" && document.getElementById("set-fast-self").checked', 'feature and download selector agree');
+    assert.equal(await evaluate('!!document.getElementById("btn-banner-qr-activate")'), false);
+    assert.equal(await evaluate('__fixtureCalls.some(c => c.method === "auth.qrStart" || c.method === "auth.login")'), false);
+    assert.match(await evaluate('document.getElementById("down-channel-hint").textContent'), /发给自己/);
 
     // 2) Transfers banner + per-task channel pills (fast / fallback / standard)
     await evaluate(`
@@ -1862,6 +2026,7 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
     await click('#btn-switch-standard');
     await until('__fixtureCalls.some(c => c.method === "settings.set" && c.params && c.params.downloadChannel === "standard")', 'settings.set called for standard switch');
     assert.equal(await evaluate('document.getElementById("set-down-channel").value'), 'standard');
+    assert.equal(await evaluate('document.getElementById("set-fast-self").checked'), false);
 
     // 3) Offline SVG QR login modal from #btn-qr-login-2 (B12 + B02 cancel + B03 ok/fastCredReady)
     await evaluate(`
@@ -1873,7 +2038,7 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
     await until('__fixtureCalls.some(c => c.method === "auth.qrStart")', 'auth.qrStart invoked');
     await until('!!document.querySelector(".dlg-qr .qr-modal-box img[src^=\\"data:image/svg+xml\\"]")', 'B12 offline SVG rendered in .dlg-qr .qr-modal-box while waiting');
     // Closing while waiting invokes auth.qrCancel (B02)
-    await click('.dlg-qr .dlg-foot .btn-ghost');
+    await click('.dlg-qr .dlg-foot .btn:last-child');
     await until('!document.querySelector(".dlg-qr") && __fixtureCalls.some(c => c.method === "auth.qrCancel")', 'B02 closing QR modal cancels polling token');
 
     // Re-open, inspect waiting SVG, then transition to ok and check fastCredReady (B03)
@@ -1887,7 +2052,7 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
     // 4) Coupon check -> inline banner -> user-triggered consume
     await evaluate(`
       __fixtureCalls.length = 0;
-      __fixture.couponCheck = { available: true, productId: 'prod-30s', durationSec: 30, ratio: 2 };
+      __fixture.couponCheck = { available: true, productId: 'prod-30s', durationSec: 30, accelRatio: 2 };
       QKUI.setView('files');
     `);
     await until('!QKUI.state.loading && QKUI.state.items.some(i => !i.dir)', 'files loaded after QR login');
@@ -1899,6 +2064,15 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
     const consumeParams = await evaluate('__fixtureCalls.filter(c => c.method === "coupon.consume").at(-1).params');
     assert.equal(consumeParams.productId, 'prod-30s');
     assert.equal(consumeParams.durationSec, 30);
+    const redeemed = await evaluate('QKUI.state.betaMetrics.couponConsumes');
+    await evaluate('__fixture.couponReply={consumed:true,effective:false,accelRatio:0}');
+    await click('.row[data-fid="' + fileFid + '"] [data-op="download"]');
+    await until('!!document.querySelector("[data-banner=coupon]")', 'second coupon');
+    assert.match(await evaluate('document.querySelector("[data-banner=coupon]").textContent'), /2 倍/);
+    await click('[data-banner="coupon"] .btn-primary');
+    await until('document.body.textContent.includes("未确认加速生效")','no false success');
+    assert.equal(await evaluate('QKUI.state.betaMetrics.couponConsumes'), redeemed);
+    await evaluate('delete __fixture.couponReply');
 
     // 5) Zero-PII betaMetrics propagate into hub.sendTelemetry
     await evaluate(`
@@ -1931,4 +2105,108 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
     const rollbackText = await evaluate('document.querySelector("[data-banner=\\"hub-update\\"]").textContent');
     assert.ok(rollbackText.includes('撤回') || rollbackText.includes('1.4.1'), 'rollback banner mentions recall/1.4.1: ' + rollbackText);
   });
+
+  await t.test('transfer search, cancel and error filters isolate removable selection', async () => {
+    await evaluate([
+      "QKUI.setView('transfers');",
+      "__fixture.transferRevision = 30;",
+      "__fixture.tasks = [",
+      " {id:'c01',kind:'download',name:'Canceled.bin',size:1024,status:'canceled'},",
+      " {id:'e01',kind:'upload',name:'Failed.txt',size:1024,status:'error'}];",
+      "__fixture.changedTasks = __fixture.tasks;",
+      "__fixture.transferSummary = null;",
+      "window.__fixtureEmit('qk:transfer-revision', 30);"
+    ].join(''));
+    await until('document.querySelector(".trow[data-id=c01]")', 'new transfer received');
+    await click('[data-tfilter=canceled]');
+    assert.equal(await evaluate('document.querySelectorAll(".trow").length'), 1);
+    await click('#transfer-select-all');
+    assert.equal(await evaluate('document.querySelector("#btn-transfer-remove").disabled'), false);
+    await click('[data-tfilter=error]');
+    assert.equal(await evaluate('document.querySelector("#btn-transfer-remove").disabled'), true);
+    assert.equal(await evaluate('document.querySelector(".trow").dataset.id'), 'e01');
+    await evaluate('document.querySelector("#transfer-query").value = "XYZ"; document.querySelector("#transfer-query").dispatchEvent(new Event("input"))');
+    await click('#tlist .empty button');
+    assert.equal(await evaluate('document.querySelector("#transfer-query").value'), '');
+    assert.equal(await evaluate('QKUI.state.transferFilter'), 'all');
+  });
+
+  await t.test('local diagnostics renders operation counts and filters clean calls', async () => {
+    await evaluate("QKUI.setView('settings')");
+    await click('#btn-diagnostics');
+    await until('document.querySelector(".diag-wrap tbody tr")', 'diagnostics rows');
+    await click('.diag-filter input');
+    assert.equal(await evaluate('document.querySelectorAll(".diag-wrap tbody tr").length'), 1);
+    assert.equal(await evaluate('document.querySelector(".diag-wrap tbody tr").title'), 'fs.list');
+    await click('.diagnostic-panel .dlg-foot button');
+  });
+  await t.test('upload picker and staged drag cannot enqueue under the next account', async () => {
+    await evaluate('QKUI.setView("files"); QKUI.navigate("0")');
+    await until('QKUI.state.loadedOnce && !QKUI.state.loading','ready for account test');
+    await evaluate(`
+      window.__auditGen = 40;
+      window.auditSwitch = () => {
+        __fixture.account = {...__fixture.account,loggedIn:true,expired:false,sessionGeneration:++window.__auditGen};
+        __fixtureEmit("qk:auth-changed",__fixture.account);
+      };
+      auditSwitch();
+      window.auditCalls = [];
+      const realInvoke = window.__TAURI__.core.invoke;
+      window.__TAURI__.core.invoke = async (c,m) => {
+        if (m.method==="dialog.pickFiles"||m.method==="dialog.pickDirs"){
+          auditSwitch();
+          return ["/fixture/current-test-only"];
+        }
+        if (m.method==="transfer.upload"){window.auditCalls.push(m.params._expectedSessionGeneration);return []}
+        return realInvoke(c,m)
+      };
+    `);
+    await click('#btn-upload');
+    await until('window.__auditGen===42','change during file selection');
+    await click('#btn-upload-dir');
+    await until('window.__auditGen===43','change during directory selection');
+    await evaluate('__fixtureEmit("tauri://drag-drop",{paths:["/fixture/sample"],targetFid:"0",targetGeneration:42})');
+    await evaluate('new Promise(r=>setTimeout(r,80))');
+    assert.deepEqual(await evaluate('auditCalls'), [], 'must not upload to a different account');
+  });
+
+  await t.test('recycle confirmation is invalidated when the account changes', async () => {
+    await evaluate(`
+      __fixture.recycleItems=[{recordId:"audit-fixture",fid:"audit",name:"local test",dir:false,ext:"",size:4,pdirFid:"0",deletedAt:1763817600000,remainMs:86400000}];
+      QKUI.setView("recycle");
+    `);
+    await until('document.querySelectorAll(".recycle-row").length===1', 'recycle test row');
+    const clears = () => evaluate('__fixtureCalls.filter(c=>c.method==="recycle.remove" && c.params.clearAll===true).length');
+    const before = await clears();
+    await click('#btn-recycle-clear');
+    await until('!!document.querySelector(".overlay:not(.overlay-out) .dlg-confirm")','clear all pending');
+    await evaluate('auditSwitch(); document.querySelector(".overlay:not(.overlay-out) .dlg-foot .btn-danger")?.click()');
+    await evaluate('new Promise(r=>setTimeout(r,60))');
+    assert.equal(await clears(), before, 'old confirmation must not submit a clear for a new account');
+  });
+
+  await t.test('all 25 desktop switches change both the displayed and saved value without reloading', async () => {
+    await cdp('Page.navigate', { url: rendererUrl + '?deltaTransfers=1' });
+    await until('performance.getEntriesByName("qdl-ui-ready").length > 0 && !QKUI.state.loading', 'feature fixture ready');
+    await evaluate('QKUI.setView("features"); __fixtureCalls.length = 0; window.switchRun = 1');
+    const rows = await evaluate('Array.from(document.querySelectorAll(".module-row[data-feature]"), r => [r.dataset.feature,r.querySelector("input").id])');
+    assert.equal(rows.length, 25);
+    for (const [key, id] of rows) {
+      for (const on of [true, false]) {
+        if (await evaluate(`document.getElementById("${id}").checked`) === on) {
+          await click('#' + id);
+          await until(`document.getElementById("${id}").checked !== ${on} && !document.getElementById("module-count").textContent.includes("保存中")`, 'prepare ' + key);
+        }
+        await click('#' + id);
+        const value = key === 'downloadChannel' ? (on ? 'fast' : 'standard') : on;
+        await until(`document.getElementById("${id}").checked === ${on} &&
+          __fixture.settings["${key}"] === ${JSON.stringify(value)} &&
+          QKUI.state.settings["${key}"] === ${JSON.stringify(value)} &&
+          !document.getElementById("module-count").textContent.includes("保存中")`, key + ' ' + on);
+      }
+      assert.equal(await evaluate('window.switchRun'), 1);
+    }
+    assert.equal(await evaluate('__fixtureCalls.some(c=>["auth.login","auth.qrStart","transfer.download","transfer.upload"].includes(c.method))'), false);
+  });
+
 });

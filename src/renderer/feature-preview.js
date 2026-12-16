@@ -1,0 +1,458 @@
+'use strict';
+
+// One player per view. Loaded only when an enabled file is opened.
+window.QDLFeatureFactories.preview = function (ctx, signal) {
+  const { h, recordDiag, API, state, loadPage, previewKey, openOverlay, downloadItems, fmtSize, icon, memberLabel } = ctx;
+  const web = API.runtime === 'web';
+  let current, script;
+  function hlsLibrary() {
+    if (window.Hls) return Promise.resolve(window.Hls);
+    if (!script) script = new Promise((resolve, reject) => {
+      const el = document.createElement('script');
+      el.src = 'hls.light.min.js';
+      el.onload = () => { el.remove(); resolve(window.Hls); };
+      el.onerror = () => { el.remove(); script = null; reject(new Error('无法加载播放器')); };
+      document.head.appendChild(el);
+    });
+    return script;
+  }
+
+  // Web fetches same-origin chunks. Desktop WebViews have no local HTTP listener.
+  function localLoader(Hls, ticket) {
+    return class extends Hls.DefaultConfig.loader {
+      load(context, config, callbacks) {
+        const path = new URL(context.url).pathname.split('/').pop();
+        if (!/^(?:play\.m3u8|\d+)$/.test(path)) { callbacks.onError({ code: 400, text: '无效片段' }, context, null, this.stats); return; }
+        const stats = this.stats;
+        this.context = context;
+        stats.loading.start = performance.now();
+        window.__TAURI__.core.invoke('preview_bytes', { id: ticket + '/' + path }).then(buf => {
+          if (stats.aborted) return;
+          const bytes = new Uint8Array(buf);
+          stats.loading.first = stats.loading.end = performance.now();
+          stats.loaded = stats.total = bytes.length;
+          const data = context.responseType === 'arraybuffer' ? bytes.buffer : new TextDecoder().decode(bytes);
+          callbacks.onSuccess({ url: context.url, data, code: 200 }, stats, context, null);
+        }, () => {
+          if (!stats.aborted) callbacks.onError({ code: 502, text: '片段读取失败' }, context, null, stats);
+        });
+      }
+      abort() { this.stats.aborted = true; }
+      destroy() { this.abort(); }
+    };
+  }
+
+  function parseCaptions(encoded) {
+    const bytes = Uint8Array.from(atob(encoded), c => c.charCodeAt(0));
+    let raw;
+    if (bytes[0] === 255 && bytes[1] === 254) raw = new TextDecoder('utf-16le').decode(bytes);
+    else if (bytes[0] === 254 && bytes[1] === 255) raw = new TextDecoder('utf-16be').decode(bytes);
+    else {
+      try { raw = new TextDecoder('utf-8', { fatal: true }).decode(bytes); }
+      catch (_) { raw = new TextDecoder('gb18030').decode(bytes); }
+    }
+    const result = [];
+    const toSec = t => t.replace(',', '.').split(':').reduce((a, n) => a * 60 + Number(n), 0);
+    for (const part of raw.replace(/\r\n?/g, '\n').split(/\n[ \t]*\n/)) {
+      const lines = part.trim().split('\n');
+      const i = lines.findIndex(s => s.includes('-->'));
+      if (i < 0) continue;
+      const time = lines[i].match(/^\s*((?:\d{1,3}:)?\d\d:\d\d[.,]\d{1,3})\s+-->\s+((?:\d{1,3}:)?\d\d:\d\d[.,]\d{1,3})/);
+      if (!time) continue;
+      const start = toSec(time[1]), end = toSec(time[2]);
+      const body = lines.slice(i + 1).join('\n').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+      if (end > start && body) result.push({ start, end, body });
+      if (result.length > 10000) throw new Error('字幕超过 10000 条，请选择较短的文件。');
+    }
+    if (!result.length) throw new Error('没有可用的 SRT 或 VTT 字幕。');
+    return result;
+  }
+  function release(ticket) {
+    if (ticket) API.preview.close({ ticket }).catch(() => {});
+  }
+  function open(item, key) {
+    if (current) current.close();
+    openOverlay(ui => {
+      const deps = key === 'mediaPlayback' ? ['resumePlayback', 'continuousPlay', 'externalSubtitles'] : key === 'imagePreview' ? ['imageGallery'] : [];
+      current = { key, close: ui.close, deps: deps.filter(k => state.settings[k]) };
+      let serial = 0, ticket, player, media, zoom = 1, retryBudget = 1, rate = 1, resumeAt = 0;
+      const pane = ui.panel;
+      pane.classList.add('viewer');
+      pane.setAttribute('aria-label', item.name);
+      const bar = h('div', 'viewer-bar');
+      const title = h('div', 'viewer-title', item.name);
+      title.title = item.name;
+      const tools = h('div', 'viewer-options');
+      const stage = h('div', 'viewer-stage');
+      const status = h('div', 'viewer-note');
+      status.setAttribute('role', 'status');
+      const foot = h('div', 'viewer-footer');
+      const selector = h('select', 'input viewer-quality');
+      selector.setAttribute('aria-label', '播放画质');
+      selector.hidden = true;
+      function button(parent, label, click, glyph) {
+        const b = h('button', 'btn btn-sm', glyph ? null : label);
+        b.type = 'button';
+        b.title = label;
+        b.setAttribute('aria-label', label);
+        if (glyph) b.appendChild(icon(glyph));
+        b.addEventListener('click', click);
+        parent.appendChild(b);
+        return b;
+      }
+      bar.append(title, tools, selector);
+      button(bar, '下载原文件', () => { ui.close(); downloadItems([item]); }, 'download');
+      button(bar, '关闭', () => ui.close(), 'close').dataset.autofocus = '1';
+      foot.append(status);
+      const retry = button(foot, '重新加载', () => { recordDiag('info', 'preview', 'PREVIEW_RETRY'); retryBudget = 1; load('', resumeAt); });
+      pane.append(bar, stage, foot);
+      let cleanup = [], scope = '', lastSaved = -1, subtitles = null, offset = 0, moving = false;
+      const version = [item.updatedAt || 0, item.size || 0, item.sha256 || ''].join('.');
+      const fid = String(item.fid);
+      const folder = state.fid;
+      const inFolder = () => state.mode === 'browse' && folder === state.fid && state.items.some(it => String(it.fid) === fid);
+      function remember(ended) {
+        if (!scope || !media || !media.readyState || !state.settings.resumePlayback || !state.settings.mediaPlayback) return;
+        const seconds = ended || media.ended ? 0 : Math.floor(media.currentTime);
+        if (!Number.isFinite(seconds) || seconds === lastSaved || (!ended && seconds < 1 && lastSaved < 0)) return;
+        lastSaved = seconds;
+        API.fs.library({ action: 'saveProgress', fid, version, seconds, scope }).catch(() => { lastSaved = -1; });
+      }
+      function navigation(valid, image) {
+        if (!inFolder() || !state.settings[image ? 'imageGallery' : 'continuousPlay']) return;
+        const audio = it => /\.(mp3|wav|flac|ogg|oga|aac|m4a)$/i.test(it.name);
+        async function step(delta) {
+          if (moving || !valid()) return;
+          moving = true;
+          try {
+            let from = state.items.findIndex(it => String(it.fid) === fid) + delta;
+            while (valid() && inFolder()) {
+              for (let i = from; i >= 0 && i < state.items.length; i += delta) {
+                const other = state.items[i];
+                if (previewKey(other) === key && (image || audio(item) === audio(other))) {
+                  ui.close();
+                  open(other, key);
+                  return;
+                }
+              }
+              if (delta < 0 || !state.hasMore) {
+                status.textContent = delta > 0 ? '已是本目录最后一项' : '已是本目录第一项';
+                return;
+              }
+              from = state.items.length;
+              const before = state.page;
+              if (!await loadPage({ reset: false }) || state.page <= before) {
+                if (valid()) status.textContent = '下一页尚未就绪，请稍后重试';
+                return;
+              }
+            }
+          } finally { moving = false; }
+        }
+        button(tools, image ? '上一张' : '上一集', () => step(-1));
+        button(tools, image ? '下一张' : '下一集', () => step(1));
+        if (image) {
+          const arrows = e => {
+            if (e.altKey || e.metaKey || e.ctrlKey || !valid()) return;
+            if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+              e.preventDefault(); e.stopPropagation(); step(e.key === 'ArrowLeft' ? -1 : 1);
+            }
+          };
+          document.addEventListener('keydown', arrows, true);
+          cleanup.push(() => document.removeEventListener('keydown', arrows, true));
+        } else media.onended = () => { remember(true); step(1); };
+      }
+
+      function subtitleTools(valid) {
+        if (!state.settings.externalSubtitles || !media.addTextTrack || !window.VTTCue) return;
+        let track, row, ticketNo = 0;
+        function apply() {
+          if (!valid()) return;
+          if (!track && subtitles) track = media.addTextTrack('subtitles', '外挂字幕', 'zh');
+          if (!track) return;
+          track.mode = 'hidden';
+          while (track.cues && track.cues.length) track.removeCue(track.cues[0]);
+          if (!subtitles) { track.mode = 'disabled'; return; }
+          for (const cue of subtitles.cues) {
+            if (cue.end + offset > 0) track.addCue(new window.VTTCue(Math.max(0, cue.start + offset), cue.end + offset, cue.body));
+          }
+          track.mode = 'showing';
+        }
+        apply();
+        const toggle = button(tools, subtitles ? '字幕 ✓' : '字幕', () => {
+          if (row) { row.remove(); row = null; ticketNo++; return; }
+          row = h('div', 'lib-actions subtitle-tools');
+          foot.append(row);
+          const options = h('select', 'input');
+          options.setAttribute('aria-label', '选择字幕');
+          const input = h('input', 'input');
+          input.placeholder = '全盘搜字幕';
+          input.setAttribute('aria-label', input.placeholder);
+          const adjust = h('input', 'input');
+          adjust.type = 'number'; adjust.min = '-600'; adjust.max = '600'; adjust.step = '0.5'; adjust.value = offset;
+          adjust.setAttribute('aria-label', '字幕偏移秒数');
+          adjust.onchange = () => { offset = Math.max(-600, Math.min(600, Number(adjust.value) || 0)); adjust.value = offset; apply(); };
+          const original = item.name.replace(/\.[^.]+$/, '').toLowerCase();
+          function show(rows) {
+            options.replaceChildren();
+            const choices = rows.filter(it => !it.dir && /\.(srt|vtt)$/i.test(it.name));
+            choices.sort((a, b) => Number(b.name.toLowerCase().startsWith(original)) - Number(a.name.toLowerCase().startsWith(original)));
+            const first = h('option', null, choices.length ? '选择字幕' : '未找到字幕');
+            first.value = '';
+            options.append(first);
+            for (const it of choices) {
+              const opt = h('option', null, it.name); opt.value = it.fid; options.append(opt);
+            }
+            options.onchange = async () => {
+              const it = choices.find(v => String(v.fid) === options.value);
+              const n = ++ticketNo;
+              if (!it) return;
+              try {
+                const reply = await API.preview.open({ fid: String(it.fid), name: it.name, size: it.size, subtitle: true });
+                if (!valid() || n !== ticketNo) return;
+                const cues = parseCaptions(reply.encoded);
+                subtitles = { cues, name: it.name };
+                apply();
+                toggle.textContent = '字幕 ✓';
+                status.textContent = '已载入 ' + cues.length + ' 条字幕';
+              } catch (e) { if (valid() && n === ticketNo) status.textContent = e.message || '字幕无法读取'; }
+            };
+          }
+          show(inFolder() ? state.items : []);
+          row.append(options, input);
+          const search = button(row, '搜索', async () => {
+            const keyword = input.value.trim();
+            if (!keyword) return;
+            const n = ++ticketNo;
+            try {
+              const result = await API.fs.search({ keyword, page: 1, size: 100 });
+              if (n === ticketNo && valid()) show(result.list);
+            } catch (e) { if (valid() && n === ticketNo) status.textContent = e.message; }
+          });
+          input.onkeydown = e => { if (e.key === 'Enter' && !e.isComposing) search.click(); };
+          row.append(h('span', null, '偏移（秒）'), adjust);
+          button(row, '关闭字幕', () => { ticketNo++; subtitles = null; apply(); toggle.textContent = '字幕'; row.remove(); row = null; });
+        });
+        cleanup.push(() => { if (row) row.remove(); ticketNo++; });
+      }
+      function documentViewer(res, valid, failed, onReady) {
+        stage.classList.add('viewer-doc');
+        let page = 0;
+        const prev = button(tools, '上一页', () => show(page - 1));
+        const count = h('span', 'muted');
+        tools.append(count);
+        const next = button(tools, '下一页', () => show(page + 1));
+        button(tools, '缩放', () => { if (media) media.style.width = media.style.width ? '' : '150%'; });
+        status.textContent = res.pending ? '云端仍在转换，可重新加载以获取更多页面。' : '按需查看官方预览页，最多 50 页。';
+        retry.hidden = !res.pending;
+        function show(index) {
+          if (index < 0 || index >= res.pages || !valid()) return;
+          page = index;
+          if (media) media.onerror = null;
+          const img = h('img');
+          media = img;
+          img.alt = '第 ' + (page + 1) + ' 页';
+          img.onload = () => { if (valid() && img === media) onReady(); };
+          img.onerror = () => { if (valid() && img === media) failed('此页读取失败，请重新加载。'); };
+          img.src = web ? '/api/preview/' + ticket + '/' + page : window.__TAURI__.core.convertFileSrc(ticket + '/' + page, 'qdl-media');
+          stage.replaceChildren(img);
+          stage.scrollTop = 0;
+          count.textContent = (page + 1) + ' / ' + res.pages;
+          prev.disabled = page === 0;
+          next.disabled = page === res.pages - 1;
+        }
+        show(0);
+      }
+      function clear() {
+        cleanup.splice(0).forEach(fn => fn());
+        if (media) media.onwaiting = media.onplaying = media.onloadeddata = media.onload = media.onpause = media.onended = null;
+        if (player) { player.destroy(); player = null; }
+        if (media) {
+          media.onerror = null;
+          media.onloadedmetadata = null;
+          if (media.pause) media.pause();
+          media.removeAttribute('src');
+          if (media.load) media.load();
+          media = null;
+        }
+        release(ticket); ticket = null;
+        stage.replaceChildren(); tools.replaceChildren();
+      }
+      ui.setResolve(() => { remember(false); serial++; clear(); current = null; });
+      selector.onchange = () => { retryBudget = 1; load(selector.value, media ? media.currentTime : resumeAt, media && media.paused); };
+      async function load(quality, pos, paused) {
+        resumeAt = pos || 0;
+        const seq = ++serial;
+        const started = Date.now();
+        let ready = false, waiting = 0, stalls = 0;
+        function measure(code, level = 'info', since = started) {
+          if (valid()) recordDiag(level, 'preview', code, '', { durationMs: Math.max(0, Date.now() - since) });
+        }
+        let slowTimer;
+        function first(code) {
+          clearTimeout(slowTimer);
+          if (!ready) measure(code);
+          if (!ready && valid() && status.textContent.startsWith('载入时间较长')) {
+            status.textContent = fmtSize(item.size);
+            retry.hidden = true;
+          }
+          ready = true;
+        }
+        const valid = () => seq === serial && !signal.aborted;
+        clear();
+        retry.hidden = true;
+        status.textContent = '正在获取文件…';
+        slowTimer = setTimeout(() => {
+          if (!valid() || ready) return;
+          measure('PREVIEW_START_SLOW', 'warn');
+          status.textContent = '载入时间较长，可继续等待或重新加载。';
+          retry.hidden = false;
+        }, 8000);
+        cleanup.push(() => clearTimeout(slowTimer));
+        selector.disabled = true;
+        stage.appendChild(h('span', 'viewer-wait', '载入中'));
+        function failed(message) {
+          if (!valid()) return;
+          measure(ready ? 'PREVIEW_INTERRUPTED' : 'PREVIEW_OPEN_FAILED', 'warn');
+          if (media && media.currentTime) resumeAt = media.currentTime;
+          serial++;
+          status.textContent = message || '无法播放此格式，可重试或下载原文件。';
+          retry.hidden = false;
+          clear();
+          stage.replaceChildren(h('span', 'viewer-wait', '暂时无法预览'));
+        }
+        try {
+          // Start loading the bundled decoder while the first video manifest is requested.
+          const decoder = key === 'mediaPlayback' && !/\.(?:mp3|wav|flac|ogg|oga|aac|m4a)$/i.test(item.name)
+            ? hlsLibrary().catch(() => null) : null;
+          const res = await API.preview.open({ fid: String(item.fid), name: item.name, size: item.size, quality });
+          if (!valid()) { release(res.ticket); return; }
+          ticket = res.ticket;
+          retry.hidden = true;
+          stage.replaceChildren();
+          stage.className = 'viewer-stage';
+          status.textContent = fmtSize(item.size);
+          if (res.qualities) {
+            selector.replaceChildren();
+            for (const q of res.qualities) {
+              const names = { low: '流畅', normal: '标清', high: '高清', super: '超清', origin: '原画', '2k': '2K', '4k': '4K' };
+              const label = (names[q.code] || q.code) + (q.height ? ' · ' + q.height + 'p' : '');
+              const option = h('option', null, label + (q.enabled ? '' : ' · ' + (q.reason === '需相应权益' ? '需 ' + q.member : q.reason)));
+              option.value = q.code;
+              option.disabled = !q.enabled;
+              option.selected = q.code === res.quality;
+              selector.appendChild(option);
+            }
+            selector.hidden = selector.options.length === 0;
+            selector.title = res.qualities.filter(q => !q.enabled).map(q => {
+              return q.code.toUpperCase() + ' · ' + (q.reason === '需相应权益' ? '需 ' + q.member : q.reason);
+            }).join('，') || '播放画质';
+            selector.disabled = false;
+          }
+          if (res.unavailable) { failed('暂时没有可播画质，可能正在转码或当前账户无对应权益。'); return; }
+          if (res.pages) { documentViewer(res, valid, failed, () => first('DOCUMENT_READY')); return; }
+          if (res.mime === 'text/plain') {
+            stage.classList.add('viewer-reader');
+            stage.appendChild(h('pre', null, res.text || '空文件'));
+            first('TEXT_READY');
+            status.textContent += res.truncated ? '　仅显示前 256 KiB' : '　UTF-8';
+            return;
+          }
+          const url = web ? '/api/preview/' + ticket : window.__TAURI__.core.convertFileSrc(ticket, 'qdl-media');
+          if (res.mime.startsWith('image/')) {
+            stage.classList.add('viewer-photo');
+            media = h('img'); media.alt = item.name;
+            media.onload = () => first('IMAGE_READY');
+            media.onerror = () => failed('图片无法解码，请下载原图。');
+            media.src = url;
+            stage.appendChild(media);
+            const scale = value => { zoom = Math.max(0.5, Math.min(4, value)); media.style.width = (zoom * 100) + '%'; media.style.maxHeight = zoom > 1 ? 'none' : '100%'; };
+            navigation(valid, true);
+            button(tools, '−', () => scale(zoom - 0.25));
+            button(tools, '适应', () => scale(1));
+            button(tools, '+', () => scale(zoom + 0.25));
+            return;
+          }
+          if (state.settings.resumePlayback && !scope) {
+            try {
+              const rec = await API.fs.library({ action: 'progress', fid, version });
+              if (!valid()) return;
+              scope = rec.scope;
+              if (!pos && rec.value) pos = rec.value.seconds;
+            } catch (_) { if (!valid()) return; }
+          }
+          const audio = res.mime.startsWith('audio/');
+          media = h(audio ? 'audio' : 'video');
+          media.controls = true;
+          media.playsInline = true;
+          media.preload = 'auto';
+          if (audio) stage.appendChild(icon('file-audio', 'viewer-cover'));
+          stage.appendChild(media);
+          const speed = h('select', 'input viewer-speed');
+          speed.setAttribute('aria-label', '播放速度');
+          [0.5, 0.75, 1, 1.25, 1.5, 2].forEach(n => {
+            const o = h('option', null, n + '×'); o.value = n; o.selected = n === rate; speed.appendChild(o);
+          });
+          tools.appendChild(speed);
+          speed.onchange = () => { rate = Number(speed.value); media.playbackRate = rate; };
+          if (scope) {
+            media.onpause = () => remember(false);
+            media.onended = () => remember(true);
+            if (pos > 0) button(tools, '从头播放', () => { media.currentTime = 0; remember(true); media.play().catch(() => {}); });
+          }
+          navigation(valid, false);
+          if (!audio) subtitleTools(valid);
+          media.onloadedmetadata = () => {
+            if (!valid()) return;
+            if (pos > 0 && pos < media.duration) media.currentTime = pos;
+            media.playbackRate = rate;
+            if (!paused) media.play().catch(() => {});
+          };
+          media.onloadeddata = () => first(audio ? 'AUDIO_READY' : 'VIDEO_FIRST_FRAME');
+          const endWait = () => { waiting = 0; };
+          media.addEventListener('seeking', endWait);
+          media.addEventListener('pause', endWait);
+          cleanup.push(() => {
+            media.removeEventListener('seeking', endWait);
+            media.removeEventListener('pause', endWait);
+          });
+          media.onwaiting = () => {
+            if (valid() && ready && !media.seeking && !media.paused && !waiting) waiting = Date.now();
+          };
+          media.onplaying = () => {
+            if (waiting && Date.now() - waiting >= 1000 && stalls < 3) {
+              measure('MEDIA_REBUFFER', 'warn', waiting);
+              stalls++;
+            }
+            waiting = 0;
+          };
+          media.onerror = () => failed();
+          if (res.source === 'hls') {
+            const active = res.qualities.filter(q => q.enabled).length;
+            status.textContent = (memberLabel() || '云端播放') + '　·　' + active + ' 档画质可用　·　' + fmtSize(item.size);
+            status.title = '按账号权益和此视频的转码状态提供画质';
+            const Hls = await (decoder || hlsLibrary());
+            if (!valid()) return;
+            if (Hls && Hls.isSupported()) {
+              const options = { enableWorker: false, maxBufferLength: 24, maxMaxBufferLength: 36, backBufferLength: 10, maxBufferSize: 16000000 };
+              if (!web) options.loader = localLoader(Hls, ticket);
+              player = new Hls(options);
+              player.on(Hls.Events.ERROR, (_, data) => {
+                if (!valid() || !data.fatal) return;
+                if (data.type === Hls.ErrorTypes.NETWORK_ERROR && retryBudget-- > 0) {
+                  measure('HLS_NETWORK_RETRY', 'warn');
+                  load(res.quality, media.currentTime || pos, media.paused);
+                }
+                else failed();
+              });
+              player.loadSource(web ? url + '/play.m3u8' : 'https://qdl-media.localhost/' + ticket + '/play.m3u8');
+              player.attachMedia(media);
+            } else if (media.canPlayType('application/vnd.apple.mpegurl')) media.src = url + '/play.m3u8';
+            else failed('当前系统缺少 HLS 播放支持，可下载原文件。');
+          } else media.src = url;
+        } catch (error) { failed(error && error.message); }
+      }
+      load('', 0);
+    }, signal);
+  }
+  return { open, sync: settings => { if (current && (!settings[current.key] || current.deps.some(k => !settings[k]))) current.close(); } };
+};

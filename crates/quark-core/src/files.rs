@@ -605,7 +605,7 @@ fn parse_revisions(env: &Value) -> Value {
     json!({"list": entries})
 }
 
-fn page_result(env: &Value, page: i64, size: i64) -> Value {
+pub(crate) fn page_result(env: &Value, page: i64, size: i64) -> Value {
     let entries = list(env)
         .into_iter()
         .flatten()
@@ -630,7 +630,7 @@ fn page_result(env: &Value, page: i64, size: i64) -> Value {
     json!({"list":entries,"total":total,"page":page,"size":size,"hasMore":has_more})
 }
 impl Core {
-    async fn file_page(&self, generation: u64, params: &Value, search: bool) -> Result<Value> {
+    pub(crate) async fn file_page(&self, generation: u64, params: &Value, search: bool) -> Result<Value> {
         let page = number(&params["page"], 1).max(1);
         let size = number(&params["size"], 50).clamp(1, 1000);
         let mut query = vec![
@@ -640,6 +640,9 @@ impl Core {
         ];
         let path = if search {
             query.push(("q", required(&params["keyword"], "搜索关键字")?));
+            if let Some(sort) = params["sort"].as_str().filter(|s| !s.is_empty()) {
+                query.push(("_sort", sort.to_owned()));
+            }
             "/1/clouddrive/file/search"
         } else {
             query.extend([
@@ -777,12 +780,25 @@ impl Core {
         Ok(json!([]))
     }
     pub(crate) async fn files_call(&self, method: &str, params: Value) -> Result<Value> {
-        let generation = self.session_generation();
+        let generation = self.request_generation(&params)?;
         if self.cookie_header().is_empty() || self.call_status()["expired"] == true {
             return Err(Error::new("NEED_LOGIN", "请先登录夸克网盘"));
         }
         match method {
             "fs.list"=>self.file_page(generation,&params,false).await,
+            "fs.category" => {
+                let category = params["cat"].as_str().filter(|cat| matches!(*cat,"video"|"document"|"image"|"audio"|"package"))
+                    .ok_or_else(|| Error::new("INVALID_ARG","请选择支持的文件类型"))?;
+                let page = number(&params["page"],1).max(1);
+                let size = number(&params["size"],100).clamp(1,200);
+                let sort = params["sort"].as_str().unwrap_or("updated_at:desc").trim_start_matches("file_type:asc,");
+                let env = self.get_in_session(generation,"/1/clouddrive/file/category",&[
+                    ("cat",category.into()),("_page",page.to_string()),("_size",size.to_string()),
+                    ("_fetch_total","1".into()),("_sort",sort.into())
+                ]).await?;
+                if !env["data"]["list"].is_array(){return Err(Error::new("SERVER","分类列表暂时不可用"));}
+                Ok(page_result(&env,page,size))
+            }
             "fs.search"=>self.file_page(generation,&params,true).await,
             "fs.info"=>{
                 let fid=required(if params.is_string(){&params}else{&params["fid"]},"文件 fid")?;
@@ -878,18 +894,24 @@ impl Core {
                     "文件 fid",
                 )?;
                 let size = number(&params["size"], 50).clamp(1, 100);
+                let page = number(&params["page"], 1).clamp(1, 10000);
                 let env = self
                     .get_in_session(
                         generation,
                         "/1/clouddrive/file/revision/list",
                         &[
                             ("fid", fid),
-                            ("_page", "1".into()),
+                            ("_page", page.to_string()),
                             ("_size", size.to_string()),
                         ],
                     )
                     .await?;
-                Ok(parse_revisions(&env))
+                let rows = list(&env).ok_or_else(|| Error::new("SERVER", "云端未返回版本列表"))?;
+                let mut out = parse_revisions(&env);
+                let total = number(&env["metadata"]["_total"], -1);
+                out["page"] = json!(page);
+                out["hasMore"] = json!(if total >= 0 { page * size < total } else { rows.len() >= size as usize });
+                Ok(out)
             }
             "fs.revertRevision" => {
                 let fid = required(&params["fid"], "文件 fid")?;

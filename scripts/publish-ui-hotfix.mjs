@@ -36,6 +36,13 @@ const RENDERER_DIR = path.join(ROOT, 'src', 'renderer');
 const ALLOWED_UI_FILES = [
   'index.html',
   'app.js',
+  'feature-ai.js',
+  'feature-archive.js',
+  'feature-author.js',
+  'feature-share.js',
+    'feature-preview.js',
+    'feature-library.js',
+    'hls.light.min.js',
   'api.js',
   'styles.css',
   'virtual-list.js',

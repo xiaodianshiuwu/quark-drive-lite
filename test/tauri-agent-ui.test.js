@@ -15,7 +15,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 
 const {
-  html, appSrc, apiSrc, stylesSrc,
+  html, appSrc, aiSrc, apiSrc, stylesSrc,
   loadApi, fakeQk, bootApp, plain,
   BASE_AGENT_STATUS, BASE_MCP
 } = require('./renderer-harness');
@@ -64,7 +64,7 @@ function referencedIds() {
   const refs = new Set();
   const re = /(?:\$\(|getElementById\()\s*'([^']+)'/g;
   let m;
-  while ((m = re.exec(appSrc)) !== null) refs.add(m[1]);
+  while ((m = re.exec(appSrc + aiSrc)) !== null) refs.add(m[1]);
   return refs;
 }
 
@@ -72,7 +72,7 @@ function dynamicIds() {
   const ids = new Set();
   const re = /\.id\s*=\s*'([^']+)'/g;
   let m;
-  while ((m = re.exec(appSrc)) !== null) ids.add(m[1]);
+  while ((m = re.exec(appSrc + aiSrc)) !== null) ids.add(m[1]);
   return ids;
 }
 
@@ -82,12 +82,10 @@ function stripComments(source) {
 
 /** app.js 中「Agent 接入（设置页卡片）」代码段（含块注释起始符，确保 stripComments 能整段去除注释）。 */
 function agentSectionSource() {
-  const startMarker = appSrc.indexOf('* Agent 接入（设置页卡片）');
-  const endMarker = appSrc.indexOf('* 对话（Chat 视图）');
-  const start = startMarker > 0 ? appSrc.lastIndexOf('/*', startMarker) : -1;
-  const end = endMarker > 0 ? appSrc.lastIndexOf('/*', endMarker) : -1;
-  assert.ok(start >= 0 && end > start, 'app.js 中未找到 Agent 面板代码段');
-  return appSrc.slice(start, end);
+  const start = aiSrc.indexOf('  var AGENT_JOURNAL_LIMIT');
+  const end = aiSrc.indexOf('  var CHAT_HISTORY_LIMIT');
+  assert.ok(start >= 0 && end > start, 'AI 模块中未找到 Agent 面板代码段');
+  return aiSrc.slice(start, end);
 }
 
 /** 本地时间 HH:mm:ss（与 app.js 的 fmtClock 一致）。 */
@@ -133,12 +131,12 @@ test('Agent 面板元素 id 全部存在、app.js 确实引用，且面板挂在
 });
 
 test('Agent 面板关键文案齐全、渲染不使用 innerHTML、样式类真实存在', () => {
-  assert.ok(appSrc.includes('根目录不能被授权，请进入具体目录'), '缺少根目录授权提示');
-  assert.ok(appSrc.includes('已连接的 Agent 会立即失效，需要重新配置'), '停用确认未说明后果');
-  assert.ok(appSrc.includes('暂无记录'), '操作记录空态缺少「暂无记录」');
-  assert.ok(appSrc.includes("'未注入桥接层'"), '缺少未注入桥接层时的状态文案');
-  assert.ok(appSrc.includes('agent-dot-on'), '缺少运行中状态点');
-  assert.ok(appSrc.includes('setAgentDot'), '缺少状态点渲染函数');
+  assert.ok(aiSrc.includes('根目录不能被授权，请进入具体目录'), '缺少根目录授权提示');
+  assert.ok(aiSrc.includes('已连接的 Agent 会立即失效，需要重新配置'), '停用确认未说明后果');
+  assert.ok(aiSrc.includes('暂无记录'), '操作记录空态缺少「暂无记录」');
+  assert.ok(aiSrc.includes("'未注入桥接层'"), '缺少未注入桥接层时的状态文案');
+  assert.ok(aiSrc.includes('agent-dot-on'), '缺少运行中状态点');
+  assert.ok(aiSrc.includes('setAgentDot'), '缺少状态点渲染函数');
   assert.ok(stylesSrc.includes('.agent-dot-warn'), '缺少已启用未运行状态点样式');
 
   const panelCode = stripComments(agentSectionSource());
@@ -255,24 +253,12 @@ test('AI 实验室默认关闭（Beta 测试功能）：默认隐藏 Agent 面�
   assert.equal(app.$('agent-card').hidden, true, '关闭后应重新隐藏 Agent 面板');
 });
 
-test('未注入桥接层：整卡降级（agent-off）、全部按钮禁用、不发起任何 agent 调用', async () => {
+test('未注入桥接层时保持 AI 视图未挂载，不加载功能脚本或发出请求', async () => {
   const app = await bootApp({ bridge: 'none' });
-  await app.openSettings();
-
-  assert.ok(app.$('agent-card').hasClass('agent-off'), '#agent-card 未加 agent-off 降级类');
-  assert.equal(app.text('agent-status-text'), '未注入桥接层');
-  assert.ok(app.text('agent-status-hint').includes('window.qk 不存在'));
-  assert.ok(app.text('agent-journal').includes('未注入桥接层，无法读取操作记录'));
-  assert.ok(app.text('agent-mcp-config').includes('未注入桥接层，无法读取 MCP 配置'));
-
-  for (const id of ['agent-btn-enable', 'agent-btn-disable', 'agent-btn-rotate', 'agent-btn-add-remote',
-    'agent-btn-add-read', 'agent-btn-add-write', 'agent-btn-refresh-journal', 'agent-btn-copy-mcp']) {
-    assert.equal(app.$(id).disabled, true, id + ' 应禁用');
-  }
-  for (const seg of app.$('agent-scope-seg').querySelectorAll('.seg')) {
-    assert.equal(seg.disabled, true, '写入模式分段按钮应禁用');
-  }
-  assert.deepEqual(app.agentCalls(), [], '未注入桥接层时不得发起 agent.* 调用');
+  assert.equal(app.$('agent-card').hidden, true);
+  assert.equal(app.$('agent-status-text'), null);
+  assert.equal(app.loadedFeatureAssets.includes('feature-ai.js'), false);
+  assert.deepEqual(app.agentCalls(), []);
 });
 
 test('base 桥（命令未接线）：面板降级为「接入命令未接线」，且不发起 agent 调用', async () => {

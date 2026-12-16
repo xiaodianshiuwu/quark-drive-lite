@@ -8,14 +8,14 @@
 基于 **Tauri 2 + Rust** 原生内核 · Windows / macOS / Linux 桌面 + Linux 无桌面 Web 端
 
 [![Stable](https://img.shields.io/badge/正式版-v1.4.1-2F66F6?style=flat-square)](https://github.com/xiaodianshiuwu/quark-drive-lite/releases/latest)
-[![Beta](https://img.shields.io/badge/公测版-v1.5.0--beta.4%20一步扫码打通快传-f59e0b?style=flat-square)](https://github.com/xiaodianshiuwu/quark-drive-lite/releases/tag/v1.5.0-beta.4)
+[![Beta](https://img.shields.io/badge/公测版-v1.5.0--beta.5%20功能管理与在线预览-f59e0b?style=flat-square)](https://github.com/xiaodianshiuwu/quark-drive-lite/releases/tag/v1.5.0-beta.5)
 [![Platform](https://img.shields.io/badge/支持平台-Win%20x64%20%7C%20macOS%20arm64%2Fx64%20%7C%20Linux%20%26%20Web-0ea5e9?style=flat-square)](https://github.com/xiaodianshiuwu/quark-drive-lite/releases)
 [![Stack](https://img.shields.io/badge/架构-Tauri%202%20%2B%20Rust-f97316?style=flat-square)](#%EF%B8%8F-核心架构与隐私承诺)
 [![Privacy](https://img.shields.io/badge/正式版默认-严格零外传-10b981?style=flat-square)](#%EF%B8%8F-核心架构与隐私承诺)
 [![QQ Group](https://img.shields.io/badge/QQ交流群-1054152586-12B7F5?style=flat-square)](#-交流群与反馈)
 [![License](https://img.shields.io/badge/License-AGPL--3.0--only-2563eb?style=flat-square)](LICENSE)
 
-[**下载正式版 (v1.4.1)**](https://github.com/xiaodianshiuwu/quark-drive-lite/releases/latest) · [**抢先体验公测版 (v1.5.0-beta.4)**](https://github.com/xiaodianshiuwu/quark-drive-lite/releases/tag/v1.5.0-beta.4) · [**版本通道怎么选**](#-版本通道怎么选) · [**界面预览**](#-界面预览) · [**30 秒上手**](#-30-秒快速上手) · [**更新日志**](CHANGELOG.md)
+[**下载正式版 (v1.4.1)**](https://github.com/xiaodianshiuwu/quark-drive-lite/releases/latest) · [**抢先体验公测版 (v1.5.0-beta.5)**](https://github.com/xiaodianshiuwu/quark-drive-lite/releases/tag/v1.5.0-beta.5) · [**版本通道怎么选**](#-版本通道怎么选) · [**界面预览**](#-界面预览) · [**30 秒上手**](#-30-秒快速上手) · [**更新日志**](CHANGELOG.md)
 
 </div>
 
@@ -31,24 +31,33 @@
 
 ---
 
+### Beta.5 快速上手
+
+新资料默认使用**极简预设和普通下载**。在侧栏「功能管理」可选极简、标准、高级或自定义，也可以搜索文件扩展名，按需启用播放、预览等功能。预设不会代为开启快传或登录保活。
+
+带传输引擎的本地构建无需安装官方桌面端。登录网盘后，开启「快传优先」即可共用现有登录。新建的个人网盘下载会先发给自己，留下快传记录。服务拒绝时会尝试普通下载。分享直下始终使用普通通道。换号后请重新选择通道。
+
+公测包固定启用脱敏运行、错误和传输诊断。源码构建与组合构建的区别见 [组件与许可](LICENSING.md)，完整功能详见[产品说明](docs/PRODUCT.md)。
+
 ## 🚦 版本通道怎么选
 
 | 通道 | 当前版本 | 适用人群 | 下载渠道与核心差异 |
 |---|---|---|---|
 | **🚀 正式版（Stable）** | **`v1.4.1`** | 追求长期稳定、纯本地可控隐私的日常用户 | 默认**完全关闭作者服务器连接**（零后台遥测）；内置外链导入、免转存直连、整文件夹无上限直传与 `<2 MiB` 小文件 8× 并发快车道。[**前往 Latest**](https://github.com/xiaodianshiuwu/quark-drive-lite/releases/latest) |
-| **⚡ 公测版（Public Beta）** | **`v1.5.0-beta.4`** | 想抢先体验**一步扫码同时打通普通登录与快传通道**的用户 | **经 macOS 真机实测修复**！解决旧版扫码 `User-Agent` 被账号服务跳过换票及 Cookie 作用域受限导致“扫码无反应/顶掉旧登录态”的根因；桌面端与 Web 端统一默认**一次扫码同时打通普通登录态与快传通道**（保留「网页 / 短信登录」兜底）；全会员档位默认优先开启快传（VIP 可一键切回普通）、30s 极速体验券提醒与 100+ 项全栈审计加固。[**前往 Beta**](https://github.com/xiaodianshiuwu/quark-drive-lite/releases/tag/v1.5.0-beta.4) |
+| **⚡ 公测版（Public Beta）** | **`v1.5.0-beta.5`** | 需要模块开关、在线播放和快传的用户 | [下载 Beta.5](https://github.com/xiaodianshiuwu/quark-drive-lite/releases/tag/v1.5.0-beta.5) · 新资料默认极简，快传需主动开启。公测包固定启用脱敏诊断。 |
 
 ---
 
-## 🌟 核心能力全景
+## 🌟 核心功能
 
 告别臃肿客户端、广告弹窗与后台驻留进程。基于 **Tauri 2 + Rust** 原生内核打造的极简高效云盘工作台：
 
 | 核心模块 | 能力与实际体验 |
 |---|---|
-| **⚡ 快传公测通道 & 一键自由切换**<sub>（`v1.5.0-beta.4` 公测）</sub> | 全会员档位默认优先调度快传下载链路，传输列表实时展示任务通道徽章（`快传` / `已回退普通` / `普通`）；不可用或遇限流时自动无感回退至普通下载通道，VIP 用户如偏好普通下载亦可随时一键切回。 |
-| **📱 一步扫码直通全链路 & 30s 极速体验券**<sub>（`v1.5.0-beta.4`）</sub> | 桌面端与 Web 端统一默认走纯 Rust 离线高对比度矢量二维码，**一次扫码同时激活普通网盘会话、快传凭据与头像/会员资料**（保留网页/短信登录兜底）；下载 `≥ 50 MiB` 大文件时仅提示可用极速体验券，由用户主动点击激活。 |
-| **🛡️ 下载引擎 & 全栈 100+ 项全量审计加固**<sub>（`v1.5.0-beta.4`）</sub> | 单流下载支持 `Range` + `If-Range` 真断点续传不再清零重下；通道切换重探并对齐 `ETag`；修复分片超时取消竞态、`Content-MD5` 校验与 `O_NOFOLLOW` 临时文件安全；升级更新器、Agent/Web 权限边界、AI 对话与回收站分页体验。 |
+| **功能管理与在线预览** | 选择极简、标准、高级或自定义。双击文件可开启对应预览。视频在线播放可按账号权益选择画质，支持续播、连播、倍速及 SRT / VTT 字幕。 |
+| **快传优先** | 网盘与快传共用登录。默认普通下载，开启快传后会在「发给自己」留下记录。传输列表显示实际通道及回退原因。 |
+| **扫码与体验券** | 应用内显示二维码，扫码后在手机上确认。体验券由用户主动选择，提示中显示实际可用的加速信息。 |
+| **传输与任务恢复** | 支持断点续传和批量暂停、恢复、重试。切换账号会取消旧的待确认操作与上传选择。 |
 | **🌐 顶栏外链导入 · 剪贴板识别 · 免转存直下** | 顶部一键「**导入外链**」（`⌘⇧V` / `Ctrl+Shift+V`），剪贴板本地安全识别夸克口令（绝不上传原文）；支持面包屑钻取子目录、**保存到网盘**或**免转存直接下载整目录**（自动保留多级文件夹层级）。 |
 | **🚀 整文件夹直传 & 海量小文件优化** | 支持数万级文件整文件夹选取或拖入递归直传（同层并发建树、逐层流式开传、独立轻量断点）；内置 `<2 MiB` 小文件 8× 独立并发快车道、批量取链短效缓存、`0 字节` 本地直出及千级队列节流流畅渲染。 |
 | **👤 88VIP 精准识别 · 云工具 · 无桌面 Web** | 精准渲染昵称、HTTPS 内联头像与 `88VIP` / `SVIP` 会员标识；内置**压缩包云解压**、**网盘空间分类明细**、**历史版本恢复**与**独立回收站**；同步提供 Windows / macOS / Linux 桌面安装包及 Linux x64/ARM64 无桌面 `quark-web` 服务。 |
@@ -56,6 +65,14 @@
 ---
 
 ## 📸 界面预览
+
+### Beta.5 功能管理与双击预览提示
+
+| 在功能管理中搜索快传 | 双击视频后按需启用播放 |
+|---|---|
+| ![快传优先开关](docs/assets/modules-fast.png) | ![双击预览提示](docs/assets/modules-preview.png) |
+
+以上使用演示数据。下方为经典界面的早期截图，入口以当前版本为准。
 
 ### 浅色 / 深色双工作台 · 文件夹真实大小 + 增强详情侧栏 + 实时传输胶囊
 
@@ -78,7 +95,7 @@
   <tr>
     <td width="50%">
       <img src="docs/assets/fast-transfer.png" alt="快传通道与传输队列" />
-      <div align="center"><sub>快传公测队列 · 逐任务展示「快传 / 已回退普通 / 普通」徽章，支持 VIP 一键切换</sub></div>
+      <div align="center"><sub>快传公测队列 · 逐任务展示「快传 / 已回退普通 / 普通」徽章，按需切换通道</sub></div>
     </td>
     <td width="50%">
       <img src="docs/assets/share-import.png" alt="顶栏外链导入与免转存直连下载" />
@@ -88,7 +105,7 @@
   <tr>
     <td width="50%">
       <img src="docs/assets/qr-login.png" alt="本地离线 SVG 扫码登录" />
-      <div align="center"><sub>离线原生 SVG 扫码登录 · 纯本地矢量二维码（ISO 18004），扫码即就绪快传凭据</sub></div>
+      <div align="center"><sub>离线原生 SVG 扫码登录 · 纯本地矢量二维码（ISO 18004），网盘和快传共用登录</sub></div>
     </td>
     <td width="50%">
       <img src="docs/assets/settings-channel.png" alt="下载通道与并发设置" />
@@ -119,9 +136,9 @@
 ### 1. 选择并下载官方预编译完整版
 
 - 追求稳定首选：[**正式版 `v1.4.1`（Latest）**](https://github.com/xiaodianshiuwu/quark-drive-lite/releases/latest)
-- 体验快传通道与全面审计修复：[**公测版 `v1.5.0-beta.4`（Pre-release）**](https://github.com/xiaodianshiuwu/quark-drive-lite/releases/tag/v1.5.0-beta.4)
+- 体验模块化功能、在线预览和快传，请选择[**公测版 `v1.5.0-beta.5`（Pre-release）**](https://github.com/xiaodianshiuwu/quark-drive-lite/releases/tag/v1.5.0-beta.5)
 
-| 平台 | 正式版 (`v1.4.1`) / 公测版 (`v1.5.0-beta.4`) 文件名模式 | 说明 |
+| 平台 | 正式版 (`v1.4.1`) / 公测版 (`v1.5.0-beta.5`) 文件名模式 | 说明 |
 |---|---|---|
 | **Windows 10 / 11 (x64)** | `QuarkDriveLite-<ver>-Windows-x64-Setup.exe` | **安装版**（NSIS 轻量安装，支持中文向导、免管理员、干净卸载与一键升级） |
 | **Windows 10 / 11 (x64)** | `QuarkDriveLite-<ver>-Windows-x64-Portable.zip` | **便携版**（UTF-8 编码兼容，解压即运行） |
@@ -143,13 +160,13 @@
 
 ### 2. 日常高效操作
 
-1. **扫码登录**：点击右上角「登录」（或设置页「扫码登录」），用手机夸克 App 扫描纯本地生成的矢量二维码即可完成登录并自动激活快传凭据；顶栏同步显示昵称、头像、88VIP/SVIP 等级与剩余空间入口。
+1. **扫码登录**：点击右上角「登录」（或设置页「扫码登录」），用手机扫码确认即可登录。快传沿用本次网盘登录。顶栏显示昵称、头像、88VIP/SVIP 等级与剩余空间入口。
 2. **外链保存或免转存直接下载**：
-   - 复制夸克分享口令后切回客户端，右下角**自动识别弹出「立即导入」**；或按 `⌘⇧V` / `Ctrl+Shift+V` 打开顶栏「导入外链」；
+   - 先在「功能管理」开启「分享外链导入」。可选开「剪贴板识别」，也可从文件页点「导入外链」。
    - 选择所需文件或目录后，支持「**保存到网盘…**」或「**直接下载到本地**」。
 3. **快传 / 普通通道随心切换**：
-   - 在公测版中，所有任务默认尝试快传通道并自动兜底回退；若 VIP 账号觉普通通道更佳，在传输列表顶栏点击「**VIP 感觉慢？切回普通通道**」即可即时切换。
-4. **整文件夹直传 & 云工具**：支持一键选取或拖拽整文件夹递归直传；选中压缩包可在线「**云解压**」；设置页可切换深浅主题、迁移资料目录、开启传输悬浮球或体验 AI 实验室。
+   - Beta.5 可在「功能管理」开启「快传优先」，在「传输」顶部选择「切换到普通通道」。
+4. **整文件夹直传与云工具**　支持选择或拖入文件夹上传。在「功能管理」可开启云解压、传输悬浮球或 AI 实验室。云解压受账号权益限制。
 
 ---
 

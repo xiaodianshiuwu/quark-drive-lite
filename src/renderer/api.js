@@ -249,6 +249,7 @@
       }
     },
 
+    preview: { open: expose('preview', 'open'), close: expose('preview', 'close') },
     auth: {
       status: expose('auth', 'status'),
       verify: expose('auth', 'verify'),
@@ -274,6 +275,8 @@
 
     fs: {
       list: expose('fs', 'list'),
+      category: expose('fs', 'category'),
+      library: expose('fs', 'library'),
       search: expose('fs', 'search'),
       info: expose('fs', 'info'),
       crumbs: expose('fs', 'crumbs'),
@@ -284,7 +287,7 @@
       remove: expose('fs', 'remove'),
       taskStatus: expose('fs', 'taskStatus'),
       dirDetail: expose('fs', 'dirDetail', { silent: true, fallback: null }),
-      revisions: expose('fs', 'revisions', { silent: true, fallback: { list: [] } }),
+      revisions: expose('fs', 'revisions'),
       revertRevision: expose('fs', 'revertRevision'),
       storageDetail: expose('fs', 'storageDetail', { silent: true, fallback: null })
     },
@@ -369,7 +372,8 @@
 
     settings: {
       get: expose('settings', 'get'),
-      set: expose('settings', 'set')
+      set: expose('settings', 'set'),
+      applyPreset: expose('settings', 'applyPreset')
     },
 
     /**
@@ -484,6 +488,8 @@
     };
     api.fs = {
       list: expose('fs', 'list'),
+      category: expose('fs', 'category'),
+      library: expose('fs', 'library'),
       search: expose('fs', 'search'),
       info: expose('fs', 'info'),
       crumbs: expose('fs', 'crumbs'),
@@ -494,7 +500,7 @@
       remove: expose('fs', 'remove'),
       taskStatus: expose('fs', 'taskStatus'),
       dirDetail: expose('fs', 'dirDetail', { silent: true, fallback: null }),
-      revisions: expose('fs', 'revisions', { silent: true, fallback: { list: [] } }),
+      revisions: expose('fs', 'revisions'),
       revertRevision: expose('fs', 'revertRevision'),
       storageDetail: expose('fs', 'storageDetail', { silent: true, fallback: null })
     };
@@ -717,7 +723,6 @@
     /* ---------- 传输任务 ---------- */
     var transfers = [];
     var transferSubs = [];
-    var MB = 1024 * 1024;
 
     function newTask(kind, name, size, extra) {
       var t = {

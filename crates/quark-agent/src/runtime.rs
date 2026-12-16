@@ -182,18 +182,20 @@ impl AgentRuntime {
 
     /// 启动时调用：若已启用则启动网关；失败不阻断客户端启动（只记状态）。
     pub async fn boot(&self) {
+        if let Err(e) = self.resume_gateway().await {
+            eprintln!("[agent] 网关启动失败：{}", e.message);
+        }
+    }
+
+    pub async fn resume_gateway(&self) -> Result<(), AgentToolError> {
         let _lifecycle=self.lifecycle.lock().await;
         let active = {
             let mut mgr = self.config.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             let cfg = mgr.get();
             cfg.enabled && !cfg.token.is_empty()
         };
-        if !active {
-            return;
-        }
-        if let Err(e) = self.start_gateway().await {
-            eprintln!("[agent] 网关启动失败：{}", e.message);
-        }
+        if !active { return Ok(()); }
+        self.start_gateway().await
     }
 
     /// 挂起网关监听但不清除已保存配置（供关闭 AI Beta 时停用后台监听）。

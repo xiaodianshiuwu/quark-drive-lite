@@ -76,6 +76,7 @@ pub struct HubClient {
 }
 
 struct HubInner {
+    calls: Mutex<crate::diagnostics::CallLedger>,
     core: Core,
     diag: Mutex<VecDeque<DiagEntry>>,
 }
@@ -102,6 +103,7 @@ impl HubClient {
         });
         Ok(Self {
             inner: Arc::new(HubInner {
+                calls: Mutex::default(),
                 core,
                 diag: Mutex::new(diag),
             }),
@@ -178,6 +180,13 @@ impl HubClient {
 
     pub async fn flush_transfer_telemetry(&self, _app_version: &str) -> Result<Value> {
         Ok(json!({ "ok": true, "flushed": 0 }))
+    }
+
+    pub fn observe_call(&self, method: &str, background: bool, ms: u64, error: bool, canceled: bool) {
+        self.inner.calls.lock().unwrap().observe(method, background, ms, error, canceled);
+    }
+    pub fn call_summary(&self) -> Vec<Value> {
+        self.inner.calls.lock().unwrap().snapshot()
     }
 
     pub fn log_preview(&self) -> Vec<DiagEntry> {

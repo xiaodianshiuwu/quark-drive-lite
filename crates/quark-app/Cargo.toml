@@ -1,0 +1,15 @@
+[package]
+name = "quark-app"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-only"
+
+[dependencies]
+quark-core = { path = "../quark-core" }
+quark-transfer = { path = "../quark-transfer" }
+quark-agent = { path = "../quark-agent" }
+serde_json = "1"
+tokio = { version = "1", features = ["rt", "sync"] }
+
+[dev-dependencies]
+tempfile = "3"
