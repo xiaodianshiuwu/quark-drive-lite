@@ -1871,6 +1871,11 @@ select.input { padding-right: 6px; }
   .file-statusbar { font-size: 11px; }
 }
 @media (max-width: 550px) {
+  /* Leave space for the path even when both scroll buttons are visible. */
+  .directory-nav { width: 100%; gap: 4px; }
+  .directory-nav .btn-up { width: 34px; padding: 0; justify-content: center; }
+  .directory-nav #btn-up-label { display: none; }
+  .directory-nav .crumbs-shell { min-width: 112px; }
   .topbar-tools .search { flex: 1 0 100%; }
   .topbar-tools .acct-hint, .listhead .col-ops, .list:not(.view-grid) .row .col-ops { display: none; }
   #view-files .listhead, #view-files .list:not(.view-grid) .row { grid-template-columns: 32px minmax(0, 1fr); }

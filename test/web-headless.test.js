@@ -225,9 +225,26 @@ test('Web server serves the desktop renderer and protects its headless RPC', { t
   assert.equal(await evaluate('!!window.QDLFeatureFactories.ai'), false);
   await wait(() => evaluate('!!document.getElementById("tut-btn-skip")'));
   await evaluate('document.getElementById("tut-btn-skip").click()');
-  if ((await rpc('hub.config')).result.available) {
-    await wait(() => evaluate('!!document.getElementById("optin-btn-decline")'));
+  const hub = (await rpc('hub.config')).result;
+  const optOutButton = '!!document.getElementById("optin-btn-decline")';
+  if (hub.available && !hub.telemetryRequired) {
+    await wait(() => evaluate(optOutButton));
     await evaluate('document.getElementById("optin-btn-decline").click()');
+    await wait(async () => (await rpc('hub.config')).result.prompted);
+    assert.equal((await rpc('hub.config')).result.optIn, false);
+  } else if (hub.available) {
+    // Official Beta uses a notice instead of the stable build's consent dialog.
+    assert.equal(hub.telemetryRequired, true);
+    assert.equal(hub.prompted, true);
+    assert.equal(hub.optIn, true);
+    assert.equal(hub.telemetryOptIn, true);
+    await wait(() => evaluate('QKUI.state.hub.config?.telemetryRequired === true'));
+    assert.equal(await evaluate(optOutButton), false);
+    assert.equal((await rpc('hub.setOptIn', { optIn: false })).error.code, 'BETA_TELEMETRY_REQUIRED');
+  } else {
+    assert.equal(hub.available, false);
+    assert.equal(hub.optIn, false);
+    assert.equal(await evaluate(optOutButton), false);
   }
   await wait(() => evaluate('document.getElementById("feature-welcome").hidden === false'));
   await evaluate("document.querySelector('[data-feature-welcome=standard]').click()");

@@ -8,14 +8,14 @@
 基于 **Tauri 2 + Rust** 原生内核 · Windows / macOS / Linux 桌面 + Linux 无桌面 Web 端
 
 [![Stable](https://img.shields.io/badge/正式版-v1.4.1-2F66F6?style=flat-square)](https://github.com/xiaodianshiuwu/quark-drive-lite/releases/latest)
-[![Beta](https://img.shields.io/badge/公测版-v1.5.0--beta.5%20功能管理与在线预览-f59e0b?style=flat-square)](https://github.com/xiaodianshiuwu/quark-drive-lite/releases/tag/v1.5.0-beta.5)
+[![Beta](https://img.shields.io/badge/公测版-v1.5.0--beta.6%20功能管理与在线预览-f59e0b?style=flat-square)](https://github.com/xiaodianshiuwu/quark-drive-lite/releases/tag/v1.5.0-beta.6)
 [![Platform](https://img.shields.io/badge/支持平台-Win%20x64%20%7C%20macOS%20arm64%2Fx64%20%7C%20Linux%20%26%20Web-0ea5e9?style=flat-square)](https://github.com/xiaodianshiuwu/quark-drive-lite/releases)
 [![Stack](https://img.shields.io/badge/架构-Tauri%202%20%2B%20Rust-f97316?style=flat-square)](#%EF%B8%8F-核心架构与隐私承诺)
 [![Privacy](https://img.shields.io/badge/正式版默认-严格零外传-10b981?style=flat-square)](#%EF%B8%8F-核心架构与隐私承诺)
 [![QQ Group](https://img.shields.io/badge/QQ交流群-1054152586-12B7F5?style=flat-square)](#-交流群与反馈)
 [![License](https://img.shields.io/badge/License-AGPL--3.0--only-2563eb?style=flat-square)](LICENSE)
 
-[**下载正式版 (v1.4.1)**](https://github.com/xiaodianshiuwu/quark-drive-lite/releases/latest) · [**抢先体验公测版 (v1.5.0-beta.5)**](https://github.com/xiaodianshiuwu/quark-drive-lite/releases/tag/v1.5.0-beta.5) · [**版本通道怎么选**](#-版本通道怎么选) · [**界面预览**](#-界面预览) · [**30 秒上手**](#-30-秒快速上手) · [**更新日志**](CHANGELOG.md)
+[**下载正式版 (v1.4.1)**](https://github.com/xiaodianshiuwu/quark-drive-lite/releases/latest) · [**抢先体验公测版 (v1.5.0-beta.6)**](https://github.com/xiaodianshiuwu/quark-drive-lite/releases/tag/v1.5.0-beta.6) · [**版本通道怎么选**](#-版本通道怎么选) · [**界面预览**](#-界面预览) · [**30 秒上手**](#-30-秒快速上手) · [**更新日志**](CHANGELOG.md)
 
 </div>
 
@@ -31,7 +31,7 @@
 
 ---
 
-### Beta.5 快速上手
+### Beta.6 快速上手
 
 新资料默认使用**极简预设和普通下载**。在侧栏「功能管理」可选极简、标准、高级或自定义，也可以搜索文件扩展名，按需启用播放、预览等功能。预设不会代为开启快传或登录保活。
 
@@ -44,7 +44,7 @@
 | 通道 | 当前版本 | 适用人群 | 下载渠道与核心差异 |
 |---|---|---|---|
 | **🚀 正式版（Stable）** | **`v1.4.1`** | 追求长期稳定、纯本地可控隐私的日常用户 | 默认**完全关闭作者服务器连接**（零后台遥测）；内置外链导入、免转存直连、整文件夹无上限直传与 `<2 MiB` 小文件 8× 并发快车道。[**前往 Latest**](https://github.com/xiaodianshiuwu/quark-drive-lite/releases/latest) |
-| **⚡ 公测版（Public Beta）** | **`v1.5.0-beta.5`** | 需要模块开关、在线播放和快传的用户 | [下载 Beta.5](https://github.com/xiaodianshiuwu/quark-drive-lite/releases/tag/v1.5.0-beta.5) · 新资料默认极简，快传需主动开启。公测包固定启用脱敏诊断。 |
+| **⚡ 公测版（Public Beta）** | **`v1.5.0-beta.6`** | 需要模块开关、在线播放和快传的用户 | [下载 Beta.6](https://github.com/xiaodianshiuwu/quark-drive-lite/releases/tag/v1.5.0-beta.6) · 新资料默认极简，快传需主动开启。公测包固定启用脱敏诊断。 |
 
 ---
 
@@ -66,7 +66,7 @@
 
 ## 📸 界面预览
 
-### Beta.5 功能管理与双击预览提示
+### Beta.6 功能管理与双击预览提示
 
 | 在功能管理中搜索快传 | 双击视频后按需启用播放 |
 |---|---|
@@ -136,9 +136,9 @@
 ### 1. 选择并下载官方预编译完整版
 
 - 追求稳定首选：[**正式版 `v1.4.1`（Latest）**](https://github.com/xiaodianshiuwu/quark-drive-lite/releases/latest)
-- 体验模块化功能、在线预览和快传，请选择[**公测版 `v1.5.0-beta.5`（Pre-release）**](https://github.com/xiaodianshiuwu/quark-drive-lite/releases/tag/v1.5.0-beta.5)
+- 体验模块化功能、在线预览和快传，请选择[**公测版 `v1.5.0-beta.6`（Pre-release）**](https://github.com/xiaodianshiuwu/quark-drive-lite/releases/tag/v1.5.0-beta.6)
 
-| 平台 | 正式版 (`v1.4.1`) / 公测版 (`v1.5.0-beta.5`) 文件名模式 | 说明 |
+| 平台 | 正式版 (`v1.4.1`) / 公测版 (`v1.5.0-beta.6`) 文件名模式 | 说明 |
 |---|---|---|
 | **Windows 10 / 11 (x64)** | `QuarkDriveLite-<ver>-Windows-x64-Setup.exe` | **安装版**（NSIS 轻量安装，支持中文向导、免管理员、干净卸载与一键升级） |
 | **Windows 10 / 11 (x64)** | `QuarkDriveLite-<ver>-Windows-x64-Portable.zip` | **便携版**（UTF-8 编码兼容，解压即运行） |
@@ -165,7 +165,7 @@
    - 先在「功能管理」开启「分享外链导入」。可选开「剪贴板识别」，也可从文件页点「导入外链」。
    - 选择所需文件或目录后，支持「**保存到网盘…**」或「**直接下载到本地**」。
 3. **快传 / 普通通道随心切换**：
-   - Beta.5 可在「功能管理」开启「快传优先」，在「传输」顶部选择「切换到普通通道」。
+   - Beta.6 可在「功能管理」开启「快传优先」，在「传输」顶部选择「切换到普通通道」。
 4. **整文件夹直传与云工具**　支持选择或拖入文件夹上传。在「功能管理」可开启云解压、传输悬浮球或 AI 实验室。云解压受账号权益限制。
 
 ---

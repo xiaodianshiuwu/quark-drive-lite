@@ -777,10 +777,15 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
     assert.equal(await evaluate('document.getElementById("feature-management").getBoundingClientRect().top < innerHeight / 2'), true);
     await click('[data-view="files"]');
     try {
-      for (const width of [390, 760, 1021, 1200, 1340]) {
+      for (const width of [320, 390, 550, 760, 1021, 1200, 1340]) {
         await cdp('Emulation.setDeviceMetricsOverride', {width, height:800, deviceScaleFactor:1, mobile:false});
-        assert.equal(await evaluate('document.body.scrollWidth <= innerWidth'), true, 'toolbar fits at '+width);
-        assert.equal(await evaluate('document.getElementById("crumbs").clientWidth >= 60'), true, 'visible path at '+width);
+        await until('innerWidth === '+width+' && QKUI.state.view === "files"', 'applied viewport '+width);
+        const layout = await evaluate('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => {' +
+          'const path = document.getElementById("crumbs").getBoundingClientRect();' +
+          'resolve({width:innerWidth,scroll:document.body.scrollWidth,path:path.width,right:path.right,left:path.left});' +
+        '})))');
+        assert.ok(layout.scroll <= width, 'toolbar fits '+JSON.stringify(layout));
+        assert.ok(layout.path >= 60 && layout.left >= 0 && layout.right <= width, 'visible path '+JSON.stringify(layout));
       }
     } finally {
       await cdp('Emulation.clearDeviceMetricsOverride');

@@ -20,7 +20,18 @@
     check('native bridge', !!window.qk && !!window.__TAURI__);
     check('cold startup timing available', (await waitFor(() => performance.getEntriesByName('qdl-ui-ready', 'mark').length === 1, 5000)) === true);
     check('quit action available', !!document.getElementById('btn-quit') && typeof window.qk.app.quit === 'function');
-    check('visible interface', document.querySelector('.sidebar')?.getBoundingClientRect().width > 100 && document.querySelector('.topbar')?.getBoundingClientRect().height > 0);
+    const layout = () => {
+      const box = selector => document.querySelector(selector)?.getBoundingClientRect();
+      return { width: innerWidth, height: innerHeight, compact: matchMedia('(max-width: 740px)').matches,
+        sidebar: box('.sidebar')?.width, nav: box('#nav-features')?.width,
+        top: box('.topbar')?.height, main: box('.main')?.width };
+    };
+    const visible = await waitFor(() => {
+      const b = layout();
+      return b.width >= 320 && b.height > 0 && b.top > 0 && b.main > 0 && b.nav > 0 &&
+        (b.compact ? b.sidebar >= 60 && b.sidebar < 100 : b.sidebar > 100);
+    });
+    check(visible ? 'visible interface' : 'visible interface ' + JSON.stringify(layout()), visible);
     const settings = await window.qk.settings.get();
     check('Rust settings command', typeof settings.downloadDir === 'string');
     check('AI Beta defaults off', settings.aiBetaEnabled === false);
