@@ -6,7 +6,7 @@
 |---|---|---|
 | macOS Apple Silicon (arm64) | 原生桌面、系统 WebView、应用包 | 以本轮独立审计报告为准：自动化、隐藏原生 WebView 与受控云端测试分别记录 |
 | Windows 10/11 x64 | 原生桌面、WebView2、高速并发传输、本机 Agent 命名管道 | 已在真实 Windows 11 家庭版 24H2（Build 26100，x64，WebView2 `157.0.4341.60`）完成实机验证：154/154 原生 Rust 测试（含 Windows `seek_write` 并发传输、`\\.\pipe\...` 命名管道网关与跨语言 Hub E2E）、65/65 Chrome/Node 前端测试、27/27 Edge WebView2 原生冒烟、SHA256 核验、中文空格路径便携版启动/单实例锁/真机截图/零残留退出，以及 NSIS 当前用户静默安装/启动/卸载清理；真机真实账号扫码登录与云端大文件传输入库见 [WINDOWS_QA_CHECKLIST.md](WINDOWS_QA_CHECKLIST.md) |
-| Linux x64 | DEB、AppImage、WebKitGTK 4.1 与 Unix socket | Ubuntu 22.04 x64 原生构建。Rust 159 项、前端 66 项。X11 原生桌面 36 项检查通过，覆盖文件与目录选择、确认框、Thunar 文件选中、原生拖拽及关闭登录窗口。Weston 无头 Wayland 的 WebKitGTK 冒烟 30 项通过，另在隔离 Weston 桌面上实测选目录并写入下载设置。 |
+| Linux x64 | DEB、RPM、AppImage、WebKitGTK 4.1 与 Unix socket | Ubuntu 22.04 x64 原生构建。Rust 159 项、前端 66 项。X11 原生桌面 36 项检查通过，覆盖文件与目录选择、确认框、Thunar 文件选中、原生拖拽及关闭登录窗口。Weston 无头 Wayland 的 WebKitGTK 冒烟 30 项通过，另在隔离 Weston 桌面上实测选目录并写入下载设置。 |
 | macOS Intel x64 | 应用 ZIP、WKWebView 与 Unix socket | macOS 15 Intel 原生构建。Rust 159 项、前端 66 项、WKWebView 冒烟 29 项全部通过。ZIP 解包、x86_64 架构、本地签名和启动通过。 |
 | Windows ARM64 | | 未验证 |
 
@@ -22,7 +22,8 @@ M1、M2、M3、M4、M5、M6 等 Apple Silicon Mac 使用同一个 arm64 安装�
 
 ## Linux 安装包
 
-- 在 x86_64 桌面上运行。DEB 由 APT 安装，系统需提供 GTK 3 和 WebKitGTK 4.1。Ubuntu 22.04 是构建基线，兼容性工作流同时覆盖 Ubuntu 22.04 与 24.04。已安装首批 v1.0.0 DEB 的用户可运行 `sudo apt install --reinstall ./QuarkDriveLite-1.0.0-Linux-x64.deb` 覆盖安装。
+- 在 x86_64 桌面上运行。DEB 由 APT 安装，RPM 由 DNF 安装，系统需提供 GTK 3 和 WebKitGTK 4.1。Ubuntu 22.04 是构建基线，兼容性工作流同时覆盖 Ubuntu 22.04 与 24.04。已安装首批 v1.0.0 DEB 的用户可运行 `sudo apt install --reinstall ./QuarkDriveLite-1.0.0-Linux-x64.deb` 覆盖安装。
+- Fedora / RHEL 系可运行 `sudo dnf install ./QuarkDriveLite-<version>-Linux-x64.rpm` 安装，RPM 依赖 `gtk3` 与 `webkit2gtk4.1`（由 DNF 自动解析）。
 - AppImage 运行时需要兼容的 Linux 桌面和 FUSE 2。没有 FUSE 时可运行 `./QuarkDriveLite-1.0.0-Linux-x64.AppImage --appimage-extract-and-run`。
 - 设置显示发行版和实际图形后端。原生 Wayland 与 X11 都由 GTK 自动选择。需要排查图形问题时可使用 `--linux-software-rendering` 关闭 WebKit 的合成模式。具备 X11 或 XWayland 会话时可使用 `--linux-x11`，两个参数也可同时使用。
 - 文件、目录选择和确认均使用 GTK 原生对话框。桌面可使用 XDG 门户。支持 `org.freedesktop.FileManager1` 的文件管理器会选中文件，其他桌面会打开相应目录。
@@ -63,7 +64,7 @@ Windows x64安装版、免安装版和可复现命令见 [Windows构建交付（
 
 - macOS（Apple Silicon、Intel）在可写的 `.app` 原位更新。若仍从 DMG 打开，首次将应用复制到「应用程序」后再使用。
 - Windows 安装版使用 NSIS，保留 Windows 要求的授权提示。便携版替换原位置的 EXE，新版启动失败时尝试换回旧 EXE。
-- Linux AppImage 在当前可写文件的位置替换，通过带签名清单的 GitHub Release 链接下载。旧客户端首次安装支持此链路的版本后即可使用。DEB 通过 PackageKit 安装并在成功后重启，无 PackageKit 时使用系统的文件关联安装入口。
+- Linux AppImage 在当前可写文件的位置替换，通过带签名清单的 GitHub Release 链接下载。旧客户端首次安装支持此链路的版本后即可使用。DEB 通过 PackageKit 安装并在成功后重启，无 PackageKit 时使用系统的文件关联安装入口。RPM 通过 DNF 手动安装和升级，目前不参与应用内一键更新。
 
 
 ## 无桌面 Linux

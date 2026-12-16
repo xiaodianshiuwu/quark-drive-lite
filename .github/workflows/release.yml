@@ -332,7 +332,7 @@ jobs:
       - name: Install Linux native dependencies
         run: |
           sudo apt-get update
-          DEBIAN_FRONTEND=noninteractive sudo -E apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=25 -o Acquire::https::Timeout=25 install -y --no-install-recommends libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev libfuse2 librsvg2-dev libayatana-appindicator3-dev xvfb dbus-x11 openbox xdotool wmctrl imagemagick desktop-file-utils fonts-noto-cjk
+          DEBIAN_FRONTEND=noninteractive sudo -E apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=25 -o Acquire::https::Timeout=25 install -y --no-install-recommends libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev libfuse2 librsvg2-dev libayatana-appindicator3-dev xvfb dbus-x11 openbox xdotool wmctrl imagemagick desktop-file-utils fonts-noto-cjk rpm
       - run: npm ci --ignore-scripts
       - name: Verify required official release inputs
         env:
@@ -363,7 +363,7 @@ jobs:
         env:
           QDL_REQUIRE_PROPRIETARY_ENGINE: '1'
         run: cargo test --workspace --locked --features quark-transfer/proprietary-engine -- --test-threads=1
-      - name: Build Linux DEB & AppImage
+      - name: Build Linux DEB, RPM & AppImage
         env:
           CARGO_TARGET_DIR: ${{ github.workspace }}/target
           APPIMAGE_EXTRACT_AND_RUN: '1'
@@ -372,17 +372,24 @@ jobs:
           npm run build -- -- --locked --features proprietary-engine
           mkdir -p dist-release
           version=$(node -p "require('./package.json').version")
+          shopt -s nullglob
           deb=(target/release/bundle/deb/*.deb)
+          rpm=(target/release/bundle/rpm/*.rpm)
           appimage=(target/release/bundle/appimage/*.AppImage)
+          test "${#deb[@]}" -eq 1
+          test "${#rpm[@]}" -eq 1
+          test "${#appimage[@]}" -eq 1
           cp "${deb[0]}" "dist-release/QuarkDriveLite-$version-Linux-x64.deb"
+          cp "${rpm[0]}" "dist-release/QuarkDriveLite-$version-Linux-x64.rpm"
           cp "${appimage[0]}" "dist-release/QuarkDriveLite-$version-Linux-x64.AppImage"
           chmod +x "dist-release/QuarkDriveLite-$version-Linux-x64.AppImage"
-      - name: Verify official DEB install, uninstall and AppImage startup
+      - name: Verify official DEB install, RPM metadata and AppImage startup
         env:
           APPIMAGE_EXTRACT_AND_RUN: '1'
         run: |
           version=$(node -p "require('./package.json').version")
           deb="$PWD/dist-release/QuarkDriveLite-$version-Linux-x64.deb"
+          rpm="$PWD/dist-release/QuarkDriveLite-$version-Linux-x64.rpm"
           image="$PWD/dist-release/QuarkDriveLite-$version-Linux-x64.AppImage"
           test "$(dpkg-deb -f "$deb" Architecture)" = amd64
           test "$(dpkg-deb -f "$deb" Version)" = "$version"
@@ -396,6 +403,13 @@ jobs:
           sudo apt-get remove -y "$package"
           test ! -e /usr/bin/quark-drive-lite-tauri
           test ! -e "$desktop"
+          test "$(rpm -qp --qf '%{ARCH}' "$rpm")" = x86_64
+          test "$(rpm -qp --qf '%{NAME}' "$rpm")" = quark-drive-lite
+          test "$(rpm -qp --qf '%{VERSION}' "$rpm" | tr '~' '-')" = "$version"
+          rpm -qp --requires "$rpm" | grep -qx 'libwebkit2gtk-4.1.so.0()(64bit)'
+          rpm -qp --requires "$rpm" | grep -qx 'libgtk-3.so.0()(64bit)'
+          rpm -qlp "$rpm" | grep -qx '/usr/bin/quark-drive-lite-tauri'
+          rpm -qlp "$rpm" | grep -qE '/usr/share/applications/.*[.]desktop$'
           env "${smoke_env[@]}" dbus-run-session -- xvfb-run -a bash scripts/linux-package-smoke.sh "$image" "$RUNNER_TEMP/official-appimage.png"
       - name: Scrub private source tree from runner workspace
         if: always()
@@ -722,6 +736,7 @@ jobs:
             ['macOS Apple Silicon (arm64)', `QuarkDriveLite-${ver}-macOS-arm64.zip`, '压缩包版，解压即用，支持应用内原位升级'],
             ['macOS Intel (x64)', `QuarkDriveLite-${ver}-macOS-x64.zip`, 'Intel 芯片 Mac 压缩包版，解压后拖入「应用程序」'],
             ['Linux x64 (Debian / Ubuntu)', `QuarkDriveLite-${ver}-Linux-x64.deb`, '`sudo apt install ./QuarkDriveLite-' + ver + '-Linux-x64.deb`'],
+            ['Linux x64 (Fedora / RHEL)', `QuarkDriveLite-${ver}-Linux-x64.rpm`, '`sudo dnf install ./QuarkDriveLite-' + ver + '-Linux-x64.rpm`'],
             ['Linux x64 (通用便携版)', `QuarkDriveLite-${ver}-Linux-x64.AppImage`, '`chmod +x` 赋权后直接运行，支持应用内原位替换升级'],
             ['Linux x64 (无桌面 Web)', `QuarkDriveLite-${ver}-Linux-x64-Web.tar.gz`, '解压后运行 `./quark-web`'],
             ['Linux ARM64 (无桌面 Web)', `QuarkDriveLite-${ver}-Linux-arm64-Web.tar.gz`, '解压后运行 `./quark-web`'],
@@ -865,7 +880,7 @@ jobs:
           TAG_NAME: ${{ needs.release-source.outputs.tag }}
         run: |
           release=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG_NAME")
-          for suffix in Linux-x64.AppImage Linux-x64-Web.tar.gz Linux-arm64-Web.tar.gz; do
+          for suffix in Linux-x64.rpm Linux-x64.AppImage Linux-x64-Web.tar.gz Linux-arm64-Web.tar.gz; do
             asset="QuarkDriveLite-${TAG_NAME#v}-$suffix"
             digest="sha256:$(sha256sum "all-artifacts/$asset" | cut -d ' ' -f 1)"
             size=$(stat -c %s "all-artifacts/$asset")

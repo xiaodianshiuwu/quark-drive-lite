@@ -39,18 +39,18 @@ Quark Drive Lite 使用并依赖下列第三方开源软件与对照材料。所
 
 | 包名 | 版本 | 许可证 | 类型 |
 |---|---|---|---|
-| `@tauri-apps/cli` | `2.12.3` | `Apache-2.0 OR MIT` | devDependency |
-| `@tauri-apps/cli-darwin-arm64` | `2.12.3` | `Apache-2.0 OR MIT` | devDependency |
-| `@tauri-apps/cli-darwin-x64` | `2.12.3` | `Apache-2.0 OR MIT` | devDependency |
-| `@tauri-apps/cli-linux-arm-gnueabihf` | `2.12.3` | `Apache-2.0 OR MIT` | devDependency |
-| `@tauri-apps/cli-linux-arm64-gnu` | `2.12.3` | `Apache-2.0 OR MIT` | devDependency |
-| `@tauri-apps/cli-linux-arm64-musl` | `2.12.3` | `Apache-2.0 OR MIT` | devDependency |
-| `@tauri-apps/cli-linux-riscv64-gnu` | `2.12.3` | `Apache-2.0 OR MIT` | devDependency |
-| `@tauri-apps/cli-linux-x64-gnu` | `2.12.3` | `Apache-2.0 OR MIT` | devDependency |
-| `@tauri-apps/cli-linux-x64-musl` | `2.12.3` | `Apache-2.0 OR MIT` | devDependency |
-| `@tauri-apps/cli-win32-arm64-msvc` | `2.12.3` | `Apache-2.0 OR MIT` | devDependency |
-| `@tauri-apps/cli-win32-ia32-msvc` | `2.12.3` | `Apache-2.0 OR MIT` | devDependency |
-| `@tauri-apps/cli-win32-x64-msvc` | `2.12.3` | `Apache-2.0 OR MIT` | devDependency |
+| `@tauri-apps/cli` | `2.12.5` | `Apache-2.0 OR MIT` | devDependency |
+| `@tauri-apps/cli-darwin-arm64` | `2.12.5` | `Apache-2.0 OR MIT` | devDependency |
+| `@tauri-apps/cli-darwin-x64` | `2.12.5` | `Apache-2.0 OR MIT` | devDependency |
+| `@tauri-apps/cli-linux-arm-gnueabihf` | `2.12.5` | `Apache-2.0 OR MIT` | devDependency |
+| `@tauri-apps/cli-linux-arm64-gnu` | `2.12.5` | `Apache-2.0 OR MIT` | devDependency |
+| `@tauri-apps/cli-linux-arm64-musl` | `2.12.5` | `Apache-2.0 OR MIT` | devDependency |
+| `@tauri-apps/cli-linux-riscv64-gnu` | `2.12.5` | `Apache-2.0 OR MIT` | devDependency |
+| `@tauri-apps/cli-linux-x64-gnu` | `2.12.5` | `Apache-2.0 OR MIT` | devDependency |
+| `@tauri-apps/cli-linux-x64-musl` | `2.12.5` | `Apache-2.0 OR MIT` | devDependency |
+| `@tauri-apps/cli-win32-arm64-msvc` | `2.12.5` | `Apache-2.0 OR MIT` | devDependency |
+| `@tauri-apps/cli-win32-ia32-msvc` | `2.12.5` | `Apache-2.0 OR MIT` | devDependency |
+| `@tauri-apps/cli-win32-x64-msvc` | `2.12.5` | `Apache-2.0 OR MIT` | devDependency |
 | `hls.js` | `1.7.5` | `Apache-2.0` | devDependency |
 
 ## 4. 全部锁定 Rust 外部依赖清单（共 547 项）

@@ -2,10 +2,13 @@
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Quark Drive Lite",
   "bundle": {
-    "targets": ["deb", "appimage"],
+    "targets": ["deb", "rpm", "appimage"],
     "linux": {
       "deb": {
         "recommends": ["xdg-desktop-portal", "xdg-desktop-portal-gtk | xdg-desktop-portal-backend"]
+      },
+      "rpm": {
+        "recommends": ["xdg-desktop-portal", "xdg-desktop-portal-gtk"]
       }
     }
   }

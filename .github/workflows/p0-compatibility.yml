@@ -40,7 +40,7 @@ jobs:
           fuse=libfuse2
           if [ "${{ matrix.os }}" = ubuntu-24.04 ]; then fuse=libfuse2t64; fi
           DEBIAN_FRONTEND=noninteractive sudo -E apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=25 -o Acquire::https::Timeout=25 install -y --no-install-recommends libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev "$fuse" librsvg2-dev libayatana-appindicator3-dev \
-            xvfb dbus-x11 openbox xdotool wmctrl imagemagick desktop-file-utils fonts-noto-cjk thunar weston python3-gi ca-certificates glib-networking gsettings-desktop-schemas xdg-desktop-portal xdg-desktop-portal-gtk
+            xvfb dbus-x11 openbox xdotool wmctrl imagemagick desktop-file-utils fonts-noto-cjk thunar weston python3-gi ca-certificates glib-networking gsettings-desktop-schemas xdg-desktop-portal xdg-desktop-portal-gtk rpm
       - run: npm ci --ignore-scripts
       - run: npm run check:js
       - run: cargo test --workspace --locked
@@ -162,18 +162,29 @@ jobs:
           mkdir -p linux-packages linux-qa
           shopt -s nullglob
           deb=(target/release/bundle/deb/*.deb)
+          rpm=(target/release/bundle/rpm/*.rpm)
           appimage=(target/release/bundle/appimage/*.AppImage)
           test "${#deb[@]}" -eq 1
+          test "${#rpm[@]}" -eq 1
           test "${#appimage[@]}" -eq 1
           version=$(node -p "require('./package.json').version")
           deb_asset="$PWD/linux-packages/QuarkDriveLite-$version-Linux-x64.deb"
+          rpm_asset="$PWD/linux-packages/QuarkDriveLite-$version-Linux-x64.rpm"
           appimage_asset="$PWD/linux-packages/QuarkDriveLite-$version-Linux-x64.AppImage"
           cp "${deb[0]}" "$deb_asset"
+          cp "${rpm[0]}" "$rpm_asset"
           cp "${appimage[0]}" "$appimage_asset"
           chmod +x "$appimage_asset"
 
           test "$(dpkg-deb -f "$deb_asset" Architecture)" = amd64
           test "$(dpkg-deb -f "$deb_asset" Version)" = "$version"
+          test "$(rpm -qp --qf '%{ARCH}' "$rpm_asset")" = x86_64
+          test "$(rpm -qp --qf '%{NAME}' "$rpm_asset")" = quark-drive-lite
+          test "$(rpm -qp --qf '%{VERSION}' "$rpm_asset" | tr '~' '-')" = "$version"
+          rpm -qp --requires "$rpm_asset" | grep -qx 'libwebkit2gtk-4.1.so.0()(64bit)'
+          rpm -qp --requires "$rpm_asset" | grep -qx 'libgtk-3.so.0()(64bit)'
+          rpm -qlp "$rpm_asset" | grep -qx '/usr/bin/quark-drive-lite-tauri'
+          rpm -qlp "$rpm_asset" | grep -qE '/usr/share/applications/.*[.]desktop$'
           sudo apt-get install -y "$deb_asset"
           package=$(dpkg-deb -f "$deb_asset" Package)
           desktop=$(dpkg -L "$package" | awk '/[.]desktop$/')
@@ -184,7 +195,7 @@ jobs:
           test ! -e "$desktop"
 
           dbus-run-session -- xvfb-run -a bash scripts/linux-package-smoke.sh "$appimage_asset" linux-qa/appimage.png
-          (cd linux-packages && sha256sum -- ./*.AppImage ./*.deb > SHA256SUMS-Linux.txt)
+          (cd linux-packages && sha256sum -- ./*.AppImage ./*.deb ./*.rpm > SHA256SUMS-Linux.txt)
       - name: Save Linux packages
         if: runner.os == 'Linux'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
