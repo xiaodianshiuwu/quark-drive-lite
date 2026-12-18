@@ -787,10 +787,14 @@
     clearBanner('auth');
   }
 
+  var loginViewGeneration = 0;
   async function doLogin() {
+    // Focusing an existing login must not invalidate its pending success.
+    var current = loginViewGeneration;
     try {
       var s = await API.auth.login();
-      if (s && s.loginPending) return;
+      if (current !== loginViewGeneration || (s && s.loginPending)) return;
+      loginViewGeneration += 1;
       invalidateDirCache();
       resetSessionViews();
       if (state.chat) state.chat.loaded = false;
@@ -801,7 +805,9 @@
       if (state.view === 'files') reloadCurrent();
       else pendingFilesRefresh = true;
     } catch (err) {
+      if (current !== loginViewGeneration) return;
       var e = API.normalizeError(err, '登录失败');
+      if (e.code === 'ABORTED') return;
       if (e.code === 'TIMEOUT') {
         toast('warn', friendlyErrorMessage(e, '登录等待超时，请重新点击登录'));
       } else {
@@ -818,6 +824,9 @@
       return doLogin();
     }
     qrOpen = true;
+    loginViewGeneration += 1;
+    var qrResult = 'QR_CLOSED';
+    recordDiag('info', 'auth', 'QR_OPEN');
     state.betaMetrics.qrLoginAttempts += 1;
     var closed = false;
     var timer = null;
@@ -830,7 +839,9 @@
     await new Promise(function (resolve) {
       openOverlay(function (ui) {
         function stopPoll() {
+          if (closed) return;
           qrOpen = false;
+          recordDiag('info', 'auth', qrResult);
           closed = true;
           qrSeq += 1;
           if (timer) { clearTimeout(timer); timer = null; }
@@ -865,6 +876,7 @@
         fallbackBtn.type = 'button';
         fallbackBtn.setAttribute('data-qr-fallback', '1');
         fallbackBtn.addEventListener('click', function () {
+          qrResult = 'QR_SWITCH_WEB';
           ui.close(false);
           doLogin();
         });
@@ -892,6 +904,7 @@
         }
 
         async function startQr() {
+          qrResult = 'QR_CLOSED';
           var seq = ++qrSeq;
           var prevToken = activeToken;
           var prevFlowId = activeFlowId;
@@ -931,6 +944,7 @@
             if (closed || seq !== qrSeq) return;
             refreshBtn.disabled = false;
             statusEl.style.color = 'var(--danger, #e11d48)';
+            qrResult = 'QR_START_FAILED';
             statusEl.textContent = friendlyErrorMessage(API.normalizeError(err, '获取二维码失败'), '获取二维码失败，请重试');
           }
         }
@@ -938,6 +952,7 @@
         function schedulePoll(seq, token, flowId, reqId, delayMs) {
           if (closed || seq !== qrSeq || !token) return;
           if (pollDeadline && Date.now() >= pollDeadline) {
+            qrResult = 'QR_EXPIRED';
             svgWrap.style.opacity = '0.35';
             statusEl.textContent = '二维码已过期，请点击“刷新二维码”重新扫码';
             return;
@@ -952,7 +967,7 @@
               if (closed || seq !== qrSeq) return;
               if (consecutiveErrors) statusEl.textContent = '请使用夸克 App 扫码并在手机上确认登录';
               consecutiveErrors = 0;
-              if (p && p.state === 'canceled') { statusEl.textContent = '扫码已取消，请刷新二维码'; svgWrap.style.opacity = '0.35'; return; }
+              if (p && p.state === 'canceled') { qrResult = 'QR_CANCELED'; statusEl.textContent = '扫码已取消，请刷新二维码'; svgWrap.style.opacity = '0.35'; return; }
               if (p && p.state === 'ok') {
                 var acct = p.account || { loggedIn: true, expired: false };
                 invalidateDirCache();
@@ -961,7 +976,8 @@
                 applyAccount(acct);
                 clearExpiredBanner();
                 state.betaMetrics.qrLoginOk += 1;
-                recordDiag('info', 'auth', 'QR_OK');
+                qrResult = 'QR_OK';
+                activeToken = '';
                 toast('ok', '登录成功');
                 refreshQuota();
                 if (state.view === 'files') reloadCurrent();
@@ -970,7 +986,7 @@
                 return;
               }
               if (p && p.state === 'expired') {
-                recordDiag('info', 'auth', 'QR_EXPIRED');
+                qrResult = 'QR_EXPIRED';
                 svgWrap.style.opacity = '0.35';
                 statusEl.textContent = '二维码已过期，请点击“刷新二维码”重新扫码';
                 return;
@@ -988,10 +1004,10 @@
               }
               svgWrap.style.opacity = '0.35';
               statusEl.style.color = 'var(--danger, #e11d48)';
-              var rawErrMsg = ne && ne.message ? String(ne.message).trim() : '';
-              var errText = /[\u4e00-\u9fa5]{4,}/.test(rawErrMsg)
-                ? rawErrMsg
-                : friendlyErrorMessage(ne, '扫码验证失败，请点击“刷新二维码”重试');
+              qrResult = 'QR_POLL_FAILED';
+              var errText = ne.code === 'NETWORK' || ne.code === 'TIMEOUT'
+                ? '无法连接登录服务，请检查网络后刷新二维码'
+                : '扫码验证失败，请点击“刷新二维码”重试';
               statusEl.textContent = errText;
               toast('err', errText);
             }
@@ -1104,6 +1120,7 @@
       confirmText: '退出登录'
     });
     if (!ok) return;
+    loginViewGeneration += 1;
     try {
       await API.auth.logout();
       invalidateDirCache();
@@ -1122,6 +1139,8 @@
   /** 登出或切换账号时清空对话视图、传输队列与回收站中的上个账号状态（保留大模型连接配置）。 */
   function resetSessionViews() {
     sessionViewId++;
+    refreshGates = Object.create(null);
+    detailServiceFailures = 0;
     clearBanner('coupon');
     // Invalidate outstanding write decisions before another account can confirm.
     overlayStack.slice().reverse().forEach(function (ui) {
@@ -1180,6 +1199,8 @@
   function applyAccount(s) {
     if (!s || typeof s !== 'object') return;
     var previous = state.account;
+    if (previous && Number.isSafeInteger(previous.sessionGeneration) &&
+        Number.isSafeInteger(s.sessionGeneration) && s.sessionGeneration < previous.sessionGeneration) return;
     state.account = s;
     if (!s.loggedIn || s.expired || typeof s.fastSelected === 'boolean') {
       state.settings.downloadChannel = s.loggedIn && !s.expired && s.fastSelected ? 'fast' : 'standard';
@@ -1373,6 +1394,17 @@
     box.appendChild(out);
   }
 
+  // All gates are passive. A failed background request never creates a retry timer.
+  var refreshGates = Object.create(null);
+  function canRefresh(kind) {
+    return (!window.navigator || window.navigator.onLine !== false) &&
+      (!refreshGates[kind] || Date.now() >= refreshGates[kind].until);
+  }
+  function refreshFailed(kind, interval) {
+    var failures = Math.min(5, ((refreshGates[kind] || {}).failures || 0) + 1);
+    refreshGates[kind] = { failures: failures, until: Date.now() + Math.min(900000, interval * Math.pow(2, failures)) };
+  }
+
   function clearUploadQuotaTimer() {
     if (uploadQuotaTimer !== null) clearTimeout(uploadQuotaTimer);
     uploadQuotaTimer = null;
@@ -1393,6 +1425,7 @@
   async function refreshQuota(manual) {
     var account = state.account;
     if (!API.injected || !account || !account.loggedIn || account.expired) return;
+    if (!manual && !canRefresh('quota')) return;
     if (quotaRefresh && sameAccountSession(quotaRefresh.account) && (!manual || quotaRefresh.manual)) return quotaRefresh.promise;
     clearUploadQuotaTimer();
     uploadQuotaDue = false;
@@ -1401,10 +1434,13 @@
     lastQuotaAttemptAt = Date.now();
     request.promise = API.auth.quota(manual ? undefined : { background: true }).then(function (q) {
       if (quotaRefresh !== request || !sameAccountSession(account) || !q || typeof q.total !== 'number' || q.total <= 0) return;
+      delete refreshGates.quota;
       state.quota = q;
       renderAccount();
       if (state.view === 'settings') renderSettings();
-    }).catch(function () { /* 容量暂时不可用时保留上一次数据 */ }).finally(function () {
+    }).catch(function () {
+      if (quotaRefresh === request && sameAccountSession(account)) refreshFailed('quota', QUOTA_REFRESH_MS);
+    }).finally(function () {
       if (quotaRefresh === request) {
         quotaRefresh = null;
         // Completions during a slow request must still get one trailing refresh.
@@ -1427,13 +1463,14 @@
     var quota = refreshQuota(o.manual);
     // An available profile can be refreshed less often than capacity.
     var syncProfile = !!o.withAccount || quotaRefreshTicks === 1 || quotaRefreshTicks % 4 === 0;
-    if (syncProfile && API.has('auth', 'getUserInfo') && (!profileRefresh || !sameAccountSession(profileRefresh))) {
+    if (syncProfile && (o.manual || canRefresh('profile')) && API.has('auth', 'getUserInfo') && (!profileRefresh || !sameAccountSession(profileRefresh))) {
       profileRefresh = account;
       API.auth.getUserInfo({ background: true }).then(function (info) {
         if (profileRefresh !== account || !sameAccountSession(account) || !info || typeof info !== 'object') return;
         if (info.sessionGeneration != null && account.sessionGeneration != null &&
             info.sessionGeneration !== account.sessionGeneration) return;
         if (info.userId && account.userId && info.userId !== account.userId) return;
+        delete refreshGates.profile;
         var changed = false;
         ['nickname', 'memberLabel', 'avatar'].forEach(function (k) {
           if (info[k] && info[k] !== state.account[k]) {
@@ -1445,7 +1482,9 @@
           renderAccount();
           if (state.view === 'settings') renderSettings();
         }
-      }).catch(function () { /* 账号资料会在下次可见时刷新 */ }).finally(function () {
+      }).catch(function () {
+        if (profileRefresh === account && sameAccountSession(account)) refreshFailed('profile', QUOTA_REFRESH_MS);
+      }).finally(function () {
         if (profileRefresh === account) profileRefresh = null;
       });
     }
@@ -2449,6 +2488,8 @@
 
   function resetList() {
     listSeq += 1;
+    silentLoadSeq += 1;
+    state.silentLoading = false;
     listVersion += 1;
     lastRenderKey = '';
     state.selected.clear();
@@ -2562,7 +2603,10 @@
       return false;
     }
     if (!o.reset && !state.hasMore) return false;
-    if (!silent && !o.reset) silentLoadSeq += 1;
+    if (!silent) {
+      silentLoadSeq += 1;
+      state.silentLoading = false;
+    }
     var seq = listSeq;
     var mySilentSeq = silent ? ++silentLoadSeq : 0;
     var loadOk = false;
@@ -2591,10 +2635,12 @@
       } else {
         params.pdirFid = targetFid;
         params.sort = reqSort;
+        if (silent) params.background = true;
         res = await API.fs.list(params);
       }
       if (seq !== listSeq) return false;
       if (silent && (mySilentSeq !== silentLoadSeq || state.page > 1)) return false;
+      if (state.mode === 'browse') delete refreshGates.list;
       clearSkeleton();
       var list = (res && Array.isArray(res.list)) ? res.list.filter(function (x) { return x && x.fid; }) : [];
       if (o.reset) {
@@ -2656,8 +2702,11 @@
       return true;
     } catch (err) {
       if (seq !== listSeq) return false;
+      if (silent) {
+        if (mySilentSeq === silentLoadSeq) refreshFailed('list', AUTO_REFRESH_MS);
+        return false;
+      }
       clearSkeleton();
-      if (silent) return false;
       state.loadedOnce = true;
       var e = reportError(err, '读取目录失败');
       if (state.items.length === 0) {
@@ -2668,7 +2717,7 @@
       return false;
     } finally {
       if (silent) {
-        state.silentLoading = false;
+        if (mySilentSeq === silentLoadSeq) state.silentLoading = false;
       }
       if (seq === listSeq && !silent) {
         state.loading = false;
@@ -2685,6 +2734,7 @@
    * 若用户正处于弹窗/右键菜单/非文件视图/后台标签页中，则延后至回到文件视图再刷新。
    */
   function silentRefreshFiles() {
+    if (!canRefresh('list')) { pendingFilesRefresh = true; return; }
     if (!API.injected || needsLoginState() || !state.loadedOnce || state.loading || state.silentLoading) return;
     if (state.view !== 'files' || state.mode !== 'browse') {
       pendingFilesRefresh = true;
@@ -3372,13 +3422,18 @@
     }
   }
 
+  var detailServiceFailures = 0;
+  function folderRetryDelay(entry) {
+    return Math.min(3600000, runtimeTuning.dirDetailNegCacheMs * Math.pow(2, Math.min(6, Math.max(0, (entry.failures || 1) - 1))));
+  }
+
   async function fetchDirDetail(fid, opts) {
     var key = String(fid || '');
     var o = opts || {};
     if (!key || !API.has('fs', 'dirDetail')) return null;
     var cached = dirDetailCache.get(key);
     var now = Date.now();
-    if (!o.force && !o.manual && cached && cached.failed && (now - cached.ts) < runtimeTuning.dirDetailNegCacheMs) {
+    if (!o.force && !o.manual && cached && cached.failed && (now - cached.ts) < folderRetryDelay(cached)) {
       return null;
     }
     if (!o.force && cached && !cached.failed && cached.finished && (now - cached.ts) < 60000) {
@@ -3405,6 +3460,8 @@
           failed: false,
           ts: Date.now()
         };
+        detailServiceFailures = 0;
+        delete refreshGates.detail;
         dirDetailCache.set(key, entry);
         trimMapLimit(dirDetailCache, 500);
         var row = rowMap.get(key);
@@ -3414,9 +3471,18 @@
           renderInspector(it);
         }
         return entry;
-      } catch (_) {
+      } catch (error) {
         if (dirDetailInflight.get(key) === request && sameAccountSession(account)) {
-          dirDetailCache.set(key, Object.assign({}, cached, { fid: key, failed: true, ts: Date.now() }));
+          // Suppress a whole screen of failed requests during an outage. A
+          // single unavailable folder should only cool down its own entry.
+          var code = API.normalizeError(error).code;
+          if (!o.manual && /^(NETWORK|TIMEOUT|SERVER|RATE_LIMIT|RATE_LIMITED)$/.test(code)) {
+            detailServiceFailures += 1;
+            if ((detailServiceFailures >= 2 || /^RATE_LIMIT/.test(code)) && canRefresh('detail')) {
+              refreshFailed('detail', 15000);
+            }
+          }
+          dirDetailCache.set(key, Object.assign({}, cached, { fid: key, failed: true, failures: Math.min(7, ((cached && cached.failures) || 0) + 1), ts: Date.now() }));
           trimMapLimit(dirDetailCache, 500);
           var failedItem = findItem(key);
           var failedRow = rowMap.get(key);
@@ -3441,7 +3507,7 @@
   function drainFolderPrefetch() {
     while (dirPrefetchQueue.length && dirPrefetchActive < runtimeTuning.dirDetailConcurrency) {
       var job = dirPrefetchQueue.shift();
-      if (document.hidden || job.seq !== listSeq || state.view !== 'files' || needsLoginState() || !rowMap.has(job.fid)) continue;
+      if (document.hidden || !canRefresh('detail') || job.seq !== listSeq || state.view !== 'files' || needsLoginState() || !rowMap.has(job.fid)) continue;
       if (dirDetailInflight.has(job.fid)) continue;
       dirPrefetchActive += 1;
       (async function (activeJob) {
@@ -3461,7 +3527,7 @@
     dirPrefetchQueue = dirs.map(function (dir) { return { fid: String(dir.fid), seq: seq }; }).filter(function (job) {
       if (dirDetailInflight.has(job.fid)) return false;
       var cached = dirDetailCache.get(job.fid);
-      var ttl = !cached ? 0 : cached.failed ? runtimeTuning.dirDetailNegCacheMs : cached.finished ? 60000 : 8000;
+      var ttl = !cached ? 0 : cached.failed ? folderRetryDelay(cached) : cached.finished ? 60000 : 8000;
       return !cached || now - cached.ts >= ttl;
     });
     drainFolderPrefetch();
@@ -5510,8 +5576,8 @@
     var errText = t.status === 'error'
       ? ('失败：' + friendlyErrorMessage({ code: t.errorCode, message: t.error }, '未知错误') +
         (t.errorCode ? '（' + t.errorCode + '）' : '') +
-        (t.attempts ? ' · 已重试 ' + t.attempts + ' 次' : ''))
-      : '';
+        (t.attempts > 1 ? ' · 第 ' + t.attempts + ' 次执行' : ''))
+      : (t.status === 'paused' && t.error ? String(t.error) : '');
     if (t.persistenceWarning) errText += (errText ? ' · ' : '') + '任务状态尚未保存，请检查应用资料目录和磁盘空间';
     var showErr = !!errText;
     if (r.errEl.hidden === showErr) r.errEl.hidden = !showErr;
@@ -5702,6 +5768,10 @@
     var offset = (transferPage - 1) * TRANSFER_PAGE_SIZE;
     var visible = matching.slice(offset, offset + TRANSFER_PAGE_SIZE);
 
+    var waiting = { upload: 0, download: 0 };
+    for (var pendingTask of list) {
+      if (pendingTask.status === 'pending' && (pendingTask.kind === 'download' || pendingTask.kind === 'upload')) waiting[pendingTask.kind]++;
+    }
     var oldEmpty = el.tlist.querySelector('.empty');
     if (visible.length && oldEmpty && oldEmpty.parentNode) oldEmpty.parentNode.removeChild(oldEmpty);
 
@@ -5718,6 +5788,11 @@
       } else if (transferSigs.get(t.id) !== sig) {
         updateTransferRow(row, t);
         transferSigs.set(t.id, sig);
+      }
+      if (t.status === 'pending') {
+        var count = waiting[t.kind];
+        var label = count > 1 ? '等待中 · 同类 ' + count + ' 项' : '等待中';
+        if (row._refs.stateEl.textContent !== label) row._refs.stateEl.textContent = label;
       }
       row._refs.select.checked = transferSelected.has(t.id);
       if (row === cursor) cursor = cursor.nextSibling;
@@ -8474,6 +8549,14 @@
       if (state.view !== 'files' || hasActiveOverlay()) return;
       if (e.button === 3) { e.preventDefault(); goBack(); }
       else if (e.button === 4) { e.preventDefault(); goForward(); }
+    });
+    window.addEventListener('online', function () {
+      refreshGates = Object.create(null);
+      detailServiceFailures = 0;
+      if (needsLoginState()) return;
+      if (document.hidden) { pendingFilesRefresh = true; return; }
+      silentRefreshFiles();
+      silentRefreshAccountAndQuota({ withAccount: true });
     });
     window.addEventListener('resize', function () { closeCtx(); closeCrumbMenu(); updateCrumbScrollBtns(); });
     window.addEventListener('blur', function () { closeCtx(); closeCrumbMenu(); });

@@ -225,11 +225,18 @@ pub fn cloud_meta(meta: &Value) -> Option<Value> {
             | "thresholdMs" | "count" | "elapsedMs" | "blockingMs" | "delayMs" | "bootMs"
             | "navigationToBootMs" | "uiInitMs" | "settingsMs" | "authStatusMs" | "firstListMs"
             | "firstUsableMs" | "nativeInitMs" | "profileMs" | "coreMs" | "queueOpenMs"
+            | "runtimeInitMs" | "windowSetupMs" | "droppedSamples" | "droppedDiagnostics" | "pendingPeak"
             | "hubInitMs" | "agentInitMs" | "items" | "directories" | "failedDirectories"
             | "queuedMs" | "persistMs" | "queueDepth" | "acceptedCount" => {
                 value.as_u64().is_some_and(|v| v <= 86_400_000)
             }
-            "loggedIn" | "background" | "settingsReady" | "firstListOk" => value.is_boolean(),
+            "loggedIn" | "background" | "settingsReady" | "firstListOk" | "ticketIssued" => value.is_boolean(),
+            "mediaType" => matches!(value.as_str(), Some("video" | "audio" | "image" | "text" | "document")),
+            "previewReason" => matches!(value.as_str(), Some(
+                "manifest" | "segment" | "page" | "network" | "decode" | "image" | "media" | "player"
+                | "quality" | "transcoding" | "entitlement" | "transcode_failed" | "unsupported"
+                | "unavailable" | "auth" | "disabled" | "request" | "slow" | "other"
+            )),
             "method" => value.as_str().is_some_and(known_method),
             "phase" => matches!(
                 value.as_str(),
@@ -570,6 +577,16 @@ impl CallLedger {
 }
 #[cfg(test)]
 mod ledger_tests {
+    #[test]
+    fn preview_and_pressure_fields_are_strictly_typed() {
+        let valid = json!({"previewReason":"manifest","mediaType":"video","ticketIssued":false,
+            "runtimeInitMs":0,"windowSetupMs":12,"pendingPeak":258,"droppedDiagnostics":2,"droppedSamples":1});
+        assert_eq!(cloud_meta(&valid).unwrap(), valid);
+        assert!(cloud_meta(&json!({"previewReason":"https://example.org/file", "mediaType":"private.pdf",
+            "ticketIssued":"true","runtimeInitMs":-1,"windowSetupMs":86400001,"pendingPeak":"unknown",
+            "droppedDiagnostics":true,"droppedSamples":null,"ticket":"secret"})).is_none());
+    }
+
     use super::*;
     #[test]
     fn bounded_deltas_keep_cancel_separate_and_filter_untrusted_labels() {

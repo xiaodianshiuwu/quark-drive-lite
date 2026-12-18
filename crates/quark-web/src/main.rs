@@ -373,7 +373,7 @@ async fn main() -> HostResult<()> {
     }
     let _ = tokio::time::timeout(Duration::from_secs(8), state.transfers.pause_all()).await;
     let _ = tokio::time::timeout(Duration::from_secs(2), state.transfers.flush_pending()).await;
-    if state.hub.is_opted_in() && state.hub.pending_sample_count() > 0 {
+    if state.hub.is_opted_in() && state.hub.has_pending_telemetry() {
         let _ = tokio::time::timeout(
             Duration::from_secs(2),
             state.hub.flush_transfer_telemetry(VERSION),
@@ -701,9 +701,12 @@ impl State {
                 }))
             }
             "auth.qrPoll" => {
+                let before = self.core.session_generation();
                 let result = self.core.call(method, params).await?;
                 if result["state"].as_str() == Some("ok") {
                     let _guard = self.account.write().await;
+                    // Logout or another login can finish while this poll waits.
+                    self.core.ensure_session(before.wrapping_add(1))?;
                     let _ = self.transfers.pause_all().await;
                     self.agent.reset_for_account_change().await;
                     self.clear_chat_events();
@@ -731,10 +734,17 @@ impl State {
                         Some(json!({"name": name, "value": value, "domain":"drive-pc.quark.cn", "path":"/", "secure":true}))
                     }).collect())
                 };
+                // Verify before pausing the queue. A rejected manual login must
+                // not interrupt uploads or block other tabs during network I/O.
+                let generation = self.core.session_generation();
+                let candidate = self.core.verify_login(cookies).await?;
                 let _guard = self.account.write().await;
+                self.core.ensure_session(generation)?;
                 let paused_ids = self.transfers.pause_all_returning_ids().await?;
-                if let Err(e) = self.core.verify_and_replace_cookies(cookies).await {
-                    let _ = self.transfers.resume_ids(&paused_ids).await;
+                if let Err(e) = self.core.commit_login(candidate) {
+                    if self.core.ensure_session(generation).is_ok() {
+                        let _ = self.transfers.resume_ids(&paused_ids).await;
+                    }
                     self.transfers.notify_change();
                     return Err(e);
                 }

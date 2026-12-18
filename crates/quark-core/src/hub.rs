@@ -118,6 +118,10 @@ impl HubClient {
         false
     }
 
+    pub fn has_pending_telemetry(&self) -> bool {
+        false
+    }
+
     pub fn pending_sample_count(&self) -> usize {
         0
     }

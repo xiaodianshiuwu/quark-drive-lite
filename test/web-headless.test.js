@@ -7,7 +7,7 @@ const http = require('node:http');
 const { mkdtemp, readFile, writeFile, rm } = require('node:fs/promises');
 const { tmpdir } = require('node:os');
 const { join } = require('node:path');
-const { target } = require('../scripts/build-env');
+const { target, smokeEnv } = require('../scripts/build-env');
 
 const wait = async (ready) => {
   for (let i = 0; i < 200; i++) {
@@ -27,7 +27,7 @@ test('Web server serves the desktop renderer and protects its headless RPC', { t
     createdAt:1, updatedAt:1, attempts:0, localPath:uploadSource, checkpoint:{}
   }]));
   const executable = process.env.QDL_WEB_BIN || join(target, 'debug', 'quark-web');
-  const env = { ...process.env, DISPLAY: '', WAYLAND_DISPLAY: '', QK_PROFILE_DIR: profile, QDL_WEB_PORT: '0' };
+  const env = { ...smokeEnv(process.env), DISPLAY: '', WAYLAND_DISPLAY: '', QK_PROFILE_DIR: profile, QDL_WEB_PORT: '0' };
   const web = spawn(executable, [], { env, stdio: ['ignore', 'pipe', 'pipe'] });
   let address;
   let startupError;

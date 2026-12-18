@@ -39,9 +39,8 @@ struct State {
     hot_ui_active: Arc<AtomicBool>,
     hot_ui_generation: Arc<AtomicU64>,
     shutting_down: Arc<AtomicBool>,
-    login: Arc<AtomicBool>,
+    login: Arc<WebLogin>,
     logging_out: Arc<AtomicBool>,
-    login_generation: Arc<AtomicU64>,
     account_control: Arc<tokio::sync::Mutex<()>>,
     last_unarchive: Arc<std::sync::Mutex<Option<(u64, Value)>>>,
     profile_location: Arc<profile_location::ProfileLocation>,
@@ -446,7 +445,7 @@ async fn qk_call_inner(
     }
     if matches!(method, "float.unarchiveSession" | "float.unarchiveProgress" | "float.unarchiveState") {
         let _account_guard = state.account_control.lock().await;
-        if state.login.load(Ordering::SeqCst)
+        if state.login.active()
             || state.logging_out.load(Ordering::SeqCst)
             || state.core.account_key().is_none()
         {
@@ -528,6 +527,17 @@ async fn qk_call_inner(
     if method == "settings.set" && (params.get("telemetryOptIn").is_some() || params.get("serverOptIn").is_some()) {
         return Err(Error::new("INVALID_ARG", "请使用「作者服务器连接」设置"));
     }
+    if method == "auth.qrStart" {
+        // Reserve under the same lock as web login. Release it before network I/O.
+        let guard = state.account_control.lock().await;
+        if state.logging_out.load(Ordering::SeqCst) {
+            return Err(Error::new("ABORTED", "正在退出登录"));
+        }
+        cancel_web_login(app, state);
+        let request = state.core.qr_start();
+        drop(guard);
+        return request.await;
+    }
     if method == "auth.login" {
         let res = login(app.clone(), state.inner().clone()).await;
         if res.is_ok() {
@@ -535,7 +545,7 @@ async fn qk_call_inner(
         }
         return res;
     }
-    if (state.login.load(Ordering::SeqCst) || state.logging_out.load(Ordering::SeqCst))
+    if (state.login.active() || state.logging_out.load(Ordering::SeqCst))
         && matches!(
             method,
             "transfer.upload"
@@ -759,7 +769,6 @@ async fn qk_call_inner(
     let (_account_guard, _logout_guard) = if method == "auth.logout" {
         state.logging_out.store(true, Ordering::SeqCst);
         let guard = LogoutGuard(state.logging_out.clone());
-        state.login_generation.fetch_add(1, Ordering::SeqCst);
         (Some(state.account_control.lock().await), Some(guard))
     } else if method == "settings.set" && params.get("floatingUnarchiveWindow").is_some() {
         (Some(state.account_control.lock().await), None)
@@ -768,12 +777,11 @@ async fn qk_call_inner(
     };
     if method == "auth.logout" {
         reset_unarchive_progress(app, state);
-        if let Some(login) = app.get_webview_window("login") {
-            let _ = login.clear_all_browsing_data();
-            let _ = login.close();
-        }
+        cancel_web_login(app, state);
+        state.core.call("auth.qrCancel", json!({"force":true})).await?;
         state.transfers.pause_all().await?;
     }
+    let before_call = state.core.session_generation();
     let mut result = if method.starts_with("agent.") || method.starts_with("chat.") {
         // 事件回调：对话过程中的工具进度实时推送到界面（事件不含凭据）。
         let event_handle = app.clone();
@@ -800,16 +808,20 @@ async fn qk_call_inner(
             .is_ok_and(|v| v["state"].as_str() == Some("ok"))
     {
         let _account_guard = state.account_control.lock().await;
-        let _ = state.transfers.pause_all().await;
+        state.core.ensure_session(before_call.wrapping_add(1))?;
+        if state.logging_out.load(Ordering::SeqCst) {
+            return Err(Error::new("ABORTED", "正在退出登录"));
+        }
+        state.transfers.pause_all().await?;
         reset_unarchive_progress(app, state);
         state.agent.reset_for_account_change().await;
         let _ = state.core.call("auth.getUserInfo", Value::Null).await;
         if let Ok(auth) = state.core.call("auth.status", Value::Null).await {
             if let Ok(ref mut val) = result {
                 val["fastCredReady"] = auth["fastCredReady"].clone();
-                val["account"] = auth.clone();
+                val["account"] = auth;
             }
-            let _ = app.emit_to("main", "qk:auth-changed", &auth);
+            // The common auth notification below publishes this state once.
         }
         state.transfers.notify_change();
     }
@@ -880,29 +892,70 @@ fn reset_unarchive_progress(app: &tauri::AppHandle, state: &State) {
     let _ = app.emit_to("float-unarchive", "qk:unarchive-progress", Value::Null);
 }
 
+// Lifecycle changes are serialized by account_control. A delayed Drop may only release
+// the generation that acquired the slot, even if QR and web login alternate quickly.
+#[derive(Default)]
+struct WebLogin {
+    next: AtomicU64,
+    owner: AtomicU64,
+}
+
+impl WebLogin {
+    fn active(&self) -> bool { self.owner.load(Ordering::SeqCst) != 0 }
+    fn acquire(&self) -> std::result::Result<LoginLease<'_>, u64> {
+        let generation = self.next.fetch_add(1, Ordering::SeqCst).wrapping_add(1).max(1);
+        self.owner.compare_exchange(0, generation, Ordering::SeqCst, Ordering::SeqCst)?;
+        Ok(LoginLease { slot: self, generation })
+    }
+    fn cancel(&self) -> u64 { self.owner.swap(0, Ordering::SeqCst) }
+}
+
+struct LoginLease<'a> {
+    slot: &'a WebLogin,
+    generation: u64,
+}
+impl LoginLease<'_> {
+    fn current(&self) -> bool { self.slot.owner.load(Ordering::SeqCst) == self.generation }
+}
+impl Drop for LoginLease<'_> {
+    fn drop(&mut self) {
+        let _ = self.slot.owner.compare_exchange(self.generation, 0, Ordering::SeqCst, Ordering::SeqCst);
+    }
+}
+
+fn cancel_web_login(app: &tauri::AppHandle, state: &State) {
+    let owner = state.login.cancel();
+    if owner != 0 {
+        if let Some(window) = app.get_webview_window(&format!("login-{owner}")) {
+            let _ = window.close();
+        }
+    }
+}
+
 async fn login(app: tauri::AppHandle, state: State) -> Result<Value> {
-    if state.login.swap(true, Ordering::SeqCst) {
-        if let Some(window) = app.get_webview_window("login") {
-            let _ = window.unminimize();
-            let _ = window.show();
-            let _ = window.set_focus();
-        }
-        let mut auth = state.core.call("auth.status", Value::Null).await?;
-        auth["loginPending"] = json!(true);
-        return Ok(auth);
+    let guard = state.account_control.lock().await;
+    if state.logging_out.load(Ordering::SeqCst) {
+        return Err(Error::new("ABORTED", "正在退出登录"));
     }
-    struct Reset(Arc<AtomicBool>);
-    impl Drop for Reset {
-        fn drop(&mut self) {
-            self.0.store(false, Ordering::SeqCst);
+    let lease = match state.login.acquire() {
+        Ok(lease) => lease,
+        Err(owner) => {
+            if let Some(window) = app.get_webview_window(&format!("login-{owner}")) {
+                let _ = window.unminimize();
+                let _ = window.show();
+                let _ = window.set_focus();
+            }
+            let mut auth = state.core.call("auth.status", Value::Null).await?;
+            auth["loginPending"] = json!(true);
+            return Ok(auth);
         }
-    }
-    let _reset = Reset(state.login.clone());
+    };
+    state.core.call("auth.qrCancel", json!({"force":true})).await?;
     let session = state.core.session_generation();
-    let generation = state.login_generation.fetch_add(1, Ordering::SeqCst) + 1;
+    let label = format!("login-{}", lease.generation);
     let window = tauri::WebviewWindowBuilder::new(
         &app,
-        "login",
+        label.clone(),
         tauri::WebviewUrl::External("https://pan.quark.cn/".parse().unwrap()),
     )
     .title(native_text("login"))
@@ -916,10 +969,9 @@ async fn login(app: tauri::AppHandle, state: State) -> Result<Value> {
     })
     .build()
     .map_err(shell_error)?;
-    let is_current_login = || {
-        app.get_webview_window("login").is_some()
-            && state.login_generation.load(Ordering::SeqCst) == generation
-    };
+    drop(guard);
+    let is_current_login = || lease.current() && !state.logging_out.load(Ordering::SeqCst)
+        && app.get_webview_window(&label).is_some();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(300);
     let result=async {
         let mut last=String::new();
@@ -970,7 +1022,7 @@ async fn login(app: tauri::AppHandle, state: State) -> Result<Value> {
             state.agent.reset_for_account_change().await;
             let _ = state.core.call("auth.getUserInfo", Value::Null).await;
             let auth = state.core.call("auth.status", Value::Null).await?;
-            if state.login_generation.load(Ordering::SeqCst) != generation {
+            if !lease.current() {
                 return Err(Error::new("ABORTED", "登录已取消"));
             }
             let _ = app.emit_to("main", "qk:auth-changed", &auth);
@@ -982,6 +1034,9 @@ async fn login(app: tauri::AppHandle, state: State) -> Result<Value> {
         }
         Err(Error::new("TIMEOUT","登录超时，请重新登录"))
     }.await;
+    if !lease.current() {
+        return Err(Error::new("ABORTED", "登录已取消"));
+    }
     let _ = window.clear_all_browsing_data();
     let _ = window.close();
     result
@@ -1779,6 +1834,23 @@ fn exit_startup_gracefully(app: &tauri::App, already_running: bool, message: &st
     std::process::exit(if already_running { 0 } else { 1 });
 }
 
+// This marker distinguishes an interrupted session from a confirmed panic.
+// Only a fixed byte sequence is stored, and the exclusive profile lock is held.
+fn mark_session(profile: &std::path::Path) -> bool {
+    let path = profile.join(".desktop-running");
+    let previous = std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file() && m.len() == 3)
+        && std::fs::read(&path).is_ok_and(|b| b == b"v1\n");
+    if let Ok(mut f) = tempfile::NamedTempFile::new_in(profile) {
+        use std::io::Write;
+        if f.write_all(b"v1\n").is_ok() { let _ = f.persist(path); }
+    }
+    previous
+}
+
+fn finish_session(profile: &std::path::Path) {
+    let _ = std::fs::remove_file(profile.join(".desktop-running"));
+}
+
 fn main() {
     let begun = std::time::Instant::now();
     #[cfg(target_os = "linux")]
@@ -1847,6 +1919,7 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![qk_call, preview_bytes, smoke_report])
         .setup(move |app| {
+            let setup_started = std::time::Instant::now();
             let install_menu = || -> tauri::Result<()> {
                 #[cfg(target_os = "macos")]
                 let file_label = desktop_locale::macos_text("MenuCommands", "File", native_text("file"));
@@ -1966,6 +2039,10 @@ fn main() {
                         .await;
                 });
             }
+            if mark_session(&profile) {
+                hub.record_event_rich("warn", "lifecycle", Some("PREVIOUS_EXIT_UNCLEAN"), "",
+                    None, None, None, None);
+            }
             let agent_start = std::time::Instant::now();
             let agent = AgentModule::new(core.clone(), transfers.clone());
             let features = FeatureSettings::new(core.clone(), agent.clone(), quark_core::diagnostics::Surface::Desktop);
@@ -1974,6 +2051,8 @@ fn main() {
                 "startup", Some("NATIVE_INIT"), "", None, None, Some(init_ms), Some(json!({
                     "surface": "desktop",
                     "nativeInitMs": init_ms,
+                    "runtimeInitMs": setup_started.duration_since(begun).as_millis() as u64,
+                    "windowSetupMs": profile_start.duration_since(setup_started).as_millis() as u64,
                     "profileMs": core_start.duration_since(profile_start).as_millis() as u64,
                     "coreMs": queue_start.duration_since(core_start).as_millis() as u64,
                     "queueOpenMs": hub_start.duration_since(queue_start).as_millis() as u64,
@@ -1990,9 +2069,8 @@ fn main() {
                 hot_ui_active: Arc::new(AtomicBool::new(false)),
                 hot_ui_generation: Arc::new(AtomicU64::new(0)),
                 shutting_down: Arc::new(AtomicBool::new(false)),
-                login: Arc::new(AtomicBool::new(false)),
+                login: Arc::new(WebLogin::default()),
                 logging_out: Arc::new(AtomicBool::new(false)),
-                login_generation: Arc::new(AtomicU64::new(0)),
                 account_control: Arc::new(tokio::sync::Mutex::new(())),
                 last_unarchive: Arc::new(std::sync::Mutex::new(None)),
                 profile_location: Arc::new(profile_location),
@@ -2114,6 +2192,11 @@ fn main() {
             let shutting_down = Arc::new(AtomicBool::new(false));
             let shutdown_done = Arc::new(AtomicBool::new(false));
             move |app, event| {
+                if let tauri::RunEvent::Exit = event {
+                    if let Some(st) = app.try_state::<State>() {
+                        finish_session(&st.core.profile_dir());
+                    }
+                }
                 if let tauri::RunEvent::ExitRequested { api, .. } = event {
                     // 清理未完成前持续拦截重复退出请求（例如连续 Cmd+Q / 关窗），防止绕过优雅关闭。
                     if !shutdown_done.load(Ordering::SeqCst) {
@@ -2144,7 +2227,7 @@ fn main() {
                                     manager.flush_pending(),
                                 )
                                 .await;
-                                if hub.is_opted_in() && hub.pending_sample_count() > 0 {
+                                if hub.is_opted_in() && hub.has_pending_telemetry() {
                                     let _ = tokio::time::timeout(
                                         Duration::from_secs(2),
                                         hub.flush_transfer_telemetry(env!("CARGO_PKG_VERSION")),
@@ -2169,6 +2252,29 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::{windows_explorer_exit_ok, windows_explorer_select_arg};
+
+    #[test]
+    fn qr_supersedes_web_and_a_stale_web_close_cannot_release_its_successor() {
+        let slot = super::WebLogin::default();
+        let old = slot.acquire().unwrap();
+        assert_eq!(slot.acquire().err(), Some(old.generation));
+        assert_eq!(slot.cancel(), old.generation);
+        assert!(!slot.active() && !old.current());
+        let next = slot.acquire().unwrap();
+        drop(old);
+        assert!(slot.active() && next.current());
+        drop(next);
+        assert!(!slot.active());
+    }
+
+    #[test]
+    fn interrupted_desktop_session_is_recorded_only_until_clean_exit() {
+        let root = tempfile::tempdir().unwrap();
+        assert!(!super::mark_session(root.path()));
+        assert!(super::mark_session(root.path()));
+        super::finish_session(root.path());
+        assert!(!super::mark_session(root.path()));
+    }
     use std::path::Path;
 
     #[test]

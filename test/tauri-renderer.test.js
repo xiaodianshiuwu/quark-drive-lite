@@ -8,6 +8,18 @@ const { range } = require('../src/renderer/virtual-list');
 const source = fs.readFileSync(path.join(__dirname, '../src/renderer/tauri-bridge.js'), 'utf8');
 const plain = value => JSON.parse(JSON.stringify(value));
 
+test('smoke children isolate the Hub and override inherited proxies without mutating the parent', () => {
+  const { smokeEnv } = require('../scripts/build-env');
+  const parent = { QDL_HUB_URL: 'https://example.org', https_proxy: 'http://example.org', NO_PROXY: '*' };
+  const child = smokeEnv(parent);
+  assert.equal(child.QDL_HUB_URL, 'http://127.0.0.1:9');
+  assert.equal(child.HTTPS_PROXY, child.https_proxy);
+  assert.equal(child.HTTPS_PROXY, child.QDL_HUB_URL);
+  assert.equal(child.NO_PROXY, 'localhost,127.0.0.1,::1');
+  assert.equal(parent.NO_PROXY, '*');
+  assert.equal(parent.QDL_HUB_URL, 'https://example.org');
+});
+
 function bridge(invoke, listen = async () => () => {}) {
   const window = { navigator: { platform: 'MacIntel' }, __TAURI__: { core: { invoke }, event: { listen } } };
   vm.runInNewContext(source, { window });
@@ -395,6 +407,7 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
             };
           }
           case 'fs.dirDetail': {
+            if (fixture.detailOutage) throw {code:'SERVER',message:'fixture unavailable'};
             const sizes = { 'folder-A': { size: 190124525, items: 7 }, 'folder-B': { size: 41943040, items: 3 } };
             const hit = sizes[p.fid] || { size: 1048576, items: 2 };
             return { fid: p.fid, finished: true, size: hit.size, items: hit.items };
@@ -523,6 +536,9 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
             return { taskId: '', done: true };
           }
           case 'fs.list': {
+            if (fixture.detailOutage) return {list:Array.from({length:12},(_,i)=>({
+              fid:'outage-'+i,name:'test-'+i,dir:true,size:0
+            })),total:12,hasMore:false};
             if (fixture.holdPage) return new Promise(resolve => fixture.releasePage=resolve);
             if (!fixture.account.loggedIn) throw {code:'NEED_LOGIN',message:'请先登录'};
             if (fixture.folderOpsMode) {
@@ -792,6 +808,22 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
     }
   });
 
+  await t.test('directory service outages stop background prefetch and recover when online', async () => {
+    const count = '__fixtureCalls.filter(c=>c.method==="fs.dirDetail" && c.params.fid.startsWith("outage-")).length';
+    try {
+      await evaluate('__fixture.detailOutage=true;QKUI.navigate("0","全部文件",undefined,{skipCache:true})');
+      await until(count + '>=2 && !QKUI.state.loading', 'detail outage detected');
+      await evaluate('new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve(true))))');
+      const requests = await evaluate(count);
+      assert.ok(requests <= 3, 'bounded failed requests: ' + requests);
+      await evaluate('window.dispatchEvent(new Event("online"))');
+      await until(count + '>' + requests, 'online resumes pending detail queries');
+    } finally {
+      await evaluate('__fixture.detailOutage=false;window.dispatchEvent(new Event("online"));QKUI.navigate("0","全部文件",undefined,{skipCache:true})');
+      await until('!QKUI.state.loading && !QKUI.state.silentLoading && !QKUI.state.items.some(it=>it.fid.startsWith("outage-"))', 'normal listing restored');
+    }
+  });
+
   await t.test('tools load on demand and revoke the open panel when disabled', async () => {
     assert.equal(await evaluate('document.getElementById("library-tools").hidden && !QDLFeatureFactories.library'),true);
     await click('#set-myShares');
@@ -853,6 +885,44 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
     assert.equal(await evaluate('__fixtureCalls.some(c=>c.method==="transfer.download")'),false);
     await click('#set-textPreview');
     await until('!document.querySelector(".viewer") && !QKUI.state.settings.textPreview','disabled viewer released');
+  });
+
+  await t.test('native document pages preserve the ticket separator, diagnose failures and close once', async () => {
+    const result = await evaluate(`(async () => {
+      const old = window.__TAURI__.core.convertFileSrc;
+      const signal = new AbortController();
+      const panel = document.createElement('div');
+      const captured = [], released = [];
+      const h = (tag, cls, text) => {
+        const n = document.createElement(tag);
+        if (cls) n.className = cls;
+        if (text) n.textContent = text;
+        return n;
+      };
+      let close;
+      window.__TAURI__.core.convertFileSrc = id => 'qdl-media://localhost/' + encodeURIComponent(id);
+      try {
+        const viewer = QDLFeatureFactories.preview({
+          h, icon:()=>h('span'), fmtSize:()=>'', state:{settings:{}},
+          recordDiag:(_level,_cat,code,_msg,extra)=>captured.push([code,extra.meta]),
+          openOverlay:fn=>fn({panel,setResolve:cb=>close=cb,close:()=>close()}),
+          API:{runtime:'desktop',preview:{open:async()=>({ticket:'abc',pages:2}),
+            close:async args=>released.push(args.ticket)}}
+        }, signal.signal);
+        viewer.open({fid:'fixture',name:'fixture.pdf'}, 'documentPreview');
+        await Promise.resolve();
+        const img = panel.querySelector('.viewer-doc img');
+        const uri = img.getAttribute('src');
+        img.onerror();
+        close();
+        return {uri,captured,released};
+      } finally {
+        window.__TAURI__.core.convertFileSrc = old;
+        signal.abort();
+      }
+    })()`);
+    assert.deepEqual(result, {uri:'qdl-media://localhost/abc/0', released:['abc'],
+      captured:[['PREVIEW_OPEN_FAILED',{mediaType:'document',previewReason:'page',ticketIssued:true}]]});
   });
 
   await t.test('global category paging, sort, history, scope and hot disable', async () => {
@@ -2046,6 +2116,8 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
     await click('.dlg-qr .dlg-foot .btn:last-child');
     await until('!document.querySelector(".dlg-qr") && __fixtureCalls.some(c => c.method === "auth.qrCancel")', 'B02 closing QR modal cancels polling token');
 
+    assert.deepEqual(await evaluate('__fixtureCalls.filter(c => c.method==="hub.recordEvent" && c.params.code.startsWith("QR_")).map(c=>c.params.code)'), ['QR_OPEN','QR_READY','QR_CLOSED']);
+
     // Re-open, inspect waiting SVG, then transition to ok and check fastCredReady (B03)
     await evaluate('__fixtureCalls.length = 0; __fixture.qrPollStatus = "waiting";');
     await click('#btn-qr-login-2');
@@ -2053,6 +2125,8 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
     await evaluate('__fixture.qrPollStatus = "ok";');
     await until('__fixtureCalls.some(c => c.method === "auth.qrPoll")', 'auth.qrPoll invoked');
     await until('QKUI.state.account && QKUI.state.account.fastCredReady === true && !document.querySelector(".dlg-qr")', 'QR login confirmed, updated fastCredReady, and closed modal');
+
+    assert.deepEqual(await evaluate('__fixtureCalls.filter(c=>c.method==="hub.recordEvent" && c.params.code.startsWith("QR_")).map(c=>c.params.code)'), ['QR_OPEN','QR_READY','QR_OK']);
 
     // 4) Coupon check -> inline banner -> user-triggered consume
     await evaluate(`

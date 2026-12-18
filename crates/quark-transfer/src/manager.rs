@@ -2392,7 +2392,11 @@ impl TransferManager {
             .values()
             .filter(|worker| worker.kind == "download" && worker.is_large_download)
             .count();
-        let queue_depth = tasks.len();
+        // Count eligible work, excluding completed history and tasks for other accounts.
+        let mut queue_depth = tasks.iter().filter(|t| {
+            t.status == "pending" && task_matches_account(t, account.as_deref(), account_uid.as_deref())
+                && !active.contains_key(&t.id)
+        }).count();
         let upload_base_limit = settings["uploadConcurrency"].as_u64().unwrap_or(2).max(1) as usize;
         let upload_small_limit = small_upload_concurrency_limit(upload_base_limit);
         let download_limit = settings["downloadConcurrency"].as_u64().unwrap_or(2).max(1) as usize;
@@ -2449,7 +2453,7 @@ impl TransferManager {
             task.persistence_warning = false;
             task.error = None;
             task.error_code = None;
-            task.attempts += 1;
+            task.attempts = task.attempts.saturating_add(1);
             task.sample = None;
             task.view_revision = self.next_revision();
             mutated = true;
@@ -2462,6 +2466,7 @@ impl TransferManager {
             );
             tel.set_member_tier(&self.inner.core.member_tier());
             tel.record_queue_dispatch(queue_depth, wait_ms);
+            queue_depth = queue_depth.saturating_sub(1);
             if task.kind == "download" {
                 if let Some((ratio, target_task_id)) = &active_coupon {
                     if target_task_id.as_deref().is_none_or(|tid| tid == task.id) {

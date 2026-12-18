@@ -5,6 +5,9 @@ window.QDLFeatureFactories.preview = function (ctx, signal) {
   const { h, recordDiag, API, state, loadPage, previewKey, openOverlay, downloadItems, fmtSize, icon, memberLabel } = ctx;
   const web = API.runtime === 'web';
   let current, script;
+  // convertFileSrc encodes its entire input, including slashes. Keep the page
+  // number outside the opaque ticket so the native protocol sees two segments.
+  const mediaUrl = ticket => web ? '/api/preview/' + ticket : window.__TAURI__.core.convertFileSrc(ticket, 'qdl-media');
   function hlsLibrary() {
     if (window.Hls) return Promise.resolve(window.Hls);
     if (!script) script = new Promise((resolve, reject) => {
@@ -71,11 +74,12 @@ window.QDLFeatureFactories.preview = function (ctx, signal) {
     if (ticket) API.preview.close({ ticket }).catch(() => {});
   }
   function open(item, key) {
+    if (signal.aborted) return;
     if (current) current.close();
     openOverlay(ui => {
       const deps = key === 'mediaPlayback' ? ['resumePlayback', 'continuousPlay', 'externalSubtitles'] : key === 'imagePreview' ? ['imageGallery'] : [];
       current = { key, close: ui.close, deps: deps.filter(k => state.settings[k]) };
-      let serial = 0, ticket, player, media, zoom = 1, retryBudget = 1, rate = 1, resumeAt = 0;
+      let serial = 0, ticket, cancelLoad, player, media, zoom = 1, retryBudget = 1, rate = 1, resumeAt = 0;
       const pane = ui.panel;
       pane.classList.add('viewer');
       pane.setAttribute('aria-label', item.name);
@@ -252,8 +256,8 @@ window.QDLFeatureFactories.preview = function (ctx, signal) {
           media = img;
           img.alt = '第 ' + (page + 1) + ' 页';
           img.onload = () => { if (valid() && img === media) onReady(); };
-          img.onerror = () => { if (valid() && img === media) failed('此页读取失败，请重新加载。'); };
-          img.src = web ? '/api/preview/' + ticket + '/' + page : window.__TAURI__.core.convertFileSrc(ticket + '/' + page, 'qdl-media');
+          img.onerror = () => { if (valid() && img === media) failed('此页读取失败，请重新加载。', 'page'); };
+          img.src = mediaUrl(ticket) + '/' + page;
           stage.replaceChildren(img);
           stage.scrollTop = 0;
           count.textContent = (page + 1) + ' / ' + res.pages;
@@ -264,31 +268,47 @@ window.QDLFeatureFactories.preview = function (ctx, signal) {
       }
       function clear() {
         cleanup.splice(0).forEach(fn => fn());
-        if (media) media.onwaiting = media.onplaying = media.onloadeddata = media.onload = media.onpause = media.onended = null;
-        if (player) { player.destroy(); player = null; }
+        stage.scrollTop = 0;
+        if (media) media.onerror = media.onwaiting = media.onplaying = media.onloadeddata = media.onload = media.onpause = media.onended = null;
+        if (player) { const old = player; player = null; old.destroy(); }
         if (media) {
           media.onerror = null;
           media.onloadedmetadata = null;
           if (media.pause) media.pause();
           media.removeAttribute('src');
           if (media.load) media.load();
+          media.remove();
           media = null;
         }
         release(ticket); ticket = null;
         stage.replaceChildren(); tools.replaceChildren();
       }
-      ui.setResolve(() => { remember(false); serial++; clear(); current = null; });
+      ui.setResolve(() => {
+        if (cancelLoad) cancelLoad();
+        remember(false);
+        serial++;
+        clear();
+        if (current && current.close === ui.close) current = null;
+      });
       selector.onchange = () => { retryBudget = 1; load(selector.value, media ? media.currentTime : resumeAt, media && media.paused); };
       async function load(quality, pos, paused) {
+        if (signal.aborted) return;
         resumeAt = pos || 0;
         const seq = ++serial;
         const started = Date.now();
         let ready = false, waiting = 0, stalls = 0;
-        function measure(code, level = 'info', since = started) {
-          if (valid()) recordDiag(level, 'preview', code, '', { durationMs: Math.max(0, Date.now() - since) });
+        const mediaType = key === 'mediaPlayback'
+          ? (/\.(mp3|wav|flac|ogg|oga|aac|m4a)$/i.test(item.name) ? 'audio' : 'video')
+          : key === 'imagePreview' ? 'image' : key === 'textPreview' ? 'text' : 'document';
+        function measure(code, level = 'info', since = started, reason) {
+          if (valid()) recordDiag(level, 'preview', code, '', {
+            durationMs: Math.max(0, Date.now() - since),
+            meta: { mediaType, previewReason: reason, ticketIssued: !!ticket }
+          });
         }
         let slowTimer;
         function first(code) {
+          if (!valid()) return;
           clearTimeout(slowTimer);
           if (!ready) measure(code);
           if (!ready && valid() && status.textContent.startsWith('载入时间较长')) {
@@ -299,20 +319,23 @@ window.QDLFeatureFactories.preview = function (ctx, signal) {
         }
         const valid = () => seq === serial && !signal.aborted;
         clear();
+        cancelLoad = () => { if (!ready) measure('PREVIEW_CLOSED_EARLY'); };
         retry.hidden = true;
+        selector.hidden = true;
+        selector.replaceChildren();
         status.textContent = '正在获取文件…';
         slowTimer = setTimeout(() => {
           if (!valid() || ready) return;
-          measure('PREVIEW_START_SLOW', 'warn');
+          measure('PREVIEW_START_SLOW', 'warn', started, 'slow');
           status.textContent = '载入时间较长，可继续等待或重新加载。';
           retry.hidden = false;
         }, 8000);
         cleanup.push(() => clearTimeout(slowTimer));
         selector.disabled = true;
         stage.appendChild(h('span', 'viewer-wait', '载入中'));
-        function failed(message) {
+        function failed(message, reason = 'other') {
           if (!valid()) return;
-          measure(ready ? 'PREVIEW_INTERRUPTED' : 'PREVIEW_OPEN_FAILED', 'warn');
+          measure(ready ? 'PREVIEW_INTERRUPTED' : 'PREVIEW_OPEN_FAILED', 'warn', started, reason);
           if (media && media.currentTime) resumeAt = media.currentTime;
           serial++;
           status.textContent = message || '无法播放此格式，可重试或下载原文件。';
@@ -348,7 +371,24 @@ window.QDLFeatureFactories.preview = function (ctx, signal) {
             }).join('，') || '播放画质';
             selector.disabled = false;
           }
-          if (res.unavailable) { failed('暂时没有可播画质，可能正在转码或当前账户无对应权益。'); return; }
+          if (res.unavailable) {
+            const choices = Array.isArray(res.qualities) ? res.qualities : [];
+            const relevant = quality ? choices.filter(q => q.code === quality) : choices;
+            if (choices.some(q => q.enabled)) {
+              failed('所选画质已不可用，请切换画质或重新加载。', 'quality');
+            } else if (relevant.some(q => q.reason === '转码中')) {
+              failed('视频正在转码，请稍后重新加载。', 'transcoding');
+            } else if (relevant.length && relevant.every(q => q.reason === '需相应权益')) {
+              failed('当前账号没有可用画质。可查看画质列表中的权益要求。', 'entitlement');
+            } else if (relevant.some(q => q.reason === '转码失败')) {
+              failed('云端转码失败，可下载原文件播放。', 'transcode_failed');
+            } else if (relevant.some(q => q.reason === '格式暂不支持')) {
+              failed('云端暂不支持此格式，请下载原文件。', 'unsupported');
+            } else {
+              failed('暂无可播放的画质，请稍后重新加载。', 'unavailable');
+            }
+            return;
+          }
           if (res.pages) { documentViewer(res, valid, failed, () => first('DOCUMENT_READY')); return; }
           if (res.mime === 'text/plain') {
             stage.classList.add('viewer-reader');
@@ -357,12 +397,12 @@ window.QDLFeatureFactories.preview = function (ctx, signal) {
             status.textContent += res.truncated ? '　仅显示前 256 KiB' : '　UTF-8';
             return;
           }
-          const url = web ? '/api/preview/' + ticket : window.__TAURI__.core.convertFileSrc(ticket, 'qdl-media');
+          const url = mediaUrl(ticket);
           if (res.mime.startsWith('image/')) {
             stage.classList.add('viewer-photo');
             media = h('img'); media.alt = item.name;
             media.onload = () => first('IMAGE_READY');
-            media.onerror = () => failed('图片无法解码，请下载原图。');
+            media.onerror = () => failed('图片读取或解码失败，请重新加载或下载原图。', 'image');
             media.src = url;
             stage.appendChild(media);
             const scale = value => { zoom = Math.max(0.5, Math.min(4, value)); media.style.width = (zoom * 100) + '%'; media.style.maxHeight = zoom > 1 ? 'none' : '100%'; };
@@ -425,7 +465,14 @@ window.QDLFeatureFactories.preview = function (ctx, signal) {
             }
             waiting = 0;
           };
-          media.onerror = () => failed();
+          media.onerror = () => {
+            if (!valid()) return;
+            const code = media.error && media.error.code;
+            if (code === 2) failed('网络读取中断，请重新加载。', 'network');
+            else if (code === 3) failed('系统无法解码此媒体，请尝试其他画质或下载原文件。', 'decode');
+            else if (code === 4) failed('系统不支持此媒体，请尝试其他画质或下载原文件。', 'unsupported');
+            else failed('播放已中断，请重新加载。', 'media');
+          };
           if (res.source === 'hls') {
             const active = res.qualities.filter(q => q.enabled).length;
             status.textContent = (memberLabel() || '云端播放') + '　·　' + active + ' 档画质可用　·　' + fmtSize(item.size);
@@ -442,14 +489,25 @@ window.QDLFeatureFactories.preview = function (ctx, signal) {
                   measure('HLS_NETWORK_RETRY', 'warn');
                   load(res.quality, media.currentTime || pos, media.paused);
                 }
-                else failed();
+                else if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
+                  const manifest = String(data.details || '').toLowerCase().includes('manifest');
+                  failed(manifest ? '播放清单读取失败，请检查网络后重试。' : '视频片段读取失败，请检查网络后重试。',
+                    manifest ? 'manifest' : 'segment');
+                } else if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
+                  failed('视频解码失败，请尝试其他画质或下载原文件。', 'decode');
+                } else failed('播放器载入失败，请重新加载。', 'player');
               });
               player.loadSource(web ? url + '/play.m3u8' : 'https://qdl-media.localhost/' + ticket + '/play.m3u8');
-              player.attachMedia(media);
+              if (valid() && player) player.attachMedia(media);
             } else if (media.canPlayType('application/vnd.apple.mpegurl')) media.src = url + '/play.m3u8';
-            else failed('当前系统缺少 HLS 播放支持，可下载原文件。');
+            else failed(Hls ? '当前系统缺少 HLS 播放支持，可下载原文件。' : '播放器载入失败，请重新加载。', Hls ? 'unsupported' : 'player');
           } else media.src = url;
-        } catch (error) { failed(error && error.message); }
+        } catch (error) {
+          const code = error && error.code;
+          const reason = code === 'NETWORK' || code === 'TIMEOUT' ? 'network'
+            : code === 'NEED_LOGIN' ? 'auth' : code === 'FEATURE_DISABLED' ? 'disabled' : 'request';
+          failed(reason === 'network' ? '网络读取失败，请检查连接后重试。' : (error && error.message) || '预览请求失败，请重试。', reason);
+        }
       }
       load('', 0);
     }, signal);

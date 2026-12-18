@@ -1311,9 +1311,13 @@ impl Core {
         Ok(())
     }
 
-    async fn qr_start(&self) -> Result<Value> {
+    pub fn qr_start(&self) -> impl std::future::Future<Output = Result<Value>> + '_ {
         // Reserve before the first await. A slow reply must not supersede a newer QR.
         let flow_id = self.reserve_qr_flow();
+        self.start_reserved_qr(flow_id)
+    }
+
+    async fn start_reserved_qr(&self, flow_id: u64) -> Result<Value> {
         let request_id = uuid::Uuid::new_v4().to_string();
         let mut url = Url::parse("https://uop.quark.cn/cas/ajax/getTokenForQrcodeLogin")
             .map_err(|_| Error::new("SERVER", "登录服务地址无效"))?;

@@ -3,7 +3,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { tmpdir } = require('node:os');
 const { spawn } = require('node:child_process');
-const { root, env } = require('./build-env');
+const { root, env, smokeEnv } = require('./build-env');
 fs.mkdirSync(path.join(root, '.work'), { recursive: true });
 const profile = fs.mkdtempSync(path.join(tmpdir(), 'qck-native-smoke-'));
 const report = path.join(root, '.work', 'native-smoke.json');
@@ -12,7 +12,7 @@ fs.rmSync(report, { force: true });
 const child = spawn('cargo', ['run', '-p', 'quark-drive-lite-tauri', '--locked'], {
   cwd: root, stdio: 'inherit', detached: process.platform !== 'win32',
   // WebKitGTK does not allocate a viewport for a hidden window under Xvfb.
-  env: { ...env, ...(process.platform === 'linux' ? { QK_SMOKE_VISIBLE: '1' } : {}), QK_PROFILE_DIR: profile, QK_SMOKE_REPORT: report, QK_SMOKE_EXIT: '1', QK_SMOKE_SOURCE:source }
+  env: { ...env, QDL_HUB_URL: smokeEnv(env).QDL_HUB_URL, QDL_HUB_ALLOW_INSECURE_LOCALHOST: '1', ...(process.platform === 'linux' ? { QK_SMOKE_VISIBLE: '1' } : {}), QK_PROFILE_DIR: profile, QK_SMOKE_REPORT: report, QK_SMOKE_EXIT: '1', QK_SMOKE_SOURCE:source }
 });
 const stop = () => { try { process.platform === 'win32' ? child.kill() : process.kill(-child.pid, 'SIGTERM'); } catch (_) {} };
 const timer = setTimeout(() => { process.stderr.write('Native smoke timed out\n'); stop(); }, 180000);
