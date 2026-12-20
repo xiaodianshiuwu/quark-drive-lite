@@ -27,6 +27,7 @@ const auditedPackages = [
   ['windows-x64-setup', 'Windows-x64-Setup.exe'],
   ['windows-x64-portable', 'Windows-x64-Portable.zip'],
   ['linux-x64-deb', 'Linux-x64.deb'],
+  ['linux-x64-rpm', 'Linux-x64.rpm'],
   ['linux-x64-appimage-github', 'Linux-x64.AppImage'],
   ['linux-x64-web-github', 'Linux-x64-Web.tar.gz'],
   ['linux-arm64-web-github', 'Linux-arm64-Web.tar.gz'],
@@ -115,7 +116,7 @@ if (mode === 'activate') {
     const active = live.releases.find((entry) => entry.version === version && entry.is_latest === 1);
     assertComplete(active);
   }
-  console.log(`Hub ${release.channel} release v${version} is active with five hosted packages and three signed GitHub links.`);
+  console.log(`Hub ${release.channel} release v${version} is active with ${uploads.length} hosted packages and ${Object.keys(github).length} signed GitHub links.`);
 } else if (existing?.is_latest === 1) {
   assertComplete(existing);
   console.log(`Hub release v${version} is already active with matching packages.`);

@@ -564,6 +564,18 @@ window.QDLFeatureFactories.author = function (context, signal) {
     }
   }
 
+  var lastAppMetricsSentAt = 0;
+
+  function hasPendingAppMetrics() {
+    var b = state.betaMetrics || {};
+    var s = state.shareMetrics || {};
+    return (b.qrLoginAttempts || 0) > 0 || (b.qrLoginOk || 0) > 0 || (b.channelSwitches || 0) > 0
+      || (b.couponChecks || 0) > 0 || (b.couponConsumes || 0) > 0
+      || (s.shareParseOk || 0) > 0 || (s.shareParseErr || 0) > 0
+      || (s.shareSaveOk || 0) > 0 || (s.shareDirectDlOk || 0) > 0
+      || (s.clipboardAutoDetect || 0) > 0;
+  }
+
   async function sendHubTelemetry(eventType) {
     if (!hubBridgeReady() || !state.settings.serverOptIn || !state.settings.telemetryOptIn) return;
     try {
@@ -595,6 +607,20 @@ window.QDLFeatureFactories.author = function (context, signal) {
         else if (sw >= 2200) screenBucket = '2k';
         else if (sw > 0 && sw < 1400) screenBucket = '<=720p';
       } catch (_) {}
+      var sentBeta = {
+        qrLoginAttempts: Number(state.betaMetrics.qrLoginAttempts) || 0,
+        qrLoginOk: Number(state.betaMetrics.qrLoginOk) || 0,
+        channelSwitches: Number(state.betaMetrics.channelSwitches) || 0,
+        couponChecks: Number(state.betaMetrics.couponChecks) || 0,
+        couponConsumes: Number(state.betaMetrics.couponConsumes) || 0
+      };
+      var sentShare = {
+        shareParseOk: Number(state.shareMetrics.shareParseOk) || 0,
+        shareParseErr: Number(state.shareMetrics.shareParseErr) || 0,
+        shareSaveOk: Number(state.shareMetrics.shareSaveOk) || 0,
+        shareDirectDlOk: Number(state.shareMetrics.shareDirectDlOk) || 0,
+        clipboardAutoDetect: Number(state.shareMetrics.clipboardAutoDetect) || 0
+      };
       await API.hub.sendTelemetry({
         eventType: eventType || 'heartbeat',
         avgDlBps: avg(dlSpeeds),
@@ -612,27 +638,44 @@ window.QDLFeatureFactories.author = function (context, signal) {
           downloadParallel: Number(state.settings.downloadParallel) || 16,
           downloadConcurrency: Number(state.settings.downloadConcurrency) || 2,
           uploadPartConcurrency: Number(state.settings.uploadPartConcurrency) || 4,
-          qrLoginAttempts: state.betaMetrics.qrLoginAttempts,
-          qrLoginOk: state.betaMetrics.qrLoginOk,
-          channelSwitches: state.betaMetrics.channelSwitches,
-          couponChecks: state.betaMetrics.couponChecks,
-          couponConsumes: state.betaMetrics.couponConsumes,
+          qrLoginAttempts: sentBeta.qrLoginAttempts,
+          qrLoginOk: sentBeta.qrLoginOk,
+          channelSwitches: sentBeta.channelSwitches,
+          couponChecks: sentBeta.couponChecks,
+          couponConsumes: sentBeta.couponConsumes,
           floatingBall: !!state.settings.floatingTransferBall,
           floatingUnarchive: !!state.settings.floatingUnarchiveWindow,
           aiBeta: !!state.settings.aiBetaEnabled,
           clipboardShareDetect: state.settings.clipboardShareDetect !== false,
-          shareParseOk: state.shareMetrics.shareParseOk,
-          shareParseErr: state.shareMetrics.shareParseErr,
-          shareSaveOk: state.shareMetrics.shareSaveOk,
-          shareDirectDlOk: state.shareMetrics.shareDirectDlOk,
-          clipboardAutoDetect: state.shareMetrics.clipboardAutoDetect,
+          shareParseOk: sentShare.shareParseOk,
+          shareParseErr: sentShare.shareParseErr,
+          shareSaveOk: sentShare.shareSaveOk,
+          shareDirectDlOk: sentShare.shareDirectDlOk,
+          clipboardAutoDetect: sentShare.clipboardAutoDetect,
           screenBucket: screenBucket
         }
       });
-      if (!signal.aborted) state.hub.telemetrySent = true;
+      if (!signal.aborted) {
+        state.hub.telemetrySent = true;
+        lastAppMetricsSentAt = Date.now();
+        Object.keys(sentBeta).forEach(function (k) {
+          state.betaMetrics[k] = Math.max(0, (Number(state.betaMetrics[k]) || 0) - sentBeta[k]);
+        });
+        Object.keys(sentShare).forEach(function (k) {
+          state.shareMetrics[k] = Math.max(0, (Number(state.shareMetrics[k]) || 0) - sentShare[k]);
+        });
+      }
     } catch (_) {
       // 静默失败：海外服务器不可达绝不打扰用户
     }
+  }
+
+  function flushPendingTelemetry(minIntervalMs) {
+    if (!hubBridgeReady() || !state.settings.serverOptIn || !state.settings.telemetryOptIn || !state.hub.telemetrySent) return;
+    if (!hasPendingAppMetrics()) return;
+    var waitMs = typeof minIntervalMs === 'number' && minIntervalMs >= 0 ? minIntervalMs : 60000;
+    if (Date.now() - lastAppMetricsSentAt < waitMs) return;
+    return sendHubTelemetry('heartbeat');
   }
 
   function collectActiveTransfersForFeedback() {
@@ -742,6 +785,7 @@ window.QDLFeatureFactories.author = function (context, signal) {
     loadMyFeedback: loadMyFeedback,
     renderFeedbackHistory: renderFeedbackHistory,
     sendHubTelemetry: sendHubTelemetry,
+    flushPendingTelemetry: flushPendingTelemetry,
     submitFeedbackForm: submitFeedbackForm,
     updateFeedbackUnreadBadge: updateFeedbackUnreadBadge,
     pendingCheck: function () { return hubUpdateRequest; },

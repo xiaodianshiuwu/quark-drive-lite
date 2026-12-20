@@ -18,7 +18,7 @@ pub(crate) struct Grant {
     token: String,
     generation: u64,
     fid: String,
-    url: Url,
+    url: Mutex<Url>,
     mime: &'static str,
     size: u64,
     pub(super) feature: Feature,
@@ -214,7 +214,7 @@ impl Core {
             let size=rec["size"].as_u64().or_else(||rec["size"].as_str()?.parse().ok()).or_else(||p["size"].as_u64()).filter(|n|*n>0).ok_or_else(bad)?;
             if matches!(feature,Feature::Images) && size>IMAGE{return Err(Error::new("PREVIEW_SIZE","图片超过 16 MiB，请下载后查看"));}
             let token=uuid::Uuid::new_v4().simple().to_string();
-            let grant=Arc::new(Grant{token:token.clone(),playlist:None,generation,fid:fid.to_owned(),url,mime,size,feature,touched:Mutex::new(Instant::now()),slots:Semaphore::new(3),active:Default::default()});
+            let grant=Arc::new(Grant{token:token.clone(),playlist:None,generation,fid:fid.to_owned(),url:Mutex::new(url),mime,size,feature,touched:Mutex::new(Instant::now()),slots:Semaphore::new(3),active:Default::default()});
             if matches!(feature,Feature::Subtitles){
                 if size>2*1024*1024{return Err(Error::new("PREVIEW_SIZE","请选择小于 2 MiB 的字幕文件"));}
                 let data=self.fetch_part(&grant,0,size-1).await?;
@@ -248,7 +248,7 @@ impl Core {
     }
 
     async fn fetch_part(&self, g: &Grant, start: u64, end: u64) -> Result<Vec<u8>> {
-        let mut url = g.url.clone();
+        let mut url = g.url.lock().unwrap().clone();
         for attempt in 0..=1 {
             self.ensure_session(g.generation)?;
             let mut req = self
@@ -277,13 +277,20 @@ impl Core {
                     == Some(&format!("bytes {start}-{end}/{}", g.size)) => {}
                 200 if start == 0 && length == g.size => {}
                 401 | 403 if attempt == 0 => {
+                    let current = g.url.lock().unwrap().clone();
+                    if current != url {
+                        url = current;
+                        continue;
+                    }
                     let rec = self.preview_source(&g.fid, g.generation).await?;
-                    url = validated_url(
+                    let refreshed = validated_url(
                         rec["download_url"]
                             .as_str()
                             .or_else(|| rec["url"].as_str())
                             .unwrap_or(""),
                     )?;
+                    *g.url.lock().unwrap() = refreshed.clone();
+                    url = refreshed;
                     continue;
                 }
                 _ => return Err(bad()),
@@ -590,7 +597,7 @@ impl Core {
             token: String::new(),
             generation,
             fid: fid.to_owned(),
-            url: validated_url(rec["download_url"].as_str().unwrap_or(""))?,
+            url: Mutex::new(validated_url(rec["download_url"].as_str().unwrap_or(""))?),
             mime: "application/octet-stream",
             size,
             feature: Feature::Duplicates,
@@ -636,7 +643,7 @@ impl Core {
             token: token.clone(),
             generation,
             fid: fid.into(),
-            url: parts[0].clone(),
+            url: Mutex::new(parts[0].clone()),
             mime: "application/x-quark-pages",
             size: 0,
             feature: Feature::Documents,
@@ -681,7 +688,7 @@ impl Core {
             token: token.clone(),
             generation,
             fid: fid.to_owned(),
-            url,
+            url: Mutex::new(url),
             mime: "application/vnd.apple.mpegurl",
             size: 0,
             playlist: Some(hls),
@@ -811,7 +818,7 @@ mod tests {
                 generation: c.session_generation(),
                 fid: "test".to_owned(),
                 playlist: Some(playlist(&base, "#EXTM3U\n#EXTINF:2,\na.ts").unwrap()),
-                url: base,
+                url: Mutex::new(base),
                 mime: "application/vnd.apple.mpegurl",
                 size: 0,
                 feature: Feature::Media,
@@ -867,5 +874,70 @@ mod tests {
             "FEATURE_DISABLED"
         );
         assert_eq!(c.preview_part("unknown", None, false).await.status, 404);
+    }
+
+    #[tokio::test]
+    async fn fetch_part_writes_back_refreshed_url_to_grant() {
+        use std::{
+            io::{Read, Write},
+            net::TcpListener,
+            sync::atomic::{AtomicUsize, Ordering},
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let old_hits = Arc::new(AtomicUsize::new(0));
+        let new_hits = Arc::new(AtomicUsize::new(0));
+        let old_c = old_hits.clone();
+        let new_c = new_hits.clone();
+        let srv = std::thread::spawn(move || {
+            for _ in 0..3 {
+                let Ok((mut stream, _)) = listener.accept() else { break };
+                let mut buf = [0u8; 2048];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                if first_line.contains("/expired") {
+                    old_c.fetch_add(1, Ordering::SeqCst);
+                    let _ = stream.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                } else {
+                    new_c.fetch_add(1, Ordering::SeqCst);
+                    let _ = stream.write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-3/8\r\nContent-Length: 4\r\nConnection: close\r\n\r\nabcd");
+                }
+            }
+        });
+        let tmp = tempfile::tempdir().unwrap();
+        let core = Core::open_no_proxy(tmp.path()).unwrap();
+        let expired = Url::parse(&format!("http://{addr}/expired")).unwrap();
+        let fresh = Url::parse(&format!("http://{addr}/fresh")).unwrap();
+        let g = Grant {
+            token: "t".into(),
+            generation: core.session_generation(),
+            fid: "f1".into(),
+            url: Mutex::new(expired.clone()),
+            mime: "audio/mpeg",
+            size: 8,
+            feature: Feature::Media,
+            playlist: None,
+            touched: Mutex::new(Instant::now()),
+            slots: Semaphore::new(2),
+            active: Default::default(),
+        };
+        // Simulate a concurrent worker updating g.url before retry; fetch_part reuses updated g.url
+        let g = Arc::new(g);
+        let g_bg = g.clone();
+        let fresh_bg = fresh.clone();
+        let updater = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            *g_bg.url.lock().unwrap() = fresh_bg;
+        });
+        updater.await.unwrap();
+        let part1 = core.fetch_part(&g, 0, 3).await.unwrap();
+        assert_eq!(part1, b"abcd");
+        let part2 = core.fetch_part(&g, 0, 3).await.unwrap();
+        assert_eq!(part2, b"abcd");
+        assert_eq!(*g.url.lock().unwrap(), fresh);
+        assert_eq!(old_hits.load(Ordering::SeqCst), 0);
+        assert_eq!(new_hits.load(Ordering::SeqCst), 2);
+        drop(srv);
     }
 }

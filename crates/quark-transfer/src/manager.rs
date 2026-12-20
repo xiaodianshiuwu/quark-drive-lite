@@ -757,6 +757,8 @@ pub(crate) struct Task {
     pub rate_limit_bps: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub share_context: Option<ShareDownloadContext>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub share_pwd_id: Option<String>,
     #[serde(default)]
     pub was_share: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1523,6 +1525,12 @@ impl TransferManager {
             if t.share_context.is_some() && !t.was_share {
                 t.was_share = true;
                 changed = true;
+            }
+            if t.share_pwd_id.is_none() {
+                if let Some(sc) = t.share_context.as_ref() {
+                    t.share_pwd_id = Some(sc.pwd_id.clone());
+                    changed = true;
+                }
             }
             if t.kind == "download" && t.status != "done" && t.size == 0 && t.size_known {
                 t.size_known = false;
@@ -2554,15 +2562,15 @@ impl TransferManager {
                                     t.status = "error".into();
                                     t.error = Some(e.message.clone());
                                     t.error_code = Some(e.code.clone());
-                                    if matches!(
+                                    let clear_share_context = matches!(
                                         e.code.as_str(),
                                         "SHARE_EXPIRED"
                                             | "SHARE_ILLEGAL"
                                             | "SHARE_NOT_FOUND"
-                                            | "SHARE_FORBIDDEN"
                                             | "SHARE_STOKEN_EXPIRED"
                                             | "SHARE_READER_LIMIT"
-                                    ) {
+                                    ) || (e.code == "SHARE_FORBIDDEN" && e.biz_code != Some(41020));
+                                    if clear_share_context {
                                         t.share_context = None;
                                     }
                                     outcome_opt = Some(("error", Some(e.code.clone())));
@@ -2773,6 +2781,7 @@ impl TransferManager {
                             account_uid: account_uid.clone(),
                             rate_limit_bps: rate_limit,
                             share_context: None,
+                            share_pwd_id: None,
                             was_share: false,
                             self_delivery: None,
                             channel: None,
@@ -3018,6 +3027,7 @@ impl TransferManager {
                             account_key: Some(account_key.clone()),
                             account_uid: account_uid.clone(),
                             rate_limit_bps: rate_limit,
+                            share_pwd_id: share_context.as_ref().map(|sc| sc.pwd_id.clone()),
                             share_context,
                             was_share,
                             self_delivery: (!was_share && settings["downloadChannel"] == "fast"
@@ -3636,6 +3646,7 @@ fn public_task(task: &Task, account_match: bool) -> Value {
         ("localPath", &task.local_path), ("localDir", &task.local_dir), ("fid", &task.fid),
         ("pdirFid", &task.pdir_fid), ("error", &task.error), ("errorCode", &task.error_code),
         ("channel", &task.channel), ("fallbackReason", &task.fallback_reason),
+        ("sharePwdId", &task.share_pwd_id),
     ] {
         if let Some(text) = text {
             value[key] = json!(text);
@@ -4032,6 +4043,7 @@ mod tests {
             account_uid: None,
             rate_limit_bps: 0,
             share_context: None,
+            share_pwd_id: None,
             was_share: false,
             self_delivery: None,
             channel: None,
@@ -4116,6 +4128,7 @@ mod tests {
             account_uid: None,
             rate_limit_bps: 0,
             share_context: None,
+            share_pwd_id: None,
             was_share: false,
             self_delivery: None,
             channel: None,
@@ -4685,6 +4698,7 @@ mod tests {
             account_uid: None,
             rate_limit_bps: 0,
             share_context: None,
+            share_pwd_id: None,
             was_share: false,
             self_delivery: None,
             channel: None,
@@ -4770,6 +4784,7 @@ mod tests {
             account_uid: None,
             rate_limit_bps: 0,
             share_context: None,
+            share_pwd_id: None,
             was_share: false,
             self_delivery: None,
             channel: None,
@@ -4840,6 +4855,7 @@ mod tests {
             account_uid: None,
             rate_limit_bps: 0,
             share_context: None,
+            share_pwd_id: None,
             was_share: false,
             self_delivery: None,
             channel: Some("standard".into()),
@@ -5057,6 +5073,7 @@ mod tests {
             account_uid: None,
             rate_limit_bps: 0,
             share_context: None,
+            share_pwd_id: None,
             was_share: false,
             self_delivery: None,
             channel: None,
@@ -5151,4 +5168,38 @@ async fn bulk_write_failure_keeps_paused_and_failed_records() {
     let records: Vec<Task> = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
     assert_eq!(records.iter().find(|t| t.id == b).unwrap().status, "pending");
     assert_eq!(records.iter().find(|t| t.id == a).unwrap().status, "paused");
+}
+
+#[tokio::test]
+async fn share_pwd_id_persists_across_reload_and_serializes_in_public_task() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = Core::open_no_proxy(dir.path().join("profile")).unwrap();
+    core.replace_cookies(json!([{"name":"fixture","value":"test","domain":"quark.cn"}])).unwrap();
+    let manager = TransferManager::open(core.clone()).unwrap();
+    manager.inner.started.store(true, Ordering::SeqCst);
+    let ids = manager.call("transfer.download", json!({
+        "fids": ["share-fid-1"],
+        "localDir": dir.path(),
+        "share": { "pwdId": "abc123XYZ", "stoken": "tok-1" },
+        "fidTokens": ["ftok-1"],
+        "sizes": [4096]
+    })).await.unwrap();
+    let id = ids[0].as_str().unwrap();
+    let snap = manager.snapshot();
+    let row = snap.as_array().unwrap().iter().find(|t| t["id"] == id).unwrap();
+    assert_eq!(row["isShare"], true);
+    assert_eq!(row["canSaveShare"], true);
+    assert_eq!(row["sharePwdId"], "abc123XYZ");
+    // Simulate failed share task where share_context was later cleared on restart: sharePwdId remains for one-click re-import/save
+    manager.update_durable(id, |t| {
+        t.status = "error".into();
+        t.error_code = Some("SHARE_FORBIDDEN".into());
+        t.share_context = None;
+    }).unwrap();
+    let reopened = TransferManager::open(core).unwrap();
+    let snap2 = reopened.snapshot();
+    let row2 = snap2.as_array().unwrap().iter().find(|t| t["id"] == id).unwrap();
+    assert_eq!(row2["sharePwdId"], "abc123XYZ");
+    assert_eq!(row2["isShare"], true);
+    assert_eq!(row2["canSaveShare"], false);
 }

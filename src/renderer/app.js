@@ -2820,6 +2820,7 @@
     var now = Date.now();
     if (now >= hubUpdatePoll.nextAt) checkHubUpdate({ silent: true });
     if (now >= hubFeedbackPoll.nextAt) loadMyFeedback({ silent: true, background: true });
+    flushPendingTelemetry(10 * 60 * 1000);
   }
 
   function finishHubPollAttempt(poll, startedAt, succeeded) {
@@ -7145,6 +7146,13 @@
   function downloadHubUpdate(install) { return useAuthor('downloadHubUpdate', install); }
   function installHubUpdate(silent) { return useAuthor('installHubUpdate', silent); }
   function sendHubTelemetry(kind) { return useAuthor('sendHubTelemetry', kind); }
+  function flushPendingTelemetry(minIntervalMs) {
+    var author = authorView();
+    if (author && typeof author.flushPendingTelemetry === 'function') {
+      return author.flushPendingTelemetry(minIntervalMs);
+    }
+    return null;
+  }
   function submitFeedbackForm() { return useAuthor('submitFeedbackForm'); }
 
   function currentHubCheck() {
@@ -7286,7 +7294,7 @@
       if (!rec && actionable) {
         el.hubUpdateFallbackHint.hidden = false;
         el.hubUpdateFallbackHint.textContent = isAppImage
-          ? '当前运行的是 Linux AppImage 便携版（因打包了完整 WebKitGTK/GTK3 运行库约 80 MB，不走海外中转直链）。请点击下方按钮前往 GitHub Releases 下载对应 .AppImage 覆盖即可；如使用 Ubuntu/Debian，也可改用约 6 MB 的 .deb 安装包以获得应用内高速直链更新。'
+          ? '当前运行的是 Linux AppImage 便携版（因打包了完整 WebKitGTK/GTK3 运行库约 80 MB，不走海外中转直链）。请点击下方按钮前往 GitHub Releases 下载对应 .AppImage 覆盖即可；如使用 Ubuntu/Debian 或 Fedora/RHEL，也可改用约 5 MB 的 .deb / .rpm 安装包以获得应用内更新。'
           : '当前系统架构对应的安装包未托管在海外中转服务器，请点击下方按钮前往 GitHub Releases 页面下载完整安装包。';
       } else {
         el.hubUpdateFallbackHint.hidden = true;
@@ -7328,7 +7336,8 @@
       key === 'windows-x64-setup' && /[.]exe$/i.test(filename) ||
       key === 'windows-x64-portable' && /[.]zip$/i.test(filename) ||
       key === 'linux-x64-appimage' && /[.]appimage$/i.test(filename) ||
-      /^linux-.*-deb$/.test(key) && /[.]deb$/i.test(filename);
+      /^linux-.*-deb$/.test(key) && /[.]deb$/i.test(filename) ||
+      /^linux-.*-rpm(?:-github)?$/.test(key) && /[.]rpm$/i.test(filename);
   }
 
   function collectActiveTransfersForFeedback() {
@@ -8623,7 +8632,12 @@
     window.addEventListener('resize', function () { closeCtx(); closeCrumbMenu(); updateCrumbScrollBtns(); });
     window.addEventListener('blur', function () { closeCtx(); closeCrumbMenu(); });
     document.addEventListener('visibilitychange', function () {
-      if (document.hidden) { stopAutoRefreshLoop(true); dirPrefetchQueue.length = 0; return; }
+      if (document.hidden) {
+        stopAutoRefreshLoop(true);
+        dirPrefetchQueue.length = 0;
+        flushPendingTelemetry(60 * 1000);
+        return;
+      }
       startAutoRefreshLoop();
       if (state.view === 'files') { lastRenderKey = ''; scheduleRows(); }
       if (pendingFilesRefresh) {

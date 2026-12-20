@@ -1549,6 +1549,81 @@ done"#,
         }
     }
 
+    #[cfg(target_os = "linux")]
+    if filename.ends_with(".rpm") {
+        let target = std::env::current_exe().map_err(shell_error)?;
+        if silent_install
+            && target == std::path::Path::new("/usr/bin/quark-drive-lite-tauri")
+            && std::path::Path::new("/usr/bin/pkcon").is_file()
+            && std::path::Path::new("/usr/bin/rpm").is_file()
+        {
+            let (staging, staged_path) =
+                stage_verified_update(&update, &state.core.profile_dir()).await?;
+            let paused_ids = state.transfers.pause_all_returning_ids().await?;
+            let joined = tauri::async_runtime::spawn_blocking(move || {
+                let result = install_rpm_with_packagekit(&staged_path);
+                drop(staging);
+                result
+            })
+            .await
+            .map_err(shell_error);
+            let installed = match joined {
+                Ok(Ok(ok)) => ok,
+                Ok(Err(e)) => {
+                    let _ = state.transfers.resume_ids(&paused_ids).await;
+                    state.transfers.notify_change();
+                    return Err(e);
+                }
+                Err(e) => {
+                    let _ = state.transfers.resume_ids(&paused_ids).await;
+                    state.transfers.notify_change();
+                    return Err(e);
+                }
+            };
+            if !installed {
+                let _ = state.transfers.resume_ids(&paused_ids).await;
+                state.transfers.notify_change();
+                return Err(Error::new(
+                    "INSTALL_FAILED",
+                    "系统未完成安装，当前应用仍可使用。可重试或选择「立即打开安装包」。",
+                ));
+            }
+            discard_managed_update(state, update.path()).await;
+            use std::os::unix::process::CommandExt;
+            let (_extract_and_run, extra_flags) = linux_relaunch_flags();
+            std::process::Command::new("/bin/sh")
+                .args([
+                    "-c",
+                    r#"pid=$1; target=$2; shift 2
+for i in $(/usr/bin/seq 1 120); do
+    if ! kill -0 "$pid" 2>/dev/null; then exec "$target" "$@"; fi
+    /bin/sleep 0.25
+done"#,
+                    "qdl-rpm-relaunch",
+                ])
+                .arg(std::process::id().to_string())
+                .arg(target)
+                .args(&extra_flags)
+                .process_group(0)
+                .spawn()
+                .map_err(|e| {
+                    Error::new("SYSTEM", format!("系统安装已完成，请重新打开应用：{e}"))
+                })?;
+            return Ok(json!({
+                "ok": true, "mode": "installer_launched", "restarting": true,
+                "message": "系统安装已完成，正在打开新版本…"
+            }));
+        }
+
+        update.verify().await?;
+        if open_local(update.path().to_path_buf(), false).await.is_ok() {
+            return Ok(json!({
+                "ok": true, "mode": "installer_opened", "restarting": false,
+                "message": "已将安装包交给系统，请完成系统确认后重新打开应用"
+            }));
+        }
+    }
+
     update.verify().await?;
     open_local(update.path().to_path_buf(), true).await?;
     #[cfg(target_os = "windows")]
@@ -1613,6 +1688,56 @@ fn install_deb_with_packagekit(path: &std::path::Path) -> Result<bool> {
     let expected = format!("install ok installed\n{version}");
     Ok(installed.status.success()
         && String::from_utf8_lossy(&installed.stdout).trim_end() == expected)
+}
+
+#[cfg(target_os = "linux")]
+fn install_rpm_with_packagekit(path: &std::path::Path) -> Result<bool> {
+    const PACKAGE: &str = "quark-drive-lite";
+    let query = |fmt: &str| {
+        std::process::Command::new("/usr/bin/rpm")
+            .args(["-qp", "--qf", fmt])
+            .arg(path)
+            .output()
+            .ok()
+            .filter(|output| output.status.success())
+            .and_then(|output| String::from_utf8(output.stdout).ok())
+            .map(|value| value.trim().to_owned())
+    };
+    let raw_version = query("%{VERSION}")
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| Error::new("INVALID_MANIFEST", "更新包版本与当前版本不匹配"))?;
+    let normalized = raw_version.replace('~', "-");
+    if !quark_core::hub::version_is_newer(&normalized, env!("CARGO_PKG_VERSION")) {
+        return Err(Error::new("INVALID_MANIFEST", "更新包版本与当前版本不匹配"));
+    }
+    if query("%{NAME}").as_deref() != Some(PACKAGE) {
+        return Err(Error::new(
+            "INVALID_MANIFEST",
+            "更新包与系统已安装的软件不一致",
+        ));
+    }
+    let mut command = std::process::Command::new("/usr/bin/pkcon");
+    command.args(["--noninteractive", "--allow-untrusted"]);
+    if !normalized.contains('-') && env!("CARGO_PKG_VERSION").starts_with(&format!("{normalized}-")) {
+        command.arg("--allow-downgrade");
+    }
+    let status = command
+        .arg("install-local")
+        .arg(path)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map_err(shell_error)?;
+    if !status.success() {
+        return Ok(false);
+    }
+    let installed = std::process::Command::new("/usr/bin/rpm")
+        .args(["-q", "--qf", "%{VERSION}\n", PACKAGE])
+        .output()
+        .map_err(shell_error)?;
+    Ok(installed.status.success()
+        && String::from_utf8_lossy(&installed.stdout).trim() == raw_version)
 }
 
 async fn open_local(path: PathBuf, reveal: bool) -> Result<Value> {

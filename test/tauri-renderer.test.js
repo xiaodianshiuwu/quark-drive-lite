@@ -795,7 +795,13 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
     try {
       for (const width of [320, 390, 550, 760, 1021, 1200, 1340]) {
         await cdp('Emulation.setDeviceMetricsOverride', {width, height:800, deviceScaleFactor:1, mobile:false});
-        await until('innerWidth === '+width+' && QKUI.state.view === "files"', 'applied viewport '+width);
+        await until(
+          'innerWidth === ' + width +
+          ' && QKUI.state.view === "files"' +
+          ' && (() => { const sb = document.querySelector(".sidebar")?.getBoundingClientRect().width || 0; return ' +
+          (width <= 740 ? 'sb > 0 && sb <= 64' : 'sb > 100') + '; })()',
+          'applied viewport ' + width
+        );
         const layout = await evaluate('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => {' +
           'const path = document.getElementById("crumbs").getBoundingClientRect();' +
           'resolve({width:innerWidth,scroll:document.body.scrollWidth,path:path.width,right:path.right,left:path.left});' +
@@ -2202,6 +2208,19 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
     assert.ok(betaTel.appMetrics.qrLoginOk >= 1);
     assert.ok(betaTel.appMetrics.couponChecks >= 1);
     assert.ok(betaTel.appMetrics.couponConsumes >= 1);
+    // Counters subtract sent delta after successful telemetry submission to prevent double-counting
+    await until('QKUI.state.betaMetrics.qrLoginOk === 0 && QKUI.state.betaMetrics.channelSwitches === 0', 'sent appMetrics deltas reset to zero');
+    // Linux RPM recommendedAssetKey enables one-click install button just like deb
+    await evaluate(`
+      __fixture.hubLatest = Object.assign({}, __fixture.hubLatest, {
+        hasUpdate: true,
+        latestVersion: '1.5.1',
+        recommendedAssetKey: 'linux-x64-rpm',
+        recommendedAsset: { filename: 'QuarkDriveLite-1.5.1-Linux-x64.rpm', size: 5000000 }
+      });
+    `);
+    await click('#btn-hub-check');
+    await until('document.getElementById("btn-hub-update-all").hidden === false', 'linux-x64-rpm enables one-click install button');
 
     // 6) R01: Recalled beta rollback banner renders rollback CTA cleanly
     await evaluate(`
