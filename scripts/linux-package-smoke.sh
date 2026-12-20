@@ -18,8 +18,22 @@ wm_pid=$!
 export QK_PROFILE_DIR="$profile"
 "$executable" &
 app_pid=$!
-window=$(timeout 45s xdotool search --sync --onlyvisible --name '^夸克网盘 · 极简版$')
-window=${window%%$'\n'*}
+# A transient X11 window may disappear during X_QueryTree. Re-query the
+# live tree until the deadline, but never mask a dead application or WM.
+find_packaged_window() {
+  local deadline=$((SECONDS + $1)) windows
+  while (( SECONDS < deadline )); do
+    kill -0 "$app_pid" 2>/dev/null && kill -0 "$wm_pid" 2>/dev/null || return 1
+    if windows=$(timeout 3s xdotool search --onlyvisible --name '^夸克网盘 · 极简版$' 2>/dev/null) && [[ -n "$windows" ]]; then
+      printf '%s\n' "$windows" | tail -n 1
+      return 0
+    fi
+    sleep 0.2
+  done
+  echo "Timed out waiting for the packaged window" >&2
+  return 1
+}
+window=$(find_packaged_window 45)
 # The native window can appear before Tauri finishes creating the profile.
 for attempt in {1..100}; do
   kill -0 "$app_pid"
@@ -31,8 +45,7 @@ test -f "$profile/app.lock"
 # Capture the packaged window after the embedded UI and WM reparenting have settled.
 sleep 3
 for attempt in 1 2 3; do
-  window=$(timeout 15s xdotool search --sync --onlyvisible --name '^夸克网盘 · 极简版$' | tail -n 1)
-  if [[ -n "$window" ]] && import -window "$window" "$screenshot"; then
+  if window=$(find_packaged_window 15) && import -window "$window" "$screenshot" && [[ -s "$screenshot" ]]; then
     break
   fi
   kill -0 "$app_pid"

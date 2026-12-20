@@ -407,7 +407,7 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
             };
           }
           case 'fs.dirDetail': {
-            if (fixture.detailOutage) throw {code:'SERVER',message:'fixture unavailable'};
+            if (fixture.detailOutage && !fixture.detailRecovered) throw {code:'SERVER',httpStatus:500,bizCode:15000,message:'fixture unavailable'};
             const sizes = { 'folder-A': { size: 190124525, items: 7 }, 'folder-B': { size: 41943040, items: 3 } };
             const hit = sizes[p.fid] || { size: 1048576, items: 2 };
             return { fid: p.fid, finished: true, size: hit.size, items: hit.items };
@@ -816,10 +816,12 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
       await evaluate('new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve(true))))');
       const requests = await evaluate(count);
       assert.ok(requests <= 3, 'bounded failed requests: ' + requests);
-      await evaluate('window.dispatchEvent(new Event("online"))');
+      await evaluate('__fixture.detailRecovered=true;window.dispatchEvent(new Event("online"))');
       await until(count + '>' + requests, 'online resumes pending detail queries');
+      await until('__fixtureCalls.filter(c=>c.method==="fs.dirDetail" && c.params.fid==="outage-0").length===2',
+        'online rechecks the previously failed folder, including short listings');
     } finally {
-      await evaluate('__fixture.detailOutage=false;window.dispatchEvent(new Event("online"));QKUI.navigate("0","全部文件",undefined,{skipCache:true})');
+      await evaluate('__fixture.detailOutage=false;__fixture.detailRecovered=false;window.dispatchEvent(new Event("online"));QKUI.navigate("0","全部文件",undefined,{skipCache:true})');
       await until('!QKUI.state.loading && !QKUI.state.silentLoading && !QKUI.state.items.some(it=>it.fid.startsWith("outage-"))', 'normal listing restored');
     }
   });

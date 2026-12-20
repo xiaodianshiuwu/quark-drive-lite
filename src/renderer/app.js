@@ -3442,6 +3442,7 @@
     var inflight = dirDetailInflight.get(key);
     if (inflight && (inflight.manual || !o.manual)) return inflight.promise;
     var account = state.account;
+    if (!o.manual && (document.hidden || !canRefresh('detail'))) return null;
     var request = { manual: !!o.manual, promise: null };
     dirDetailInflight.set(key, request);
     request.promise = (async function () {
@@ -3476,13 +3477,14 @@
           // Suppress a whole screen of failed requests during an outage. A
           // single unavailable folder should only cool down its own entry.
           var code = API.normalizeError(error).code;
-          if (!o.manual && /^(NETWORK|TIMEOUT|SERVER|RATE_LIMIT|RATE_LIMITED)$/.test(code)) {
+          var transient = /^(NETWORK|TIMEOUT|SERVER|RATE_LIMIT|RATE_LIMITED)$/.test(code);
+          if (!o.manual && transient) {
             detailServiceFailures += 1;
             if ((detailServiceFailures >= 2 || /^RATE_LIMIT/.test(code)) && canRefresh('detail')) {
               refreshFailed('detail', 15000);
             }
           }
-          dirDetailCache.set(key, Object.assign({}, cached, { fid: key, failed: true, failures: Math.min(7, ((cached && cached.failures) || 0) + 1), ts: Date.now() }));
+          dirDetailCache.set(key, Object.assign({}, cached, { fid: key, failed: true, retryOnReconnect: transient, failures: Math.min(7, ((cached && cached.failures) || 0) + 1), ts: Date.now() }));
           trimMapLimit(dirDetailCache, 500);
           var failedItem = findItem(key);
           var failedRow = rowMap.get(key);
@@ -3576,7 +3578,7 @@
       if (dirs > 0 && API.has('fs', 'dirDetail')) {
         var allCached = selDirs.every(function (d) {
           var cached = dirDetailCache.get(String(d.fid));
-          return cached && cached.finished && Number.isFinite(cached.size);
+          return cached && !cached.failed && cached.finished && Number.isFinite(cached.size);
         });
         if (allCached) {
           var dirBytes = 0;
@@ -3596,19 +3598,20 @@
         calcBtn.addEventListener('click', async function () {
           calcBtn.disabled = true;
           calcBtn.lastChild.textContent = '正在统计文件夹大小…';
+          var selectionAccount = state.account;
           var queue = selDirs.slice();
           var workers = [];
           var concurrency = Math.min(4, queue.length);
           for (var w = 0; w < concurrency; w++) {
             workers.push((async function () {
-              while (queue.length) {
+              while (queue.length && sameAccountSession(selectionAccount)) {
                 var next = queue.shift();
                 if (next) await fetchDirDetail(next.fid, { force: true, manual: true });
               }
             })());
           }
           await Promise.all(workers);
-          if (state.inspectorOpen) renderInspector();
+          if (sameAccountSession(selectionAccount) && state.inspectorOpen) renderInspector();
         });
         multiMeta.appendChild(calcBtn);
       }
@@ -3719,7 +3722,7 @@
         addKv('文件夹大小', dInfo.failed ? ('上次统计 · ' + sizeStr) : (dInfo.finished ? sizeStr : ('统计中 · 当前 ' + fmtSize(dInfo.size))), { actionBtn: refreshDirBtn });
         addKv('内含项目', fmtInt(dInfo.items) + ' 项' + (dInfo.finished ? '' : '（扫描中…）'));
       } else if (API.has('fs', 'dirDetail')) {
-        addKv('文件夹大小', '正在统计…', { actionBtn: refreshDirBtn });
+        addKv('文件夹大小', canRefresh('detail') ? '正在统计…' : '自动统计已暂停 · 可手动重试', { actionBtn: refreshDirBtn });
         if (item.includeItems > 0) addKv('直接子项', fmtInt(item.includeItems) + ' 项');
       } else if (item.includeItems > 0) {
         addKv('直接子项', fmtInt(item.includeItems) + ' 项');
@@ -8553,8 +8556,14 @@
     window.addEventListener('online', function () {
       refreshGates = Object.create(null);
       detailServiceFailures = 0;
+      // Only transient failures become eligible again. Keep valid sizes and
+      // permanent per-folder errors cached. Let the visible rows drive requests.
+      dirDetailCache.forEach(function (entry) {
+        if (entry.failed && entry.retryOnReconnect) entry.ts = 0;
+      });
       if (needsLoginState()) return;
       if (document.hidden) { pendingFilesRefresh = true; return; }
+      if (state.view === 'files') { lastRenderKey = ''; scheduleRows(); }
       silentRefreshFiles();
       silentRefreshAccountAndQuota({ withAccount: true });
     });
