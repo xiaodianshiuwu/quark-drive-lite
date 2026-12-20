@@ -2095,6 +2095,7 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
     `);
     await until('document.querySelectorAll(".tchannel-fast").length === 1 && document.querySelectorAll(".tchannel-fallback").length === 1 && document.querySelectorAll(".tchannel-standard").length === 1', 'channel pills rendered');
     assert.equal(await evaluate('document.getElementById("transfer-fast-banner").hidden'), false, 'fast transfer banner visible in fast mode');
+    assert.equal(await evaluate('document.getElementById("transfer-fast-banner-badge").textContent'), '快传通道', 'stable fast banner uses 快传通道 badge');
     const fbTitle = await evaluate('document.querySelector(".tchannel-fallback").title');
     assert.ok(fbTitle.includes('回退普通通道') && fbTitle.includes('快传节点限流'), 'B05 fallback pill exposes friendly fallback reason tooltip: ' + fbTitle);
 
@@ -2104,6 +2105,38 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
     await until('__fixtureCalls.some(c => c.method === "settings.set" && c.params && c.params.downloadChannel === "standard")', 'settings.set called for standard switch');
     assert.equal(await evaluate('document.getElementById("set-down-channel").value'), 'standard');
     assert.equal(await evaluate('document.getElementById("set-fast-self").checked'), false);
+
+    // NORMAL user in standard mode sees dismissible tip with one-click jump to 功能管理 filtered by 快传
+    await evaluate(`
+      localStorage.removeItem('qk-fast-tip-dismissed');
+      QKUI.state.account.memberTier = 'NORMAL';
+      QKUI.setView('files');
+      QKUI.setView('transfers');
+    `);
+    assert.equal(await evaluate('document.getElementById("transfer-fast-banner").hidden'), false, 'NORMAL tip banner visible in standard mode');
+    assert.equal(await evaluate('document.getElementById("transfer-fast-banner-badge").textContent'), '提速提示', 'NORMAL tip badge updated');
+    assert.equal(await evaluate('document.getElementById("btn-open-fast-feature").hidden'), false, 'open fast feature button visible');
+    assert.equal(await evaluate('document.getElementById("btn-dismiss-fast-tip").hidden'), false, 'dismiss tip button visible');
+    await click('#btn-open-fast-feature');
+    await until('QKUI.state.view === "features" && document.getElementById("module-search").value === "快传"', 'jump button opens features filtered by 快传');
+    await evaluate('QKUI.setView("transfers");');
+    await click('#btn-dismiss-fast-tip');
+    assert.equal(await evaluate('document.getElementById("transfer-fast-banner").hidden'), true, 'dismiss button hides NORMAL tip banner');
+    await evaluate('localStorage.removeItem("qk-fast-tip-dismissed");');
+
+    // SHARE_FORBIDDEN (41020) failed share task exposes both saveShare and retry actions
+    await evaluate(`
+      __fixture.transferRevision = 21;
+      __fixture.tasks = [
+        { id: 't-share-41020', kind: 'download', name: 'restricted.pdf', size: 1024, transferred: 0, status: 'error', errorCode: 'SHARE_FORBIDDEN', error: '该分享暂不支持直接下载', sharePwdId: 'pwd41020' }
+      ];
+      __fixture.changedTasks = __fixture.tasks;
+      __fixture.transferSummary = { total: 1, active: 0, running: 0, pending: 0, paused: 0, failed: 1, finished: 0, downSpeed: 0, upSpeed: 0 };
+      window.__fixtureEmit('qk:transfer-revision', 21);
+    `);
+    await until('!!document.querySelector(".trow[data-id=\\"t-share-41020\\"] [data-tact=\\"saveShare\\"]") && !!document.querySelector(".trow[data-id=\\"t-share-41020\\"] [data-tact=\\"retry\\"]")', 'SHARE_FORBIDDEN task exposes both saveShare and retry buttons');
+    await click('.trow[data-id="t-share-41020"] [data-tact="clear"]');
+    await until('!document.querySelector(".trow[data-id=\\"t-share-41020\\"]")', 'cleared synthetic SHARE_FORBIDDEN task');
 
     // 3) Offline SVG QR login modal from #btn-qr-login-2 (B12 + B02 cancel + B03 ok/fastCredReady)
     await evaluate(`

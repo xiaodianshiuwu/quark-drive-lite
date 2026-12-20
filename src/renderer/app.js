@@ -1107,22 +1107,30 @@
     } catch (_) {}
   }
 
+  var FAST_TIP_DISMISSED_KEY = 'qk-fast-tip-dismissed';
+  function isFastTipDismissed() {
+    try { return localStorage.getItem(FAST_TIP_DISMISSED_KEY) === '1'; } catch (_) { return false; }
+  }
+
   function renderFastChannelBanner() {
     if (!el.transferFastBanner) return;
     var loggedIn = !needsLoginState();
     var isFast = state.settings.downloadChannel === 'fast';
     var tier = String((state.account && state.account.memberTier) || '').toUpperCase();
     var isVip = tier === 'SUPER_VIP' || tier === '88VIP' || tier === 'VIP';
-    var showNormalTip = !isFast && loggedIn && tier === 'NORMAL';
+    var showNormalTip = !isFast && loggedIn && tier === 'NORMAL' && canSelectFast() && !isFastTipDismissed();
     el.transferFastBanner.hidden = (!isFast || !loggedIn) && !showNormalTip;
     if (el.btnSwitchStandard) el.btnSwitchStandard.hidden = !isFast;
+    if (el.btnOpenFastFeature) el.btnOpenFastFeature.hidden = !showNormalTip;
+    if (el.btnDismissFastTip) el.btnDismissFastTip.hidden = !showNormalTip;
+    if (el.transferFastBannerBadge) el.transferFastBannerBadge.textContent = isFast ? '快传通道' : '提速提示';
     if (!el.transferFastBanner.hidden && el.transferFastBannerText) {
       if (isFast) {
         el.transferFastBannerText.textContent = isVip
-          ? '快传优先 · 新下载会在「发给自己」留下记录。会员普通通道通常更快且无记录，不可用时自动转普通下载。'
-          : '快传优先 · 新下载会在「发给自己」留下记录。不可用时自动转普通下载。';
+          ? '快传优先 · 新下载会在「发给自己」留下记录（≤ 2 MiB 小文件自动直走普通通道）。会员普通通道通常更快且无记录，不可用时自动转普通下载。'
+          : '快传优先 · 新下载会在「发给自己」留下记录（≤ 2 MiB 小文件自动直走普通通道），不可用时自动转普通下载。';
       } else {
-        el.transferFastBannerText.textContent = '免费用户可在「设置 → 功能管理」搜索开启「快传优先」尝试提速（开启后新下载会留存自发记录）。';
+        el.transferFastBannerText.textContent = '免费用户可在「功能管理」开启「快传优先」尝试提速（新下载会留存自发记录，≤ 2 MiB 小文件自动直走普通通道）。';
       }
     }
   }
@@ -1493,8 +1501,14 @@
             changed = true;
           }
         });
+        if (info.memberTier && info.memberTier !== 'UNKNOWN' && info.memberTier !== state.account.memberTier) {
+          state.account.memberTier = info.memberTier;
+          changed = true;
+        }
         if (changed) {
           renderAccount();
+          renderDownloadChannel();
+          renderModulePanel();
           if (state.view === 'settings') renderSettings();
         }
       }).catch(function () {
@@ -2802,13 +2816,14 @@
   function pollHubInBackground() {
     if (!state.settings.serverOptIn) { stopHubPollLoop(); return; }
     if (document.hidden) return;
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
     var now = Date.now();
     if (now >= hubUpdatePoll.nextAt) checkHubUpdate({ silent: true });
     if (now >= hubFeedbackPoll.nextAt) loadMyFeedback({ silent: true, background: true });
   }
 
   function finishHubPollAttempt(poll, startedAt, succeeded) {
-    poll.failures = succeeded ? 0 : Math.min(poll.failures + 1, 2);
+    poll.failures = succeeded ? 0 : Math.min(poll.failures + 1, 3);
     poll.nextAt = startedAt + HUB_POLL_MS * Math.pow(2, poll.failures);
   }
 
@@ -5383,11 +5398,15 @@
       acts.push({ key: 'resume', title: '继续', icon: 'resume' });
       acts.push({ key: 'cancel', title: '取消', icon: 'cancel', danger: true });
     } else if (t.status === 'error') {
+      var canSaveShare = shareTaskOrigin.has(String(t.id)) || !!t.sharePwdId;
       if (t.errorCode === 'SHARE_DIRECT_FORBIDDEN') {
-        if (shareTaskOrigin.has(String(t.id)) || t.sharePwdId) {
+        if (canSaveShare) {
           acts.push({ key: 'saveShare', title: '转存到网盘…', icon: 'folder-plus' });
         }
       } else {
+        if (t.errorCode === 'SHARE_FORBIDDEN' && canSaveShare) {
+          acts.push({ key: 'saveShare', title: '转存到网盘…', icon: 'folder-plus' });
+        }
         acts.push({ key: 'retry', title: '重试', icon: 'retry' });
       }
       acts.push({ key: 'cancel', title: '取消', icon: 'cancel', danger: true });
@@ -6907,7 +6926,11 @@
   function fastHint() {
     if (state.appInfo && state.appInfo.engineKind === 'public-stub') return '此构建未包含传输引擎。';
     if (needsLoginState()) return '登录网盘后可开启，无需单独登录快传。';
-    return '新下载会先发给自己，留下快传记录。失败时自动转普通下载。';
+    var tier = String((state.account && state.account.memberTier) || '').toUpperCase();
+    if (tier === 'SUPER_VIP' || tier === '88VIP' || tier === 'VIP') {
+      return '新下载会先发给自己，留下快传记录（≤ 2 MiB 小文件自动直走普通通道）。会员普通通道通常更快且无记录，失败时自动转普通下载。';
+    }
+    return '新下载会先发给自己，留下快传记录（≤ 2 MiB 小文件自动直走普通通道）。失败时自动转普通下载。';
   }
   function renderDownloadChannel() {
     if (el.downChannel) {
@@ -8460,6 +8483,19 @@
     });
     if (el.downChannel) el.downChannel.addEventListener('change', function () { selectDownloadChannel(el.downChannel.value); });
     if (el.btnSwitchStandard) el.btnSwitchStandard.addEventListener('click', function () { selectDownloadChannel('standard'); });
+    if (el.btnOpenFastFeature) el.btnOpenFastFeature.addEventListener('click', function () {
+      setView('features');
+      moduleFilter = 'all';
+      var searchEl = $('module-search');
+      if (searchEl) searchEl.value = '快传';
+      renderModulePanel();
+      var fastSwitch = $('set-fast-self');
+      if (fastSwitch && !fastSwitch.disabled) fastSwitch.focus();
+    });
+    if (el.btnDismissFastTip) el.btnDismissFastTip.addEventListener('click', function () {
+      try { localStorage.setItem(FAST_TIP_DISMISSED_KEY, '1'); } catch (_) {}
+      renderFastChannelBanner();
+    });
     if (el.btnQrLogin2) el.btnQrLogin2.addEventListener('click', doQrLogin);
     if (el.setHubOptIn) {
       el.setHubOptIn.addEventListener('click', function (e) {
@@ -8993,8 +9029,11 @@
     el.downStrategy = $('set-down-strategy');
     el.downChannel = $('set-down-channel');
     el.transferFastBanner = $('transfer-fast-banner');
+    el.transferFastBannerBadge = $('transfer-fast-banner-badge');
     el.transferFastBannerText = $('transfer-fast-banner-text');
     el.btnSwitchStandard = $('btn-switch-standard');
+    el.btnOpenFastFeature = $('btn-open-fast-feature');
+    el.btnDismissFastTip = $('btn-dismiss-fast-tip');
     el.btnQrLogin2 = $('btn-qr-login-2');
     el.setPerfWarn = $('set-perf-warn');
     el.setPerfWarnText = $('set-perf-warn-text');
