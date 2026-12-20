@@ -67,7 +67,7 @@
       downloadParallel: 16,
       downloadStrategy: 'auto',
       downloadChannel: 'standard',
-      backgroundMetadataTimeoutSeconds: 6,
+      backgroundMetadataTimeoutSeconds: 10,
       uploadPartConcurrency: 4,
       theme: 'light',
       aiBetaEnabled: false,
@@ -665,6 +665,9 @@
       return rawMsg || '该分享链接不存在或已失效';
     }
     if (code === 'SHARE_ILLEGAL' || code === 'SHARE_AUDITING' || code === 'SHARE_FORBIDDEN' || code === 'SHARE_READER_LIMIT') {
+      if (code === 'SHARE_FORBIDDEN' && biz === 41020) {
+        return '该分享限制免转存直接下载，建议先点击「保存到网盘…」后再下载';
+      }
       return rawMsg || '当前分享暂不支持访问或转存';
     }
     if (code === 'SHARE_STOKEN_EXPIRED') {
@@ -1106,9 +1109,21 @@
 
   function renderFastChannelBanner() {
     if (!el.transferFastBanner) return;
-    el.transferFastBanner.hidden = state.settings.downloadChannel !== 'fast' || needsLoginState();
+    var loggedIn = !needsLoginState();
+    var isFast = state.settings.downloadChannel === 'fast';
+    var tier = String((state.account && state.account.memberTier) || '').toUpperCase();
+    var isVip = tier === 'SUPER_VIP' || tier === '88VIP' || tier === 'VIP';
+    var showNormalTip = !isFast && loggedIn && tier === 'NORMAL';
+    el.transferFastBanner.hidden = (!isFast || !loggedIn) && !showNormalTip;
+    if (el.btnSwitchStandard) el.btnSwitchStandard.hidden = !isFast;
     if (!el.transferFastBanner.hidden && el.transferFastBannerText) {
-      el.transferFastBannerText.textContent = '快传优先 · 新下载会在「发给自己」留下记录。不可用时自动转普通下载。';
+      if (isFast) {
+        el.transferFastBannerText.textContent = isVip
+          ? '快传优先 · 新下载会在「发给自己」留下记录。会员普通通道通常更快且无记录，不可用时自动转普通下载。'
+          : '快传优先 · 新下载会在「发给自己」留下记录。不可用时自动转普通下载。';
+      } else {
+        el.transferFastBannerText.textContent = '免费用户可在「设置 → 功能管理」搜索开启「快传优先」尝试提速（开启后新下载会留存自发记录）。';
+      }
     }
   }
 
@@ -5416,6 +5431,8 @@
     fast_state_err: '无法保存快传进度，已停止发送',
     send_unconfirmed: '未能确认发送结果，已避免重复发送',
     fast_delivery_unknown: '未确认快传通道',
+    fast_delivery_other: '当前直链非快传中继',
+    small_file_direct: '小文件直连更快',
     fast_rejected: '快传服务未接受请求',
     token_err: '未获得快传下载许可',
     ft_disabled: '快传暂不可用',
@@ -5528,7 +5545,7 @@
         r.tchannel.className = 'tchannel tchannel-fast';
         r.tchannel.textContent = '快传';
         r.tchannel.title = '当前任务走快传通道';
-      } else if (t.kind === 'download' && t.channel === 'standard' && t.fallbackReason && t.fallbackReason !== 'user_standard' && t.fallbackReason !== 'share_direct') {
+      } else if (t.kind === 'download' && t.channel === 'standard' && t.fallbackReason && t.fallbackReason !== 'user_standard' && t.fallbackReason !== 'share_direct' && t.fallbackReason !== 'small_file_direct') {
         r.tchannel.hidden = false;
         r.tchannel.className = 'tchannel tchannel-fallback';
         r.tchannel.textContent = '已回退普通';
@@ -6833,7 +6850,7 @@
           uploadConcurrency: Math.max(1, Number(s.uploadConcurrency) || 3),
           downloadConcurrency: Math.max(1, Number(s.downloadConcurrency) || 2),
           downloadParallel: Math.max(1, Number(s.downloadParallel) || 16),
-          backgroundMetadataTimeoutSeconds: s.backgroundMetadataTimeoutSeconds == null ? 6 : minInt(s.backgroundMetadataTimeoutSeconds, 0, 6),
+          backgroundMetadataTimeoutSeconds: s.backgroundMetadataTimeoutSeconds == null ? 10 : minInt(s.backgroundMetadataTimeoutSeconds, 0, 10),
           downloadStrategy: ['auto', 'sequential', 'parallel'].indexOf(s.downloadStrategy) >= 0 ? s.downloadStrategy : 'auto',
           downloadChannel: s.downloadChannel === 'fast' ? 'fast' : 'standard',
           uploadPartConcurrency: Math.max(1, Number(s.uploadPartConcurrency) || 4),
@@ -8436,7 +8453,7 @@
       });
     }
     if (el.metadataTimeout) el.metadataTimeout.addEventListener('change', function () {
-      saveSettings({ backgroundMetadataTimeoutSeconds: minInt(el.metadataTimeout.value, 0, 6) });
+      saveSettings({ backgroundMetadataTimeoutSeconds: minInt(el.metadataTimeout.value, 0, 10) });
     });
     if (el.downStrategy) el.downStrategy.addEventListener('change', function () {
       saveSettings({ downloadStrategy: el.downStrategy.value });

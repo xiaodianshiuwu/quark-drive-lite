@@ -3021,7 +3021,8 @@ impl TransferManager {
                             share_context,
                             was_share,
                             self_delivery: (!was_share && settings["downloadChannel"] == "fast"
-                                && params["sendToSelf"] == true && !(size_known && seeded_size == 0))
+                                && params["sendToSelf"] == true
+                                && !(size_known && seeded_size <= SMALL_DOWNLOAD_CONCURRENCY_THRESHOLD_BYTES))
                                 .then(|| "new".to_owned()),
                             channel: None,
                             fallback_reason: None,

@@ -1429,7 +1429,7 @@ impl Core {
                 .header(header::REFERER, "https://pan.quark.cn/")
                 .header(header::ORIGIN, "https://pan.quark.cn")
                 .header(header::ACCEPT, "application/json, text/plain, */*")
-                .timeout(Duration::from_secs(15));
+                .timeout(Duration::from_secs(8));
             if !uop_cookie.is_empty() {
                 if let Ok(mut hv) = header::HeaderValue::from_str(&uop_cookie) {
                     hv.set_sensitive(true);
@@ -2161,7 +2161,12 @@ fn envelope_error(http_status: u16, env: &Value) -> Option<Error> {
         ("QUOTA_EXCEEDED", "超出单次操作数量或容量限制")
     } else if biz == 41001 || biz == 41002 || biz == 41004 || biz == 41005 {
         ("SHARE_INVALID", "分享参数无效或链接格式不正确")
-    } else if biz == 41013 || biz == 41015 || biz == 41020 || biz == 41033 {
+    } else if biz == 41020 {
+        (
+            "SHARE_FORBIDDEN",
+            "该分享暂不支持免转存直接下载，建议先保存到网盘后再下载",
+        )
+    } else if biz == 41013 || biz == 41015 || biz == 41033 {
         ("SHARE_FORBIDDEN", "该分享暂不可转存或下载")
     } else if biz == 22001 {
         ("FORBIDDEN", "该文件包含违规信息，无法下载或访问")
@@ -2439,7 +2444,7 @@ mod tests {
         core.replace_cookies(json!([{"name":"fixture","value":"local-only","domain":"quark.cn"}])).unwrap();
         let generation = core.session_generation();
         let background = json!({"background":true});
-        assert_eq!(core.metadata_timeout(&background), Some(Duration::from_secs(6)));
+        assert_eq!(core.metadata_timeout(&background), Some(Duration::from_secs(10)));
         assert_eq!(core.metadata_timeout(&Value::Null), None);
         core.call("settings.set", json!({"backgroundMetadataTimeoutSeconds":0})).await.unwrap();
         assert_eq!(core.metadata_timeout(&background), None);

@@ -966,7 +966,7 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
     assert.equal(await evaluate('document.getElementById("set-up-part").value'), '3');
     assert.equal(await evaluate('document.getElementById("set-down-strategy").value'), 'auto');
     assert.equal(await evaluate('document.getElementById("manual-download-parallel").hidden'), true);
-    assert.equal(await evaluate('document.getElementById("set-metadata-timeout").value'), '6');
+    assert.equal(await evaluate('document.getElementById("set-metadata-timeout").value'), '10');
     for (const [id, value] of [['set-up-part', '5'], ['set-down-parallel', '12'], ['set-down-strategy', 'parallel'], ['set-metadata-timeout', '0']]) {
       await evaluate('document.getElementById(' + JSON.stringify(id) + ').value=' + JSON.stringify(value) + ';document.getElementById(' + JSON.stringify(id) + ').dispatchEvent(new Event("change",{bubbles:true}))');
     }

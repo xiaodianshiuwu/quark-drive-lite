@@ -7,15 +7,14 @@
 **极致轻量、高速直连、干净克制的夸克网盘跨平台客户端**  
 基于 **Tauri 2 + Rust** 原生内核 · Windows / macOS / Linux 桌面 + Linux 无桌面 Web 端
 
-[![Stable](https://img.shields.io/badge/正式版-v1.4.1-2F66F6?style=flat-square)](https://github.com/xiaodianshiuwu/quark-drive-lite/releases/latest)
-[![Beta](https://img.shields.io/badge/公测版-v1.5.0--beta.9%20下载与预览修复-f59e0b?style=flat-square)](https://github.com/xiaodianshiuwu/quark-drive-lite/releases/tag/v1.5.0-beta.9)
-[![Platform](https://img.shields.io/badge/支持平台-Win%20x64%20%7C%20macOS%20arm64%2Fx64%20%7C%20Linux%20%26%20Web-0ea5e9?style=flat-square)](https://github.com/xiaodianshiuwu/quark-drive-lite/releases)
+[![Stable](https://img.shields.io/badge/正式版-v1.5.0-2F66F6?style=flat-square)](https://github.com/xiaodianshiuwu/quark-drive-lite/releases/latest)
+[![Platform](https://img.shields.io/badge/支持平台-Win%20x64%20%7C%20macOS%20arm64%2Fx64%20%7C%20Linux%20DEB%2FRPM%20%26%20Web-0ea5e9?style=flat-square)](https://github.com/xiaodianshiuwu/quark-drive-lite/releases)
 [![Stack](https://img.shields.io/badge/架构-Tauri%202%20%2B%20Rust-f97316?style=flat-square)](#%EF%B8%8F-核心架构与隐私承诺)
 [![Privacy](https://img.shields.io/badge/正式版默认-严格零外传-10b981?style=flat-square)](#%EF%B8%8F-核心架构与隐私承诺)
 [![QQ Group](https://img.shields.io/badge/QQ交流群-1054152586-12B7F5?style=flat-square)](#-交流群与反馈)
 [![License](https://img.shields.io/badge/License-AGPL--3.0--only-2563eb?style=flat-square)](LICENSE)
 
-[**下载正式版 (v1.4.1)**](https://github.com/xiaodianshiuwu/quark-drive-lite/releases/latest) · [**抢先体验公测版 (v1.5.0-beta.9)**](https://github.com/xiaodianshiuwu/quark-drive-lite/releases/tag/v1.5.0-beta.9) · [**版本通道怎么选**](#-版本通道怎么选) · [**界面预览**](#-界面预览) · [**30 秒上手**](#-30-秒快速上手) · [**更新日志**](CHANGELOG.md)
+[**下载正式版 (v1.5.0)**](https://github.com/xiaodianshiuwu/quark-drive-lite/releases/latest) · [**版本亮点**](#-核心功能) · [**界面预览**](#-界面预览) · [**30 秒上手**](#-30-秒快速上手) · [**更新日志**](CHANGELOG.md)
 
 </div>
 
@@ -31,20 +30,20 @@
 
 ---
 
-### Beta.9 快速上手
+### v1.5.0 正式版快速上手
 
-新资料默认使用**极简预设和普通下载**。在侧栏「功能管理」可选极简、标准、高级或自定义，也可以搜索文件扩展名，按需启用播放、预览等功能。预设不会代为开启快传或登录保活。
+新资料默认使用**极简预设和普通下载**。在侧栏「功能管理」可选极简、标准、高级或自定义，也可以搜索文件扩展名，按需启用播放、预览等功能（桌面端共 25 个开关）。预设不会代为开启快传或登录保活。
 
-带传输引擎的本地构建无需安装官方桌面端。登录网盘后，开启「快传优先」即可共用现有登录。新建的个人网盘下载会先发给自己，留下快传记录。服务拒绝时会尝试普通下载。分享直下始终使用普通通道。换号后请重新选择通道。
+官方预编译版内置传输引擎，无需安装夸克官方桌面端。**一次手机扫码即可同时打通网盘登录与快传授权**；如需使用快传加速，在「功能管理」开启「快传优先」即可（`<2 MiB` 小文件自动直连普通通道避免刷屏自发消息，服务不可用或非快传中继直链自动无感复用普通通道）。分享直下始终走普通通道，遇 `41020` 限制时提示先保存到网盘再下载。
 
-公测包固定启用脱敏运行、错误和传输诊断。源码构建与组合构建的区别见 [组件与许可](LICENSING.md)，完整功能详见[产品说明](docs/PRODUCT.md)。
+**正式版默认完全关闭作者服务器连接**（严格零后台遥测），仅在你手动开启后用于更新、公告、反馈与脱敏诊断。源码构建与组合构建的区别见 [组件与许可](LICENSING.md)，完整功能详见[产品说明](docs/PRODUCT.md)。
 
 ## 🚦 版本通道怎么选
 
 | 通道 | 当前版本 | 适用人群 | 下载渠道与核心差异 |
 |---|---|---|---|
-| **🚀 正式版（Stable）** | **`v1.4.1`** | 追求长期稳定、纯本地可控隐私的日常用户 | 默认**完全关闭作者服务器连接**（零后台遥测）；内置外链导入、免转存直连、整文件夹无上限直传与 `<2 MiB` 小文件 8× 并发快车道。[**前往 Latest**](https://github.com/xiaodianshiuwu/quark-drive-lite/releases/latest) |
-| **⚡ 公测版（Public Beta）** | **`v1.5.0-beta.9`** | 需要模块开关、在线播放和快传的用户 | [下载 Beta.9](https://github.com/xiaodianshiuwu/quark-drive-lite/releases/tag/v1.5.0-beta.9) · 新资料默认极简，快传需主动开启。公测包固定启用脱敏诊断。 |
+| **🚀 正式版（Stable）** | **`v1.5.0`** | 全部日常用户（强烈推荐 `v1.4.1` 及旧版 Beta 立即升级） | 默认**完全关闭作者服务器连接**（严格零后台外传）；整合模块化「功能管理」、在线音视频/PDF/Office 预览、一步扫码统一登录、**Fedora/RHEL 原生 RPM 包**、可选快传通道，并**彻底修复 `v1.4.1` 下载 `CONTENT_MISMATCH` 校验错误**。[**前往 Latest**](https://github.com/xiaodianshiuwu/quark-drive-lite/releases/latest) |
+| **⚡ 公测版（Public Beta）** | 暂无进行中的公测 | 后续提前体验新功能的用户 | `v1.5.0` 系列公测已全量转正，后续新公测发布时可在此查看。 |
 
 ---
 
@@ -66,7 +65,7 @@
 
 ## 📸 界面预览
 
-### Beta.9 功能管理与双击预览提示
+### 功能管理与双击预览提示（v1.5.0）
 
 | 在功能管理中搜索快传 | 双击视频后按需启用播放 |
 |---|---|
@@ -135,10 +134,9 @@
 
 ### 1. 选择并下载官方预编译完整版
 
-- 追求稳定首选：[**正式版 `v1.4.1`（Latest）**](https://github.com/xiaodianshiuwu/quark-drive-lite/releases/latest)
-- 体验模块化功能、在线预览和快传，请选择[**公测版 `v1.5.0-beta.9`（Pre-release）**](https://github.com/xiaodianshiuwu/quark-drive-lite/releases/tag/v1.5.0-beta.9)
+- 立即下载最新版：[**正式版 `v1.5.0`（Latest）**](https://github.com/xiaodianshiuwu/quark-drive-lite/releases/latest)
 
-| 平台 | 正式版 (`v1.4.1`) / 公测版 (`v1.5.0-beta.9`) 文件名模式 | 说明 |
+| 平台 | 正式版 (`v1.5.0`) 文件名模式 | 说明 |
 |---|---|---|
 | **Windows 10 / 11 (x64)** | `QuarkDriveLite-<ver>-Windows-x64-Setup.exe` | **安装版**（NSIS 轻量安装，支持中文向导、免管理员、干净卸载与一键升级） |
 | **Windows 10 / 11 (x64)** | `QuarkDriveLite-<ver>-Windows-x64-Portable.zip` | **便携版**（UTF-8 编码兼容，解压即运行） |

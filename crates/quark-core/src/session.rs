@@ -527,7 +527,7 @@ pub(crate) fn settings(doc: &Value) -> Value {
             "downloadConcurrency":2,
             "downloadChannel":"standard",
             "downloadParallel":16,
-            "backgroundMetadataTimeoutSeconds":6,
+            "backgroundMetadataTimeoutSeconds":10,
             "downloadStrategy":"auto",
             "uploadPartConcurrency":4,
             "theme":"light",
