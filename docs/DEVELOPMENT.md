@@ -19,7 +19,7 @@ npm run build
 
 需要 Node.js 24、Rust stable 和平台原生 Tauri 构建依赖。`package-lock.json` 与 `Cargo.lock` 均需保留。npm 脚本按副本路径隔离构建缓存，`CARGO_TARGET_DIR` 可覆盖。
 
-macOS 默认构建 `.app`，Linux 默认构建 `.deb` 与 `.AppImage`，Windows 生成 NSIS 安装包。macOS Intel 正式包在 x64 runner 上原生构建。源码运行与打包产物都使用系统 WebView，不包含 Node.js/Electron。
+macOS 默认构建 `.app`，Linux 默认构建 `.deb`、`.rpm` 与 `.AppImage`，Windows 生成 NSIS 安装包。macOS Intel 正式包在 x64 runner 上原生构建。源码运行与打包产物都使用系统 WebView，不包含 Node.js/Electron。
 
 ## 公开模块与专有边界
 

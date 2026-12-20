@@ -145,6 +145,7 @@
 | **macOS Apple Silicon (arm64)** | `QuarkDriveLite-<ver>-macOS-arm64.dmg` / `.zip` | M 系列 Mac，拖入「应用程序」即可使用，支持应用内一键原位升级 |
 | **macOS Intel (x64)** | `QuarkDriveLite-<ver>-macOS-x64.zip` | Intel 芯片 Mac，解压后拖入「应用程序」即可使用 |
 | **Linux x64（Debian / Ubuntu）** | `QuarkDriveLite-<ver>-Linux-x64.deb` | 运行 `sudo apt install ./QuarkDriveLite-<ver>-Linux-x64.deb` 安装 |
+| **Linux x64（Fedora / RHEL）** | `QuarkDriveLite-<ver>-Linux-x64.rpm` | 运行 `sudo dnf install ./QuarkDriveLite-<ver>-Linux-x64.rpm` 安装 |
 | **Linux x64（通用便携版）** | `QuarkDriveLite-<ver>-Linux-x64.AppImage` | `chmod +x` 赋权后直接运行 |
 | **Linux x64（无桌面 Web 端）** | `QuarkDriveLite-<ver>-Linux-x64-Web.tar.gz` | 适用于服务器 / NAS：`tar -xzf ... && ./quark-web` 浏览器访问 |
 | **Linux ARM64（无桌面 Web 端）** | `QuarkDriveLite-<ver>-Linux-arm64-Web.tar.gz` | 适用于树莓派 / ARM 服务器：`tar -xzf ... && ./quark-web` |

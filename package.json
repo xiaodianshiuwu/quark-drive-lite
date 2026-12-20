@@ -20,7 +20,7 @@
     "verify:all": "npm run check && npm run test:rust && npm test && npm run verify:native"
   },
   "devDependencies": {
-    "@tauri-apps/cli": "2.12.3",
+    "@tauri-apps/cli": "2.12.5",
     "hls.js": "1.7.5"
   }
 }
