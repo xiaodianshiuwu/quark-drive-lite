@@ -5,16 +5,16 @@
 # 夸克网盘极简版 · Quark Drive Lite
 
 **极致轻量、高速直连、干净克制的夸克网盘跨平台客户端**  
-基于 **Tauri 2 + Rust** 原生内核 · Windows / macOS / Linux 桌面 + Linux 无桌面 Web 端
+**Tauri 2 + Rust** 原生内核 · 安装包仅 **3–6 MB** · 覆盖 **Windows / macOS / Linux (DEB · RPM · AppImage) / Linux 无桌面 Web 端**
 
 [![Stable](https://img.shields.io/badge/正式版-v1.5.0-2F66F6?style=flat-square)](https://github.com/xiaodianshiuwu/quark-drive-lite/releases/latest)
-[![Platform](https://img.shields.io/badge/支持平台-Win%20x64%20%7C%20macOS%20arm64%2Fx64%20%7C%20Linux%20DEB%2FRPM%20%26%20Web-0ea5e9?style=flat-square)](https://github.com/xiaodianshiuwu/quark-drive-lite/releases)
-[![Stack](https://img.shields.io/badge/架构-Tauri%202%20%2B%20Rust-f97316?style=flat-square)](#%EF%B8%8F-核心架构与隐私承诺)
+[![Platform](https://img.shields.io/badge/平台-Win%20%7C%20macOS%20%7C%20Linux%20DEB%2FRPM%20%7C%20Web-0ea5e9?style=flat-square)](https://github.com/xiaodianshiuwu/quark-drive-lite/releases)
+[![Stack](https://img.shields.io/badge/内核-Tauri%202%20%2B%20Rust-f97316?style=flat-square)](#%EF%B8%8F-核心架构与隐私承诺)
 [![Privacy](https://img.shields.io/badge/正式版默认-严格零外传-10b981?style=flat-square)](#%EF%B8%8F-核心架构与隐私承诺)
 [![QQ Group](https://img.shields.io/badge/QQ交流群-1054152586-12B7F5?style=flat-square)](#-交流群与反馈)
 [![License](https://img.shields.io/badge/License-AGPL--3.0--only-2563eb?style=flat-square)](LICENSE)
 
-[**下载正式版 (v1.5.0)**](https://github.com/xiaodianshiuwu/quark-drive-lite/releases/latest) · [**版本亮点**](#-核心功能) · [**界面预览**](#-界面预览) · [**30 秒上手**](#-30-秒快速上手) · [**更新日志**](CHANGELOG.md)
+[**下载正式版 (v1.5.0)**](https://github.com/xiaodianshiuwu/quark-drive-lite/releases/latest) · [**核心亮点**](#-核心能力) · [**界面预览**](#-界面预览) · [**快速上手**](#-30-秒快速上手) · [**更新日志**](CHANGELOG.md)
 
 </div>
 
@@ -30,56 +30,47 @@
 
 ---
 
-### v1.5.0 正式版快速上手
+## ✨ 为什么选择 Quark Drive Lite
 
-新资料默认使用**极简预设和普通下载**。在侧栏「功能管理」可选极简、标准、高级或自定义，也可以搜索文件扩展名，按需启用播放、预览等功能（桌面端共 25 个开关）。预设不会代为开启快传或登录保活。
+告别臃肿 Electron 客户端、开屏广告与后台驻留进程。基于 **Tauri 2 + Rust** 打造的极简高响应夸克网盘工作台：
 
-官方预编译版内置传输引擎，无需安装夸克官方桌面端。**一次手机扫码即可同时打通网盘登录与快传授权**；如需使用快传加速，在「功能管理」开启「快传优先」即可（`<2 MiB` 小文件自动直连普通通道避免刷屏自发消息，服务不可用或非快传中继直链自动无感复用普通通道）。分享直下始终走普通通道，遇 `41020` 限制时提示先保存到网盘再下载。
-
-**正式版默认完全关闭作者服务器连接**（严格零后台遥测），仅在你手动开启后用于更新、公告、反馈与脱敏诊断。源码构建与组合构建的区别见 [组件与许可](LICENSING.md)，完整功能详见[产品说明](docs/PRODUCT.md)。
-
-## 🚦 版本通道怎么选
-
-| 通道 | 当前版本 | 适用人群 | 下载渠道与核心差异 |
-|---|---|---|---|
-| **🚀 正式版（Stable）** | **`v1.5.0`** | 全部日常用户（强烈推荐 `v1.4.1` 及旧版 Beta 立即升级） | 默认**完全关闭作者服务器连接**（严格零后台外传）；整合模块化「功能管理」、在线音视频/PDF/Office 预览、一步扫码统一登录、**Fedora/RHEL 原生 RPM 包**、可选快传通道，并**彻底修复 `v1.4.1` 下载 `CONTENT_MISMATCH` 校验错误**。[**前往 Latest**](https://github.com/xiaodianshiuwu/quark-drive-lite/releases/latest) |
-| **⚡ 公测版（Public Beta）** | 暂无进行中的公测 | 后续提前体验新功能的用户 | `v1.5.0` 系列公测已全量转正，后续新公测发布时可在此查看。 |
+- **🪶 默认极简，25 项能力按需开启**：首次打开仅保留核心文件管理与传输；侧栏「功能管理」提供 **极简 / 标准 / 高级 / 自定义** 预设与扩展名检索，需要什么开什么。
+- **🎬 全格式在线预览**：双击即按需启用音视频、图片、文本、PDF 与 Office 预览；视频支持清晰度权益自适应、记忆进度、同目录连播、倍速与 SRT/VTT 外挂字幕，长时直链过期自动续期。
+- **⚡ 一步扫码登录 & 可选快传加速**：离线矢量二维码一次手机扫码即可同时打通网盘与快传授权；免费用户可在「功能管理」开启「快传优先」显著提速，`≤ 2 MiB` 小文件自动直连普通通道不刷屏自发记录，不可用时无缝回退普通下载。
+- **🔗 顶栏外链导入 & 免转存直下**：`Ctrl+Shift+V`（macOS: `⌘⇧V`）或剪贴板本地安全识别夸克分享口令，支持子目录浏览、保存到网盘或免转存直接下载整目录；遇 `41020/41060` 直下限制可一键转存。
+- **🚀 自研高可靠传输引擎**：真断点续传、大文件分片并发与弱网自适应调度、整文件夹数万级文件流式直传、`88VIP / SVIP` 精准识别、压缩包云解压与空间占用明细。
+- **🛡️ 正式版默认严格零外传**：默认完全关闭作者服务器连接，本地凭据采用 **QCK2 AES-256-GCM** 加密存储，全部网盘请求由 Rust 内核直连官方 HTTPS 接口。
 
 ---
 
-## 🌟 核心功能
+## 🌟 核心能力一览
 
-告别臃肿客户端、广告弹窗与后台驻留进程。基于 **Tauri 2 + Rust** 原生内核打造的极简高效云盘工作台：
-
-| 核心模块 | 能力与实际体验 |
+| 模块 | 能力与实际体验 |
 |---|---|
-| **功能管理与在线预览** | 选择极简、标准、高级或自定义。双击文件可开启对应预览。视频在线播放可按账号权益选择画质，支持续播、连播、倍速及 SRT / VTT 字幕。 |
-| **快传优先** | 网盘与快传共用登录。默认普通下载，开启快传后会在「发给自己」留下记录。传输列表显示实际通道及回退原因。 |
-| **扫码与体验券** | 应用内显示二维码，扫码后在手机上确认。体验券由用户主动选择，提示中显示实际可用的加速信息。 |
-| **传输与任务恢复** | 支持断点续传和批量暂停、恢复、重试。切换账号会取消旧的待确认操作与上传选择。 |
-| **🌐 顶栏外链导入 · 剪贴板识别 · 免转存直下** | 顶部一键「**导入外链**」（`⌘⇧V` / `Ctrl+Shift+V`），剪贴板本地安全识别夸克口令（绝不上传原文）；支持面包屑钻取子目录、**保存到网盘**或**免转存直接下载整目录**（自动保留多级文件夹层级）。 |
-| **🚀 整文件夹直传 & 海量小文件优化** | 支持数万级文件整文件夹选取或拖入递归直传（同层并发建树、逐层流式开传、独立轻量断点）；内置 `<2 MiB` 小文件 8× 独立并发快车道、批量取链短效缓存、`0 字节` 本地直出及千级队列节流流畅渲染。 |
-| **👤 88VIP 精准识别 · 云工具 · 无桌面 Web** | 精准渲染昵称、HTTPS 内联头像与 `88VIP` / `SVIP` 会员标识；内置**压缩包云解压**、**网盘空间分类明细**、**历史版本恢复**与**独立回收站**；同步提供 Windows / macOS / Linux 桌面安装包及 Linux x64/ARM64 无桌面 `quark-web` 服务。 |
+| **功能管理与在线预览** | 25 个模块化开关（Web 端自动隐藏桌面悬浮工具）；支持视频 / 音频 / 图片 / UTF-8 文本 / PDF / Office 按需在线预览与字幕加载。 |
+| **高速下载与可选快传** | 默认走普通高速通道；可在「功能管理」开启「快传优先」（新下载发给自己提速，`≤ 2 MiB` 小文件直走普通通道）；单流真断点续传、校验失败保护与批量暂停/恢复/重试。 |
+| **外链导入与免转存直下** | 顶栏一键导入与本地剪贴板探测（绝不上传原文）；支持面包屑钻取子目录、保存到网盘或免转存直下整目录，失败任务跨重启保留一键转存入口。 |
+| **整文件夹直传与小文件优化** | 支持选择或拖入整文件夹递归直传（同层并发建树、逐层流式开传）；`<2 MiB` 小文件独立并发快车道、`0 字节` 本地直出与千级队列流畅虚拟滚动。 |
+| **云端实用工具** | `88VIP / SVIP` 账号卡、文件夹真实大小统计、压缩包云解压（支持密码与悬浮进度窗）、空间分类明细、历史版本恢复、独立回收站与可选 AI 实验室（MCP / 对话，默认关闭）。 |
+| **全平台覆盖与无头 Web** | Windows（安装版 / 便携版）、macOS（Apple Silicon / Intel）、Linux（Debian/Ubuntu `.deb`、**Fedora/RHEL `.rpm`**、`.AppImage`）及 Linux x64/ARM64 无桌面 `quark-web` 服务。 |
 
 ---
 
 ## 📸 界面预览
 
-### 功能管理与双击预览提示（v1.5.0）
+### 功能管理与按需预览
 
-| 在功能管理中搜索快传 | 双击视频后按需启用播放 |
+| 在「功能管理」中按需开启能力 | 双击文件按需启用在线预览 |
 |---|---|
 | ![快传优先开关](docs/assets/modules-fast.png) | ![双击预览提示](docs/assets/modules-preview.png) |
 
-以上使用演示数据。下方为经典界面的早期截图，入口以当前版本为准。
-
-### 浅色 / 深色双工作台 · 文件夹真实大小 + 增强详情侧栏 + 实时传输胶囊
+### 浅色 / 深色双工作台 · 文件夹大小统计 · 详情侧栏
 
 <table>
   <tr>
     <td width="50%">
       <img src="docs/assets/workspace-light.png" alt="浅色模式文件工作台与详情侧栏" />
-      <div align="center"><sub>浅色工作台 · 顶栏「导入外链」、88VIP 资料卡、文件夹自动统计 & 详情抽屉</sub></div>
+      <div align="center"><sub>浅色工作台 · 顶栏「导入外链」、88VIP 资料卡、文件夹统计与详情抽屉</sub></div>
     </td>
     <td width="50%">
       <img src="docs/assets/workspace-dark.png" alt="深色模式文件工作台" />
@@ -88,88 +79,84 @@
   </tr>
 </table>
 
-### 快传公测通道 · 外链免转存直下 · 离线 SVG 扫码 · 通道设置（v1.5 Beta）
+### 传输通道 · 外链免转存直下 · 离线 SVG 扫码 · 通道设置
 
 <table>
   <tr>
     <td width="50%">
-      <img src="docs/assets/fast-transfer.png" alt="快传通道与传输队列" />
-      <div align="center"><sub>快传公测队列 · 逐任务展示「快传 / 已回退普通 / 普通」徽章，按需切换通道</sub></div>
+      <img src="docs/assets/fast-transfer.png" alt="传输队列与通道徽章" />
+      <div align="center"><sub>传输队列 · 逐任务展示「快传 / 已回退普通 / 普通」徽章，随时一键切换</sub></div>
     </td>
     <td width="50%">
       <img src="docs/assets/share-import.png" alt="顶栏外链导入与免转存直连下载" />
-      <div align="center"><sub>顶栏外链导入 · 自动解析分享链接与提取码，支持保存到网盘或免转存直下</sub></div>
+      <div align="center"><sub>外链导入 · 自动解析分享链接与提取码，支持保存到网盘或免转存直下</sub></div>
     </td>
   </tr>
   <tr>
     <td width="50%">
       <img src="docs/assets/qr-login.png" alt="本地离线 SVG 扫码登录" />
-      <div align="center"><sub>离线原生 SVG 扫码登录 · 纯本地矢量二维码（ISO 18004），网盘和快传共用登录</sub></div>
+      <div align="center"><sub>离线原生 SVG 扫码登录 · 纯本地矢量二维码，一次扫码打通网盘与快传</sub></div>
     </td>
     <td width="50%">
       <img src="docs/assets/settings-channel.png" alt="下载通道与并发设置" />
-      <div align="center"><sub>传输设置页 · 快传优先 / 普通通道自由切换，并发与刷新策略灵活可调</sub></div>
+      <div align="center"><sub>传输设置 · 快传优先 / 普通通道自由切换，并发与刷新策略灵活可调</sub></div>
     </td>
   </tr>
 </table>
 
-### 极简云工具 · 云解压 · 空间占用明细 · 轻量回收站
+### 云解压与空间占用明细
 
 <table>
   <tr>
     <td width="50%">
       <img src="docs/assets/cloud-archive.png" alt="压缩包云解压与目录浏览" />
-      <div align="center"><sub>压缩包云解压 · 支持在线多层目录浏览、密码解锁与可选独立悬浮窗</sub></div>
+      <div align="center"><sub>压缩包云解压 · 在线多层目录浏览、密码解锁与可选独立悬浮窗</sub></div>
     </td>
     <td width="50%">
       <img src="docs/assets/storage-breakdown.png" alt="云盘空间占用分类明细" />
-      <div align="center"><sub>空间占用明细 · 点击左下角空间卡片即时查看各分类容量与一键清理入口</sub></div>
+      <div align="center"><sub>空间占用明细 · 点击左下角空间卡片即时查看分类容量与清理入口</sub></div>
     </td>
   </tr>
 </table>
+
+<sub>注：截图使用演示数据，实际入口以当前最新正式版为准。</sub>
 
 ---
 
 ## 🚀 30 秒快速上手
 
-### 1. 选择并下载官方预编译完整版
+### 1. 下载官方预编译完整版
 
-- 立即下载最新版：[**正式版 `v1.5.0`（Latest）**](https://github.com/xiaodianshiuwu/quark-drive-lite/releases/latest)
+前往 [**GitHub Releases 最新正式版 (`v1.5.0`)**](https://github.com/xiaodianshiuwu/quark-drive-lite/releases/latest) 选择对应系统安装包：
 
-| 平台 | 正式版 (`v1.5.0`) 文件名模式 | 说明 |
+| 平台 | 文件名 | 安装与运行方式 |
 |---|---|---|
-| **Windows 10 / 11 (x64)** | `QuarkDriveLite-<ver>-Windows-x64-Setup.exe` | **安装版**（NSIS 轻量安装，支持中文向导、免管理员、干净卸载与一键升级） |
-| **Windows 10 / 11 (x64)** | `QuarkDriveLite-<ver>-Windows-x64-Portable.zip` | **便携版**（UTF-8 编码兼容，解压即运行） |
-| **macOS Apple Silicon (arm64)** | `QuarkDriveLite-<ver>-macOS-arm64.dmg` / `.zip` | M 系列 Mac，拖入「应用程序」即可使用，支持应用内一键原位升级 |
-| **macOS Intel (x64)** | `QuarkDriveLite-<ver>-macOS-x64.zip` | Intel 芯片 Mac，解压后拖入「应用程序」即可使用 |
-| **Linux x64（Debian / Ubuntu）** | `QuarkDriveLite-<ver>-Linux-x64.deb` | 运行 `sudo apt install ./QuarkDriveLite-<ver>-Linux-x64.deb` 安装 |
-| **Linux x64（Fedora / RHEL）** | `QuarkDriveLite-<ver>-Linux-x64.rpm` | 运行 `sudo dnf install ./QuarkDriveLite-<ver>-Linux-x64.rpm` 安装 |
+| **Windows 10 / 11 (x64)** | `QuarkDriveLite-<ver>-Windows-x64-Setup.exe` | **安装版**（NSIS 轻量中文向导、免管理员、支持应用内一键升级） |
+| **Windows 10 / 11 (x64)** | `QuarkDriveLite-<ver>-Windows-x64-Portable.zip` | **便携版**（解压即运行，配置独立） |
+| **macOS Apple Silicon (arm64)** | `QuarkDriveLite-<ver>-macOS-arm64.dmg` / `.zip` | 拖入「应用程序」使用，支持应用内原位升级 |
+| **macOS Intel (x64)** | `QuarkDriveLite-<ver>-macOS-x64.zip` | 解压后拖入「应用程序」使用 |
+| **Linux x64（Debian / Ubuntu）** | `QuarkDriveLite-<ver>-Linux-x64.deb` | `sudo apt install ./QuarkDriveLite-<ver>-Linux-x64.deb` |
+| **Linux x64（Fedora / RHEL）** | `QuarkDriveLite-<ver>-Linux-x64.rpm` | `sudo dnf install ./QuarkDriveLite-<ver>-Linux-x64.rpm` |
 | **Linux x64（通用便携版）** | `QuarkDriveLite-<ver>-Linux-x64.AppImage` | `chmod +x` 赋权后直接运行 |
-| **Linux x64（无桌面 Web 端）** | `QuarkDriveLite-<ver>-Linux-x64-Web.tar.gz` | 适用于服务器 / NAS：`tar -xzf ... && ./quark-web` 浏览器访问 |
-| **Linux ARM64（无桌面 Web 端）** | `QuarkDriveLite-<ver>-Linux-arm64-Web.tar.gz` | 适用于树莓派 / ARM 服务器：`tar -xzf ... && ./quark-web` |
+| **Linux x64（无桌面 Web 端）** | `QuarkDriveLite-<ver>-Linux-x64-Web.tar.gz` | 服务器 / NAS：`tar -xzf ... && ./quark-web` 浏览器访问 |
+| **Linux ARM64（无桌面 Web 端）** | `QuarkDriveLite-<ver>-Linux-arm64-Web.tar.gz` | 树莓派 / ARM 服务器：`tar -xzf ... && ./quark-web` |
 
-> 💡 **安装与校验说明**：
-> - **完整性校验**：全部发行包随附 `SHA256SUMS.txt`；应用内一键升级内置 **Ed25519 数字签名 + SHA-256** 双重校验。
-> - **应用内无感升级**：已开启更新服务的 `v1.3.7+` 客户端支持直接一键升级并自动清理旧包；从更早版本手动覆盖前请完全退出旧进程（macOS 按 `⌘Q`、Windows/Linux 从托盘菜单退出）。
-> - **macOS 首次启动提示**：未签名预编译包若提示「无法验证开发者」，拖入「应用程序」后在终端执行一次即可：
+> 💡 **安装与校验提示**：
+> - **完整性校验**：全部发行包随附 `SHA256SUMS.txt`；应用内在线更新内置 **Ed25519 数字签名 + SHA-256** 双重校验（支持 Windows / macOS / Linux `.deb` & `.rpm`）。
+> - **macOS 首次启动提示**：未签名预编译包如提示「无法验证开发者」，拖入「应用程序」后在终端执行一次即可：
 >   ```sh
 >   xattr -dr com.apple.quarantine "/Applications/QuarkDriveLite.app"
 >   ```
-> - Linux 桌面与无头运行依赖详见 [平台支持文档](docs/PLATFORM_SUPPORT.md)。
+> - 完整 Linux 依赖与无头 Web 部署说明详见 [平台支持文档](docs/PLATFORM_SUPPORT.md)。
 
-### 2. 日常高效操作
+### 2. 日常高效使用
 
-1. **扫码登录**：点击右上角「登录」（或设置页「扫码登录」），用手机扫码确认即可登录。快传沿用本次网盘登录。顶栏显示昵称、头像、88VIP/SVIP 等级与剩余空间入口。
-2. **外链保存或免转存直接下载**：
-   - 先在「功能管理」开启「分享外链导入」。可选开「剪贴板识别」，也可从文件页点「导入外链」。
-   - 选择所需文件或目录后，支持「**保存到网盘…**」或「**直接下载到本地**」。
-3. **快传 / 普通通道随心切换**：
-   - Beta.9 可在「功能管理」开启「快传优先」，在「传输」顶部选择「切换到普通通道」。
-4. **整文件夹直传与云工具**　支持选择或拖入文件夹上传。在「功能管理」可开启云解压、传输悬浮球或 AI 实验室。云解压受账号权益限制。
+1. **一次扫码登录**：点击右上角「登录」，手机扫码确认即可同时打通网盘与快传（保留「网页 / 短信登录」与手动 Cookie 兜底）。
+2. **按需开启功能**：打开侧栏「功能管理」，按需开启「在线预览」「分享外链导入」「快传优先」「云解压」或「传输悬浮球」。
+3. **快速切换下载通道**：免费用户可在「功能管理」开启「快传优先」尝试提速，VIP 用户或无需留存自发记录时可在传输页顶部一键切回普通通道。
 
----
-
-## ⌨️ 常用快捷键
+<details>
+<summary>⌨️ 展开查看常用快捷键（10 项）</summary>
 
 | 快捷键 | 功能 |
 |---|---|
@@ -179,18 +166,20 @@
 | `Ctrl + I`（macOS: `⌘ + I`） | 开关右侧文件详情侧栏 |
 | `Alt + ↑` / `Backspace` | 返回上一级目录（或退出搜索返回原目录） |
 | `Alt + ←` / `Alt + →` / 鼠标侧键 | 目录浏览历史后退 / 前进 |
-| `F2` / `Enter` | 重命名选中项 / 打开文件夹或下载文件 |
+| `F2` / `Enter` | 重命名选中项 / 打开文件夹或预览、下载文件 |
 | `Ctrl + A`（macOS: `⌘ + A`） | 全选当前目录（自动加载全部分页） |
 | `Delete`（macOS: `⌘ + Backspace`） | 删除选中项目至回收站 |
 | `F5` / `Ctrl + R`（`⌘ + R`） | 刷新当前目录、账号资料与空间状态 |
+
+</details>
 
 ---
 
 ## 🛡️ 核心架构与隐私承诺
 
 - **本地加密、直连夸克官方接口**：Cookie、会话与外链临时凭据采用 **QCK2 AES-256-GCM** 加密保存于本机独立资料目录（不暴露给前端页面），全部网盘操作均由 Rust 内核直连官方 HTTPS 接口；外链直下完成后立即擦除临时分享凭据。
-- **剪贴板严格本地只读**：剪贴板分享链接自动探测完全在本机内存完成（截断至 4 KiB），绝不上报剪贴板原文，可随时关闭。
-- **作者服务器与零 PII 遥测（正式版默认关闭）**：由单一「连接作者服务器」开关控制——官方正式版默认完全关闭；官方 Beta 公测版为精准优化传输引擎质量固定启用零 PII 匿名诊断，严格排除文件名、目录路径、文件内容、文件 ID、直链、Cookie、Token、提取码、账号标识与客户端 IP。
+- **剪贴板严格本地只读**：剪贴板分享链接探测完全在本机内存完成（截断至 4 KiB），绝不上报剪贴板原文，可随时关闭。
+- **作者服务器与零 PII 遥测（正式版默认关闭）**：由单一「连接作者服务器」开关控制——官方正式版默认完全关闭；手动开启后仅用于验签更新、公告、双向反馈与严格脱敏诊断（排除文件名、路径、内容、文件 ID、直链、Cookie、Token、提取码、账号标识与客户端 IP）。
 - **公开源码零远端耦合**：从本公开仓库直接源码编译完全不含私有服务器地址或连服逻辑，默认纯本地运行。
 - **AI 实验室（Beta · 默认关闭）**：内置对话与 MCP / Agent 本地网关默认隐藏且不启动，开启后默认只读并严格受授权目录白名单约束。
 
@@ -198,13 +187,13 @@
 
 ## 💬 交流群与反馈
 
-- **夸克网盘项目交流群（QQ 群）**：**`1054152586`**（完全自愿加入，欢迎反馈使用体验、排查高速通道问题，或咨询专有核心引擎源码授权）
-- **应用内反馈**：`设置 → 反馈`（支持提交与接收作者双端回复）
+- **QQ 交流群**：**`1054152586`**（自愿加入，欢迎反馈体验、排查通道问题或咨询专有核心引擎源码授权）
+- **应用内反馈**：`设置 → 反馈`（支持提交并接收作者回复）
 - **GitHub Issues**：[提交 Bug 或功能建议](https://github.com/xiaodianshiuwu/quark-drive-lite/issues)
 
 ---
 
-## 🛠️ 从公开源码构建与自动化验证
+## 🛠️ 从公开源码构建与开发验证
 
 环境要求：**Rust stable**、**Node.js ≥ 24** 及对应平台的 [Tauri 2 构建依赖](https://v2.tauri.app/start/prerequisites/)：
 
@@ -215,44 +204,30 @@ npm ci --ignore-scripts
 npm start
 ```
 
-> ⚠️ **公开源码构建边界说明**：
-> - 从本公开仓库直接编译**无需作者服务器或闭源源码**，可完整运行登录、外链浏览与保存到网盘、目录管理、云工具、AI 实验室 / MCP、悬浮窗、队列持久化与全部公开自动化测试。
-> - 专有高速与快传核心引擎不在本公开仓库内，公开构建默认使用 `crates/quark-transfer/src/engine_public.rs` 公开引擎适配器（`engineKind: "public-stub"`），触发传输时会提示需要专有引擎或自行接入实现。普通用户请直接下载 [**GitHub Releases 官方预编译完整版**](https://github.com/xiaodianshiuwu/quark-drive-lite/releases)。
+> ⚠️ **公开源码构建边界说明**：从本公开仓库直接编译**无需作者服务器或闭源源码**，可完整运行登录、外链浏览与转存、目录管理、在线预览、云工具、AI 实验室 / MCP、悬浮窗、队列持久化与全部公开自动化测试；专有高速与快传传输引擎不在本公开仓库内（默认使用 `crates/quark-transfer/src/engine_public.rs` 适配器）。日常使用请直接下载 [**GitHub Releases 官方预编译完整版**](https://github.com/xiaodianshiuwu/quark-drive-lite/releases/latest)。
 
-常用开发与验证命令：
+<details>
+<summary>展开查看常用开发与验证命令</summary>
 
 ```sh
 npm run check                  # JS 语法 / JSON 配置 + Rust workspace 静态检查
 npm run test:rust              # Rust 公开工作区单元测试
-npm test                       # 前端契约、外链/Beta UI 与无头 Chrome 全量 DOM 回归
+npm test                       # 前端契约、UI 与无头 Chrome 全量 DOM 回归
 node test/web-headless.test.js # Linux / 无桌面 quark-web 服务与访问隔离实测
 npm run verify:native          # 原生 WebView 端到端冒烟验证
 npm run verify:all             # 一键执行公开仓库标准全链路验证
 npm run build                  # 构建当前平台公开源码版应用包
 ```
 
----
-
-## 📚 进阶文档
-
-- [开闭源授权架构与边界说明（LICENSING.md）](LICENSING.md)
-- [官方预编译完整发行版使用许可（docs/OFFICIAL_RELEASE_EULA.md）](docs/OFFICIAL_RELEASE_EULA.md)
-- [第三方开源组件与许可清单（THIRD_PARTY_LICENSES.md）](THIRD_PARTY_LICENSES.md)
-- [参与贡献指南（CONTRIBUTING.md）](CONTRIBUTING.md) · [贡献者许可协议（CLA.md）](CLA.md)
-- [完整更新日志（CHANGELOG.md）](CHANGELOG.md)
-- [平台支持与 Linux / Web 运行指南（docs/PLATFORM_SUPPORT.md）](docs/PLATFORM_SUPPORT.md)
-- [夸克接口取证与实测笔记（docs/API_NOTES.md）](docs/API_NOTES.md)
-- [Tauri 2 + Rust 架构说明（docs/TAURI_ARCHITECTURE.md）](docs/TAURI_ARCHITECTURE.md)
-- [渲染层桥接契约（docs/IPC_CONTRACT.md）](docs/IPC_CONTRACT.md)
-- [Windows 实机验收清单（docs/WINDOWS_QA_CHECKLIST.md）](docs/WINDOWS_QA_CHECKLIST.md)
+</details>
 
 ---
 
-## 📄 开源范围、核心引擎申请与许可说明
+## 📚 文档与许可
 
-- **公开仓库代码**：除专有核心自研引擎、原有私有组件及第三方独立授权依赖外，本公开仓库全部项目自有代码统一遵循 **[GNU AGPL-3.0-only](LICENSE)** 许可证。
-- **专有核心自研引擎**：高速与快传下载/上传核心实现、动态并发调度与自愈调优采用独立专有许可闭源保留；有实际学习、研究、审计或二次开发需求的开发者欢迎通过 [GitHub Issues](https://github.com/xiaodianshiuwu/quark-drive-lite/issues) 或 QQ 群 **`1054152586`** 联系作者申请源码访问（人工审核并单独授权，不自动涵盖原有私有服务器与安全防护组件）。
-- **官方预编译完整发行版**：由作者基于单一/双重授权合法组合公开主体、专有核心引擎与官方私有组件编译发布，遵循 [`docs/OFFICIAL_RELEASE_EULA.md`](docs/OFFICIAL_RELEASE_EULA.md)，**不作为纯开源软件分发**。
-- **历史版本说明**：`v1.3.6` 及之前历史版本已授予的 MIT 许可不可追溯撤销，旧版 Release 仅供查阅历史变更记录。
+- **文档导航**：[产品说明](docs/PRODUCT.md) · [更新日志](CHANGELOG.md) · [平台支持与 Web 部署](docs/PLATFORM_SUPPORT.md) · [Tauri + Rust 架构](docs/TAURI_ARCHITECTURE.md) · [IPC 桥接契约](docs/IPC_CONTRACT.md) · [接口实测笔记](docs/API_NOTES.md) · [参与贡献](CONTRIBUTING.md) · [CLA](CLA.md)
+- **开源范围与许可**：
+  - 公开仓库自有代码统一遵循 **[GNU AGPL-3.0-only](LICENSE)**；组件边界与核心引擎源码申请见 [**`LICENSING.md`**](LICENSING.md) 与 [**`THIRD_PARTY_LICENSES.md`**](THIRD_PARTY_LICENSES.md)。
+  - 官方预编译完整发行版遵循 [**`docs/OFFICIAL_RELEASE_EULA.md`**](docs/OFFICIAL_RELEASE_EULA.md)（非纯开源软件）；`v1.3.6` 及之前历史版本已授予的 MIT 许可不可追溯撤销。
 
-如果觉得顺手轻量，欢迎点一个 **Star ⭐** 支持（也感谢 `@HuskeyDev` 等社区贡献者的提交）！
+如果觉得顺手轻量，欢迎点一个 **Star ⭐** 支持！感谢 `@JingYu520626`、`@HuskeyDev` 等社区贡献者的提交与建议。
