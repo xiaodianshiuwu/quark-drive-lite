@@ -19,7 +19,7 @@
 环境要求：**Rust stable**、**Node.js ≥ 24** 及对应平台的 [Tauri 2 构建依赖](https://v2.tauri.app/start/prerequisites/)。
 
 ```sh
-git clone https://github.com/xiaodianshiuwu/quark-drive-lite.git
+git clone https://github.com/xiaodianshiuwu/QuarkDriveLite.git
 cd quark-drive-lite
 npm ci --ignore-scripts
 ```
@@ -44,5 +44,5 @@ npm run verify:native  # 原生 WebView 端到端冒烟验证（可选，需桌�
 
 ## 5. 交流与反馈
 
-- **GitHub Issues**：[报告问题或提交功能建议](https://github.com/xiaodianshiuwu/quark-drive-lite/issues)
+- **GitHub Issues**：[报告问题或提交功能建议](https://github.com/xiaodianshiuwu/QuarkDriveLite/issues)
 - **项目交流 QQ 群**：**`1054152586`**（自愿加入）

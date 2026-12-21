@@ -7,14 +7,14 @@
 **极致轻量、高速直连、干净克制的夸克网盘跨平台客户端**  
 **Tauri 2 + Rust** 原生内核 · 安装包仅 **3–6 MB** · 覆盖 **Windows / macOS / Linux (DEB · RPM · AppImage) / Linux 无桌面 Web 端**
 
-[![Stable](https://img.shields.io/badge/正式版-v1.5.0-2F66F6?style=flat-square)](https://github.com/xiaodianshiuwu/quark-drive-lite/releases/latest)
-[![Platform](https://img.shields.io/badge/平台-Win%20%7C%20macOS%20%7C%20Linux%20DEB%2FRPM%20%7C%20Web-0ea5e9?style=flat-square)](https://github.com/xiaodianshiuwu/quark-drive-lite/releases)
+[![Stable](https://img.shields.io/badge/正式版-v1.5.0-2F66F6?style=flat-square)](https://github.com/xiaodianshiuwu/QuarkDriveLite/releases/latest)
+[![Platform](https://img.shields.io/badge/平台-Win%20%7C%20macOS%20%7C%20Linux%20DEB%2FRPM%20%7C%20Web-0ea5e9?style=flat-square)](https://github.com/xiaodianshiuwu/QuarkDriveLite/releases)
 [![Stack](https://img.shields.io/badge/内核-Tauri%202%20%2B%20Rust-f97316?style=flat-square)](#%EF%B8%8F-核心架构与隐私承诺)
 [![Privacy](https://img.shields.io/badge/正式版默认-严格零外传-10b981?style=flat-square)](#%EF%B8%8F-核心架构与隐私承诺)
 [![QQ Group](https://img.shields.io/badge/QQ交流群-1054152586-12B7F5?style=flat-square)](#-交流群与反馈)
 [![License](https://img.shields.io/badge/License-AGPL--3.0--only-2563eb?style=flat-square)](LICENSE)
 
-[**下载正式版 (v1.5.0)**](https://github.com/xiaodianshiuwu/quark-drive-lite/releases/latest) · [**核心亮点**](#-核心能力) · [**界面预览**](#-界面预览) · [**快速上手**](#-30-秒快速上手) · [**更新日志**](CHANGELOG.md)
+[**下载正式版 (v1.5.0)**](https://github.com/xiaodianshiuwu/QuarkDriveLite/releases/latest) · [**核心亮点**](#-核心能力) · [**界面预览**](#-界面预览) · [**快速上手**](#-30-秒快速上手) · [**更新日志**](CHANGELOG.md)
 
 </div>
 
@@ -127,7 +127,7 @@
 
 ### 1. 下载官方预编译完整版
 
-前往 [**GitHub Releases 最新正式版 (`v1.5.0`)**](https://github.com/xiaodianshiuwu/quark-drive-lite/releases/latest) 选择对应系统安装包：
+前往 [**GitHub Releases 最新正式版 (`v1.5.0`)**](https://github.com/xiaodianshiuwu/QuarkDriveLite/releases/latest) 选择对应系统安装包：
 
 | 平台 | 文件名 | 安装与运行方式 |
 |---|---|---|
@@ -189,7 +189,7 @@
 
 - **QQ 交流群**：**`1054152586`**（自愿加入，欢迎反馈体验、排查通道问题或咨询专有核心引擎源码授权）
 - **应用内反馈**：`设置 → 反馈`（支持提交并接收作者回复）
-- **GitHub Issues**：[提交 Bug 或功能建议](https://github.com/xiaodianshiuwu/quark-drive-lite/issues)
+- **GitHub Issues**：[提交 Bug 或功能建议](https://github.com/xiaodianshiuwu/QuarkDriveLite/issues)
 
 ---
 
@@ -198,13 +198,13 @@
 环境要求：**Rust stable**、**Node.js ≥ 24** 及对应平台的 [Tauri 2 构建依赖](https://v2.tauri.app/start/prerequisites/)：
 
 ```sh
-git clone https://github.com/xiaodianshiuwu/quark-drive-lite.git
-cd quark-drive-lite
+git clone https://github.com/xiaodianshiuwu/QuarkDriveLite.git
+cd QuarkDriveLite
 npm ci --ignore-scripts
 npm start
 ```
 
-> ⚠️ **公开源码构建边界说明**：从本公开仓库直接编译**无需作者服务器或闭源源码**，可完整运行登录、外链浏览与转存、目录管理、在线预览、云工具、AI 实验室 / MCP、悬浮窗、队列持久化与全部公开自动化测试；专有高速与快传传输引擎不在本公开仓库内（默认使用 `crates/quark-transfer/src/engine_public.rs` 适配器）。日常使用请直接下载 [**GitHub Releases 官方预编译完整版**](https://github.com/xiaodianshiuwu/quark-drive-lite/releases/latest)。
+> ⚠️ **公开源码构建边界说明**：从本公开仓库直接编译**无需作者服务器或闭源源码**，可完整运行登录、外链浏览与转存、目录管理、在线预览、云工具、AI 实验室 / MCP、悬浮窗、队列持久化与全部公开自动化测试；专有高速与快传传输引擎不在本公开仓库内（默认使用 `crates/quark-transfer/src/engine_public.rs` 适配器）。日常使用请直接下载 [**GitHub Releases 官方预编译完整版**](https://github.com/xiaodianshiuwu/QuarkDriveLite/releases/latest)。
 
 <details>
 <summary>展开查看常用开发与验证命令</summary>

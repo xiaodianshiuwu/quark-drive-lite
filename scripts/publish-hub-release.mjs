@@ -43,7 +43,7 @@ const uploads = auditedPackages.filter((entry) => !entry.key.endsWith('-github')
 const github = Object.fromEntries(auditedPackages.filter((entry) => entry.key.endsWith('-github'))
   .map(({ key, filename, size, sha256 }) => [key, {
     filename, size, sha256,
-    url: `https://github.com/xiaodianshiuwu/quark-drive-lite/releases/download/v${version}/${filename}`,
+    url: `https://github.com/xiaodianshiuwu/QuarkDriveLite/releases/download/v${version}/${filename}`,
   }]));
 
 const release = {
