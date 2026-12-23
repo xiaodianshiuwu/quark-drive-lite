@@ -15,8 +15,13 @@ esac
 keep_stage=0
 trap 'if [ "$keep_stage" = 0 ]; then /bin/rm -rf -- "$stage"; fi' EXIT
 
-# The inherited runtime variables refer to the previous AppImage mount.
-unset APPIMAGE APPDIR ARGV0 OWD LD_LIBRARY_PATH GIO_EXTRA_MODULES GTK_PATH QDL_REPLACEMENT_STAGE
+# The inherited runtime variables refer to the previous AppImage mount or compat loader.
+unset APPIMAGE APPDIR ARGV0 OWD LD_LIBRARY_PATH GIO_EXTRA_MODULES GIO_MODULE_DIR \
+  GTK_PATH GTK_EXE_PREFIX GTK_DATA_PREFIX GTK_THEME GTK_IM_MODULE_FILE QDL_REPLACEMENT_STAGE \
+  WEBKIT_EXEC_PATH GSETTINGS_SCHEMA_DIR GDK_PIXBUF_MODULE_FILE QDL_COMPAT_LOADER \
+  WEBKIT_DISABLE_DMABUF_RENDERER WEBKIT_DISABLE_COMPOSITING_MODE \
+  WEBKIT_SKIA_ENABLE_CPU_RENDERING GDK_GL __EGL_VENDOR_LIBRARY_FILENAMES \
+  LIBGL_DRIVERS_PATH LIBGL_ALWAYS_SOFTWARE GALLIUM_DRIVER GCONV_PATH
 start_previous() {
   /usr/bin/printf '%s\n' restored > "$stage/result" &&
     /bin/mv -fT -- "$stage/result" "$status_file"

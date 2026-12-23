@@ -40,7 +40,7 @@ jobs:
           fuse=libfuse2
           if [ "${{ matrix.os }}" = ubuntu-24.04 ]; then fuse=libfuse2t64; fi
           DEBIAN_FRONTEND=noninteractive sudo -E apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=25 -o Acquire::https::Timeout=25 install -y --no-install-recommends libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev "$fuse" librsvg2-dev libayatana-appindicator3-dev \
-            xvfb dbus-x11 openbox xdotool wmctrl imagemagick desktop-file-utils fonts-noto-cjk thunar weston python3-gi ca-certificates glib-networking gsettings-desktop-schemas xdg-desktop-portal xdg-desktop-portal-gtk rpm
+            xvfb dbus-x11 openbox xdotool wmctrl imagemagick desktop-file-utils fonts-noto-cjk thunar weston python3-gi ca-certificates glib-networking gsettings-desktop-schemas xdg-desktop-portal xdg-desktop-portal-gtk rpm cpio libglib2.0-bin libgdk-pixbuf2.0-bin squashfs-tools python3 binutils bubblewrap xdg-dbus-proxy libegl-mesa0 libgl1-mesa-dri
       - run: npm ci --ignore-scripts
       - run: npm run check:js
       - run: cargo test --workspace --locked
@@ -173,9 +173,20 @@ jobs:
           appimage_asset="$PWD/linux-packages/QuarkDriveLite-$version-Linux-x64.AppImage"
           cp "${deb[0]}" "$deb_asset"
           cp "${rpm[0]}" "$rpm_asset"
-          cp "${appimage[0]}" "$appimage_asset"
+          if [ "${{ matrix.os }}" = ubuntu-22.04 ]; then
+            bash scripts/build-compat-appimage.sh "${appimage[0]}" "$appimage_asset"
+          else
+            cp "${appimage[0]}" "$appimage_asset"
+          fi
           chmod +x "$appimage_asset"
 
+          max_glibc=2.34
+          if [ "${{ matrix.os }}" = ubuntu-24.04 ]; then max_glibc=2.39; fi
+          node scripts/verify-linux-compat.mjs --mode deb --package "$deb_asset" --max-glibc "$max_glibc" --max-glibcxx none
+          node scripts/verify-linux-compat.mjs --mode rpm --package "$rpm_asset" --max-glibc "$max_glibc" --max-glibcxx none
+          if [ "${{ matrix.os }}" = ubuntu-22.04 ]; then
+            node scripts/verify-linux-compat.mjs --mode appimage --package "$appimage_asset"
+          fi
           test "$(dpkg-deb -f "$deb_asset" Architecture)" = amd64
           test "$(dpkg-deb -f "$deb_asset" Version)" = "$version"
           test "$(rpm -qp --qf '%{ARCH}' "$rpm_asset")" = x86_64
@@ -195,6 +206,10 @@ jobs:
           test ! -e "$desktop"
 
           dbus-run-session -- xvfb-run -a bash scripts/linux-package-smoke.sh "$appimage_asset" linux-qa/appimage.png
+          if [ "${{ matrix.os }}" = ubuntu-22.04 ]; then
+            bash scripts/linux-compat-container-test.sh appimage ubuntu:20.04 linux/amd64 "$appimage_asset" 0
+            bash scripts/linux-compat-container-test.sh appimage debian:10 linux/amd64 "$appimage_asset" 0
+          fi
           (cd linux-packages && sha256sum -- ./*.AppImage ./*.deb ./*.rpm > SHA256SUMS-Linux.txt)
       - name: Save Linux packages
         if: runner.os == 'Linux'
@@ -291,7 +306,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-22.04, ubuntu-22.04-arm]
+        include:
+          - { os: ubuntu-22.04, arch: x64, platform: linux/amd64, musl_target: x86_64-unknown-linux-musl }
+          - { os: ubuntu-22.04-arm, arch: arm64, platform: linux/arm64, musl_target: aarch64-unknown-linux-musl }
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
@@ -304,13 +321,34 @@ jobs:
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
         with:
           toolchain: '1.98.1'
-      - name: Build without desktop dependencies and verify Web RPC
-        shell: bash
+          targets: ${{ matrix.musl_target }}
+      - name: Install musl static build tools
         run: |
-          cargo build --locked -p quark-web
-          ldd target/debug/quark-web | tee web-runtime-dependencies.txt
-          if grep -Ei 'webkit|libgtk|libX11|libwayland' web-runtime-dependencies.txt; then exit 1; fi
-          export QDL_WEB_BIN="$PWD/target/debug/quark-web"
+          sudo apt-get update
+          DEBIAN_FRONTEND=noninteractive sudo -E apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=25 -o Acquire::https::Timeout=25 install -y --no-install-recommends musl-tools binutils file
+      - name: Build static musl quark-web and verify cross-distro compatibility
+        shell: bash
+        env:
+          ARCH: ${{ matrix.arch }}
+          PLATFORM: ${{ matrix.platform }}
+          MUSL_TARGET: ${{ matrix.musl_target }}
+          RUSTFLAGS: '-C target-feature=+crt-static'
+        run: |
+          cc_var="CC_${MUSL_TARGET//-/_}"
+          export "$cc_var=musl-gcc"
+          node scripts/tauri.js build-web --target "$MUSL_TARGET"
+          target_dir=$(node -p "require('./scripts/build-env').target")
+          bin="$target_dir/$MUSL_TARGET/release/quark-web"
+          work=$(mktemp -d)
+          install -m 755 "$bin" "$work/quark-web"
+          tar -C "$work" -czf "$work/quark-web.tar.gz" quark-web
+          node scripts/verify-linux-compat.mjs --mode web --arch "$ARCH" --archive "$work/quark-web.tar.gz"
+          export QDL_WEB_BIN="$work/quark-web"
           QDL_WEB_BROWSER="$(command -v google-chrome || true)"
           export QDL_WEB_BROWSER
-          node --test test/web-headless.test.js
+          node --test test/web-headless.test.js test/web-compat-regression.test.js
+          QDL_EXPECT_PROPRIETARY=0 bash scripts/linux-compat-container-test.sh web alpine:3.20 "$PLATFORM" "$work/quark-web.tar.gz" 0
+          QDL_EXPECT_PROPRIETARY=0 bash scripts/linux-compat-container-test.sh web ubuntu:20.04 "$PLATFORM" "$work/quark-web.tar.gz" 0
+          if [ "$ARCH" = x64 ]; then
+            QDL_EXPECT_PROPRIETARY=0 bash scripts/linux-compat-container-test.sh web debian:10 "$PLATFORM" "$work/quark-web.tar.gz" 0
+          fi

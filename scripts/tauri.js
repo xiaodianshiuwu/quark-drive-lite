@@ -61,6 +61,7 @@ child.on('exit', (code, signal) => {
     const binaryPath = path.join(releaseTarget, (web ? 'quark-web' : 'quark-drive-lite-tauri') + suffix);
     const binary = fs.readFileSync(binaryPath);
     for (const [dir, replacement] of remap) {
+      if (dir === replacement) continue;
       const variants = new Set([dir, dir.split(path.sep).join('/')]);
       if ([...variants].some(value => (
         binary.includes(Buffer.from(value)) || binary.includes(Buffer.from(value, 'utf16le'))
@@ -82,10 +83,24 @@ child.on('exit', (code, signal) => {
       }
     } else if (targetPlatform === 'linux') {
       const sections = spawnSync('readelf', ['-SW', binaryPath], { encoding: 'utf8' });
-      const exports = spawnSync('readelf', ['--dyn-syms', '--wide', binaryPath], { encoding: 'utf8' });
-      if (sections.status !== 0 || exports.status !== 0 || /\.(?:debug_\w+|zdebug_\w+|symtab)\s/.test(sections.stdout)
-          || /engine_private|quark_transfer.*engine/.test(exports.stdout)) {
-        throw new Error('Linux release retains debug sections, local symbols, or private exports.');
+      if (sections.status !== 0 || /\.(?:debug_\w+|zdebug_\w+|symtab)\s/.test(sections.stdout)) {
+        throw new Error('Linux release retains debug sections or local symbols.');
+      }
+      const isMusl = Boolean(triple?.endsWith('-linux-musl'));
+      if (isMusl) {
+        const headers = spawnSync('readelf', ['-lW', binaryPath], { encoding: 'utf8' });
+        const dynamic = spawnSync('readelf', ['-dW', binaryPath], { encoding: 'utf8' });
+        if (headers.status !== 0 || dynamic.status !== 0
+            || /\bINTERP\b/.test(headers.stdout)
+            || /\(NEEDED\)/.test(dynamic.stdout)) {
+          throw new Error('Static musl Linux release must not contain PT_INTERP or DT_NEEDED entries.');
+        }
+      }
+      if (sections.stdout.includes('.dynsym')) {
+        const exports = spawnSync('readelf', ['--dyn-syms', '--wide', binaryPath], { encoding: 'utf8' });
+        if (exports.status !== 0 || /engine_private|quark_transfer.*engine/.test(exports.stdout)) {
+          throw new Error('Linux release retains private exports.');
+        }
       }
     } else if (targetPlatform === 'win32') {
       const header = binary.readUInt32LE(0x3c);

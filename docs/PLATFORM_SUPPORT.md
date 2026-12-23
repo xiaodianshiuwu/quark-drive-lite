@@ -20,14 +20,52 @@ M1、M2、M3、M4、M5、M6 等 Apple Silicon Mac 使用同一个 arm64 安装�
 
 文件选择器、确认框、启动提示和原生菜单按系统的首选显示语言。系统提供的按钮、侧栏与文件管理器使用所在系统的翻译。应用自己写的原生提示和标题提供简体中文、繁体中文、英语、日语、韩语、法语、德语和西班牙语，按系统语言顺序选用已有译文，最后回退到英语。第三方网页和文件管理器自身的语言设置由其运行环境决定。
 
-## Linux 安装包
+## Linux 安装包与最低运行库要求
 
-- 在 x86_64 桌面上运行。DEB 由 APT 安装，RPM 由 DNF 安装，系统需提供 GTK 3 和 WebKitGTK 4.1。Ubuntu 22.04 是构建基线，兼容性工作流同时覆盖 Ubuntu 22.04 与 24.04。已安装首批 v1.0.0 DEB 的用户可运行 `sudo apt install --reinstall ./QuarkDriveLite-1.0.0-Linux-x64.deb` 覆盖安装。
-- Fedora / RHEL 系可运行 `sudo dnf install ./QuarkDriveLite-<version>-Linux-x64.rpm` 安装，RPM 依赖 `gtk3` 与 `webkit2gtk4.1`（由 DNF 自动解析）。
-- AppImage 运行时需要兼容的 Linux 桌面和 FUSE 2。没有 FUSE 时可运行 `./QuarkDriveLite-1.0.0-Linux-x64.AppImage --appimage-extract-and-run`。
-- 设置显示发行版和实际图形后端。原生 Wayland 与 X11 都由 GTK 自动选择。需要排查图形问题时可使用 `--linux-software-rendering` 关闭 WebKit 的合成模式。具备 X11 或 XWayland 会话时可使用 `--linux-x11`，两个参数也可同时使用。
-- 文件、目录选择和确认均使用 GTK 原生对话框。桌面可使用 XDG 门户。支持 `org.freedesktop.FileManager1` 的文件管理器会选中文件，其他桌面会打开相应目录。
-- 构建与验收命令见[兼容性工作流](../.github/workflows/p0-compatibility.yml)。Windows、macOS 与 Linux 分别使用原生构建环境。
+所有 Linux 正式发行包均由 `scripts/verify-linux-compat.mjs` 在发布前执行阻断式 ABI/符号/闭环审计，并在容器矩阵中以非 root 用户、中文空格路径实测启动；任何产物未达声明基线将阻止发布。
+
+| 发行包 | 目标架构 | 最低内核 / 运行库要求 | 依赖说明与适用系统 |
+|---|---|---|---|
+| `QuarkDriveLite-<ver>-Linux-x64-Web.tar.gz` | `x86_64` | Linux 内核 ≥ 3.15（支持 `renameat2`）；**零 glibc / libstdc++ / GTK 依赖** | `musl` 全静态链接（`PT_INTERP: none`、`DT_NEEDED: 0`），内嵌 `webpki-roots` + 系统 `native-roots` 双 TLS 根证书；兼容 Alpine、麒麟、UOS、Ubuntu、Debian、Rocky/Alma、Fedora |
+| `QuarkDriveLite-<ver>-Linux-arm64-Web.tar.gz` | `aarch64` | Linux 内核 ≥ 3.15（支持 `renameat2`）；**零 glibc / libstdc++ / GTK 依赖** | `musl` 全静态链接（`PT_INTERP: none`、`DT_NEEDED: 0`），内嵌 `webpki-roots` + 系统 `native-roots` 双 TLS 根证书；兼容树莓派、ARM 服务器、Alpine 及国产 ARM64 Linux |
+| `QuarkDriveLite-<ver>-Linux-x64.AppImage` | `x86_64` | Linux 内核 ≥ 3.2；**`glibc ≥ 2.28`**（无需系统 `libwebkit2gtk-4.1` 或 `GLIBCXX_3.4.30`） | **通用双模式智能加载器**（约 123.8 MiB）：现代系统（`glibc ≥ 2.35`、`GLIBCXX_3.4.30` 且具备 `libwayland-client.so.0`）走原生 GPU 加速；旧系统自动切换内置隔离兼容运行时（Ubuntu 22.04 `libc`/`libstdc++`、Mesa `llvmpipe`/`swrast` 软件渲染、并保留 `bwrap` WebKitGTK 沙箱），覆盖 **银河麒麟 V10 SP1、统信 UOS 20、Ubuntu 20.04、Debian 10/11、Rocky/Alma 8–9** |
+| `QuarkDriveLite-<ver>-Linux-x64.deb` | `x86_64` | **`glibc ≥ 2.34`**；`libwebkit2gtk-4.1-0`、`libgtk-3-0` | 仅声明真实 ABI 依赖（无 `GLIBCXX` 依赖）；适用于 Ubuntu 22.04+、Debian 12/13。旧系统（Ubuntu 20.04 / Debian 10–11 / 麒麟 V10 SP1 / UOS 20）请使用通用 AppImage 或静态 musl Web |
+| `QuarkDriveLite-<ver>-Linux-x64.rpm` | `x86_64` | **`glibc ≥ 2.34`**；`webkit2gtk4.1`、`gtk3` | 仅声明真实 ABI 依赖（无 `GLIBCXX` 依赖）；适用于 Fedora 36+/41。**Rocky Linux / AlmaLinux / RHEL 8–9 官方及 CRB+EPEL 均未提供 `webkit2gtk4.1`（仅有 4.0），请改用通用 AppImage 或静态 musl Web** |
+
+### 常用安装与排障参数
+
+- DEB：`sudo apt install ./QuarkDriveLite-<ver>-Linux-x64.deb`（旧版覆盖可加 `--reinstall`）。
+- RPM：`sudo dnf install ./QuarkDriveLite-<ver>-Linux-x64.rpm`。
+- AppImage：`chmod +x ./QuarkDriveLite-<ver>-Linux-x64.AppImage` 后直接运行；缺少 FUSE 2 时可追加 `--appimage-extract-and-run`；需要强制启用内置隔离兼容运行时排查显卡/渲染问题时可设置 `QDL_FORCE_COMPAT_LOADER=1`。
+- AppImage 启动外部浏览器、文件管理器、`notify-send` 或更新脚本时会自动剥离所有 `APPDIR` / `LD_LIBRARY_PATH` / `GTK_*` / `GIO_*` / `MESA` / `WEBKIT_*` 兼容环境变量，避免污染宿主进程。
+- 原生 Wayland 与 X11 由 GTK 自动选择；如遇特殊驱动问题可使用 `--linux-software-rendering` 或 `--linux-x11` 参数。
+- 文件、目录选择和确认均使用 GTK 原生对话框，桌面可使用 XDG 门户；支持 `org.freedesktop.FileManager1` 的文件管理器会选中文件，其他桌面会打开所在目录。
+- 构建与阻断式验收命令见[兼容性工作流](../.github/workflows/p0-compatibility.yml)与[正式发布工作流](../.github/workflows/release.yml)（均基于仍受维护的 `ubuntu-22.04` / `ubuntu-22.04-arm` 构建器，不使用已退役的 `ubuntu-20.04` 托管运行器）。
+
+### 兼容性测试矩阵
+
+以下矩阵严格区分**容器实测通过**、**同基线 ABI 模拟验证**与**待真实物理机复核**，未经真实物理机验证的平台不标记为物理机完全兼容：
+
+| 平台 / 发行版（基线） | 验证类别 | Web x64 (musl) | Web ARM64 (musl) | AppImage x64 (双模式) | DEB x64 | RPM x64 | 备注 |
+|---|---|---|---|---|---|---|---|
+| Ubuntu 20.04 (`glibc 2.31`) | 容器实测 | 通过 | 通过 | 通过（兼容模式） | 不适用（缺 `webkit2gtk-4.1`） | — | 非 root + 中文空格路径 |
+| Ubuntu 22.04 (`glibc 2.35`) | 容器实测 | 通过 | — | 通过（原生 + `force_compat=1`） | 通过 | — | Chrome E2E 2/2 通过 |
+| Ubuntu 24.04 (`glibc 2.39`) | 容器实测 | 通过 | — | 通过（原生模式） | 通过 | — | 构建与启动回归 |
+| Debian 10 (`glibc 2.28`) | 容器实测 | 通过 | — | 通过（兼容模式） | 不适用（缺 `webkit2gtk-4.1`） | — | 最低 glibc 2.28 基线 |
+| Debian 11 (`glibc 2.31`) | 容器实测 | 通过 | 通过 | 通过（兼容模式） | 不适用（缺 `webkit2gtk-4.1`） | — | 非 root + 中文空格路径 |
+| Debian 12 (`glibc 2.36`) | 容器实测 | 通过 | 通过 | — | 通过 | — | 非 root + 中文空格路径 |
+| Debian 13 trixie (`glibc 2.41`) | 容器实测 | 通过 | — | — | 通过 | — | 前向兼容验证 |
+| Rocky Linux 8 (`glibc 2.28`) | 容器实测 | 通过 | — | 通过（兼容模式） | — | 不适用（无 `webkit2gtk4.1`） | 建议 AppImage / Web |
+| Rocky Linux 9 (`glibc 2.34`) | 容器实测 | 通过 | 通过 | 通过（兼容模式） | — | 不适用（CRB+EPEL 仅 4.0） | 建议 AppImage / Web |
+| AlmaLinux 9 (`glibc 2.34`) | 容器实测 | 通过 | — | 通过（兼容模式） | — | 不适用（无 `webkit2gtk4.1`） | 建议 AppImage / Web |
+| Fedora 41 (`glibc 2.40`) | 容器实测 | 通过 | — | 通过 | — | 通过 | DNF 安装/启动/卸载 |
+| Alpine 3.20 (`musl`) | 容器实测 | 通过（裸 TLS） | 通过（裸 TLS） | — | — | — | 删除系统 CA 后验证 `webpki-roots` |
+| 银河麒麟 V10 SP1 2503（海光 C86-3G、`glibc 2.31`） | 同基线 ABI 模拟 / 待真实物理机复核 | 模拟通过 / **待真机** | — | 模拟通过（基于 `ubuntu:20.04` / `debian:11`）/ **待真机** | 不适用（缺 `libwebkit2gtk-4.1-0`） | — | 推荐使用通用 AppImage 或静态 Web |
+| 统信 UOS 20（`glibc 2.28`） | 同基线 ABI 模拟 / 待真实物理机复核 | 模拟通过 / **待真机** | 模拟通过（ARM64 基线）/ **待真机** | 模拟通过（基于 `debian:10` / `rockylinux:8`）/ **待真机** | 不适用（缺 `libwebkit2gtk-4.1-0`） | — | 推荐使用通用 AppImage 或静态 Web |
+
+### Flatpak 隔离运行时评估
+
+仓库已在 [`packaging/flatpak/cn.quarkdrive.lite.tauri.yml`](../packaging/flatpak/cn.quarkdrive.lite.tauri.yml) 保留 Flatpak 参考清单（基于 `org.gnome.Platform//47`），仅作隔离运行时评估参考，**暂不纳入正式发布流水线**：其桌面沙箱隔离最彻底，但要求目标机预装 Flatpak 并可访问 Flathub 或大容量离线 `.flatpak` 镜像（在政企离线麒麟/UOS 环境常见不可用），且无法复用现有 AppImage 原位 Ed25519 自更新链路。因此当前以**通用双模式 AppImage** 作为便携桌面主方案，以**全静态 `musl` Web 版**作为零桌面依赖回退方案。
 
 ## Linux 真实账号验收
 
@@ -60,11 +98,13 @@ macOS 构建默认只生成 `.app`，脚本验证完整 bundle 的本地签名�
 Windows x64安装版、免安装版和可复现命令见 [Windows构建交付（2026-10-20）](WINDOWS_BUILD_2026-10-20.md)。交叉编译和解包校验不等于Windows真机验收。
 
 
-## 一键更新
+## 一键更新与兼容性防回退
 
 - macOS（Apple Silicon、Intel）在可写的 `.app` 原位更新。若仍从 DMG 打开，首次将应用复制到「应用程序」后再使用。
 - Windows 安装版使用 NSIS，保留 Windows 要求的授权提示。便携版替换原位置的 EXE，新版启动失败时尝试换回旧 EXE。
-- Linux AppImage 在当前可写文件的位置替换，通过带签名清单的 GitHub Release 链接下载。旧客户端首次安装支持此链路的版本后即可使用。DEB 通过 PackageKit 安装并在成功后重启，无 PackageKit 时使用系统的文件关联安装入口。RPM 通过 DNF 手动安装和升级，目前不参与应用内一键更新。
+- Linux AppImage 在当前可写文件的位置替换，通过带 Ed25519 签名与 SHA-256 校验的 GitHub Release 清单下载。`linux_appimage_update.sh` 在拉起新版前会剥离全部 AppImage 与兼容运行时环境变量，并在新版启动失败时自动回滚至旧版。
+- Linux DEB 与 RPM 通过 PackageKit 安装并在成功后重启，无 PackageKit 时回退至系统安装入口，依赖解析始终遵循真实 ABI 声明（不强行覆盖系统 glibc/libstdc++）。
+- **兼容版防错误替换保障**：正式发布流水线对每个版本的 `AppImage`、`DEB`、`RPM` 与 `Web` 均执行阻断式 `scripts/verify-linux-compat.mjs` 与旧版容器启动回归；未携带隔离兼容运行时或超出符号版本基线的产物无法发布到更新通道，确保后续自动更新不会把兼容版 AppImage 替换为仅支持新系统的产物。
 
 
 ## 无桌面 Linux

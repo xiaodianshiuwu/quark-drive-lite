@@ -1,0 +1,54 @@
+# Reference Flatpak Manifest (Evaluation Artifact — NOT published in release.yml)
+#
+# Purpose:
+#   Documents a clean isolated-runtime Flatpak packaging option for legacy Linux
+#   desktops (e.g., Kylin V10 SP1, UOS 20, Ubuntu 20.04, Debian 10/11, Rocky/Alma 8–9)
+#   where system libwebkit2gtk-4.1 is unavailable.
+#
+# Tradeoffs vs Universal Smart-Loader AppImage (primary Linux portable release):
+#   + Cleanest desktop sandboxing and Mesa/GPU runtime isolation via org.gnome.Platform.
+#   - Requires end users to have Flatpak installed and access to Flathub (or a large
+#     offline .flatpak bundle / OSTree repo mirror), which is frequently unavailable
+#     on airgapped or enterprise Kylin/UOS desktops.
+#   - Does not support existing AppImage in-place Ed25519 self-update flow; updates
+#     must go through a Flatpak repository.
+#
+# Note: Build requires offline vendored Cargo/npm sources (flatpak-builder forbids
+# network during build) plus authorized proprietary engine staging if building an
+# official package. Public source builds compile the AGPL-3.0-only public stub.
+
+id: cn.quarkdrive.lite.tauri
+runtime: org.gnome.Platform
+runtime-version: '47'
+sdk: org.gnome.Sdk
+sdk-extensions:
+  - org.freedesktop.Sdk.Extension.rust-stable
+  - org.freedesktop.Sdk.Extension.node20
+command: quark-drive-lite-tauri
+
+finish-args:
+  - --share=network
+  - --share=ipc
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --device=dri
+  - --talk-name=org.freedesktop.Notifications
+  - --talk-name=org.freedesktop.FileManager1
+  - --filesystem=xdg-download
+  - --filesystem=xdg-documents
+
+modules:
+  - name: quark-drive-lite
+    buildsystem: simple
+    build-options:
+      append-path: /usr/lib/sdk/rust-stable/bin:/usr/lib/sdk/node20/bin
+      env:
+        CARGO_HOME: /run/build/quark-drive-lite/cargo
+    build-commands:
+      # Replace with vendored offline cargo/npm steps when generating a Flathub/OSTree bundle.
+      - cargo build --release --offline --locked -p quark-drive-lite-tauri
+      - install -Dm755 target/release/quark-drive-lite-tauri /app/bin/quark-drive-lite-tauri
+      - install -Dm644 src-tauri/icons/128x128.png /app/share/icons/hicolor/128x128/apps/cn.quarkdrive.lite.tauri.png
+    sources:
+      - type: dir
+        path: ../..

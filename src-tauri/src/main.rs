@@ -644,7 +644,12 @@ async fn qk_call_inner(
                 result
             }
             "hub.openReleasePage" => {
-                open::that(quark_core::hub::GITHUB_RELEASES_URL).map_err(|e| file_action_error(native_text("browser"), &e))?;
+                #[cfg(target_os = "linux")]
+                open_with_clean_env(quark_core::hub::GITHUB_RELEASES_URL)
+                    .map_err(|e| file_action_error(native_text("browser"), &e))?;
+                #[cfg(not(target_os = "linux"))]
+                open::that(quark_core::hub::GITHUB_RELEASES_URL)
+                    .map_err(|e| file_action_error(native_text("browser"), &e))?;
                 Ok(json!({ "ok": true, "url": quark_core::hub::GITHUB_RELEASES_URL }))
             }
             "hub.openExternalUrl" => {
@@ -654,7 +659,12 @@ async fn qk_call_inner(
                 if parsed.scheme() != "https" || !parsed.username().is_empty() || parsed.password().is_some() {
                     return Err(Error::new("FORBIDDEN", "安全策略仅允许打开 HTTPS 外部链接"));
                 }
-                open::that(parsed.as_str()).map_err(|e| file_action_error(native_text("browser"), &e))?;
+                #[cfg(target_os = "linux")]
+                open_with_clean_env(parsed.as_str())
+                    .map_err(|e| file_action_error(native_text("browser"), &e))?;
+                #[cfg(not(target_os = "linux"))]
+                open::that(parsed.as_str())
+                    .map_err(|e| file_action_error(native_text("browser"), &e))?;
                 Ok(json!({ "ok": true }))
             }
             "hub.runtimeStatus" => Ok(state.hub.runtime_status(ver)),
@@ -1233,6 +1243,60 @@ fn is_readonly_mount(path: &std::path::Path) -> bool {
 }
 
 #[cfg(target_os = "linux")]
+const LINUX_COMPAT_ENV_VARS: &[&str] = &[
+    "APPIMAGE",
+    "APPDIR",
+    "ARGV0",
+    "OWD",
+    "LD_LIBRARY_PATH",
+    "GIO_EXTRA_MODULES",
+    "GIO_MODULE_DIR",
+    "GTK_PATH",
+    "GTK_EXE_PREFIX",
+    "GTK_DATA_PREFIX",
+    "GTK_THEME",
+    "GTK_IM_MODULE_FILE",
+    "WEBKIT_EXEC_PATH",
+    "GSETTINGS_SCHEMA_DIR",
+    "GDK_PIXBUF_MODULE_FILE",
+    "QDL_COMPAT_LOADER",
+    "WEBKIT_DISABLE_DMABUF_RENDERER",
+    "WEBKIT_DISABLE_COMPOSITING_MODE",
+    "WEBKIT_SKIA_ENABLE_CPU_RENDERING",
+    "GDK_GL",
+    "__EGL_VENDOR_LIBRARY_FILENAMES",
+    "LIBGL_DRIVERS_PATH",
+    "LIBGL_ALWAYS_SOFTWARE",
+    "GALLIUM_DRIVER",
+    "GCONV_PATH",
+];
+
+#[cfg(target_os = "linux")]
+fn strip_linux_compat_env(cmd: &mut std::process::Command) {
+    for key in LINUX_COMPAT_ENV_VARS {
+        cmd.env_remove(key);
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn open_with_clean_env(target: impl AsRef<std::ffi::OsStr>) -> std::io::Result<()> {
+    let mut last_err = None;
+    for mut cmd in open::commands(target.as_ref()) {
+        strip_linux_compat_env(&mut cmd);
+        match cmd.status() {
+            Ok(status) if status.success() => return Ok(()),
+            Ok(status) => {
+                last_err = Some(std::io::Error::other(format!(
+                    "open command exited with status {status}"
+                )));
+            }
+            Err(err) => last_err = Some(err),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| std::io::Error::other("no opener command available")))
+}
+
+#[cfg(target_os = "linux")]
 fn linux_relaunch_flags() -> (bool, Vec<String>) {
     let mut extract_and_run = std::env::var_os("APPIMAGE_EXTRACT_AND_RUN")
         .is_some_and(|v| v == "1")
@@ -1447,9 +1511,9 @@ async fn install_verified_update(
                         .arg(&target)
                         .arg(state.core.profile_dir().join("update-result.txt"))
                         .args(&extra_flags)
-                        .env_remove("LD_LIBRARY_PATH")
                         .current_dir(parent)
                         .process_group(0);
+                    strip_linux_compat_env(&mut cmd);
                     if extract_and_run {
                         cmd.env("APPIMAGE_EXTRACT_AND_RUN", "1");
                     }
@@ -1794,9 +1858,15 @@ async fn open_local(path: PathBuf, reveal: bool) -> Result<Value> {
                 } else {
                     path.parent().unwrap_or(&path)
                 };
+                #[cfg(target_os = "linux")]
+                return open_with_clean_env(folder).map_err(|e| file_action_error(action, &e));
+                #[cfg(not(target_os = "linux"))]
                 return open::that(folder).map_err(|e| file_action_error(action, &e));
             }
         }
+        #[cfg(target_os = "linux")]
+        return open_with_clean_env(&path).map_err(|e| file_action_error(action, &e));
+        #[cfg(not(target_os = "linux"))]
         open::that(path).map_err(|e| file_action_error(action, &e))
     })
     .await
@@ -1939,7 +2009,9 @@ fn show_startup_notice(title: &str, message: &str, is_error: bool) {
     #[cfg(target_os = "linux")]
     {
         let _ = is_error;
-        let _ = std::process::Command::new("notify-send")
+        let mut cmd = std::process::Command::new("notify-send");
+        strip_linux_compat_env(&mut cmd);
+        let _ = cmd
             .args(["--app-name", "Quark Drive Lite"])
             .arg(title)
             .arg(message)

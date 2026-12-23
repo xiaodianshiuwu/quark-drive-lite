@@ -332,7 +332,7 @@ jobs:
       - name: Install Linux native dependencies
         run: |
           sudo apt-get update
-          DEBIAN_FRONTEND=noninteractive sudo -E apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=25 -o Acquire::https::Timeout=25 install -y --no-install-recommends libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev libfuse2 librsvg2-dev libayatana-appindicator3-dev xvfb dbus-x11 openbox xdotool wmctrl imagemagick desktop-file-utils fonts-noto-cjk rpm
+          DEBIAN_FRONTEND=noninteractive sudo -E apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=25 -o Acquire::https::Timeout=25 install -y --no-install-recommends libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev libfuse2 librsvg2-dev libayatana-appindicator3-dev xvfb dbus-x11 openbox xdotool wmctrl imagemagick desktop-file-utils fonts-noto-cjk rpm cpio glib-networking libglib2.0-bin libgdk-pixbuf2.0-bin squashfs-tools python3 binutils bubblewrap xdg-dbus-proxy libegl-mesa0 libgl1-mesa-dri
       - run: npm ci --ignore-scripts
       - name: Verify required official release inputs
         env:
@@ -381,9 +381,9 @@ jobs:
           test "${#appimage[@]}" -eq 1
           cp "${deb[0]}" "dist-release/QuarkDriveLite-$version-Linux-x64.deb"
           cp "${rpm[0]}" "dist-release/QuarkDriveLite-$version-Linux-x64.rpm"
-          cp "${appimage[0]}" "dist-release/QuarkDriveLite-$version-Linux-x64.AppImage"
+          bash scripts/build-compat-appimage.sh "${appimage[0]}" "dist-release/QuarkDriveLite-$version-Linux-x64.AppImage"
           chmod +x "dist-release/QuarkDriveLite-$version-Linux-x64.AppImage"
-      - name: Verify official DEB install, RPM metadata and AppImage startup
+      - name: Verify ELF ABI, symbol versions, recursive closure and Linux container matrix
         env:
           APPIMAGE_EXTRACT_AND_RUN: '1'
         run: |
@@ -391,6 +391,9 @@ jobs:
           deb="$PWD/dist-release/QuarkDriveLite-$version-Linux-x64.deb"
           rpm="$PWD/dist-release/QuarkDriveLite-$version-Linux-x64.rpm"
           image="$PWD/dist-release/QuarkDriveLite-$version-Linux-x64.AppImage"
+          node scripts/verify-linux-compat.mjs --mode deb --package "$deb" --max-glibc 2.34 --max-glibcxx none
+          node scripts/verify-linux-compat.mjs --mode rpm --package "$rpm" --max-glibc 2.34 --max-glibcxx none
+          node scripts/verify-linux-compat.mjs --mode appimage --package "$image"
           test "$(dpkg-deb -f "$deb" Architecture)" = amd64
           test "$(dpkg-deb -f "$deb" Version)" = "$version"
           package=$(dpkg-deb -f "$deb" Package)
@@ -411,6 +414,12 @@ jobs:
           rpm -qlp "$rpm" | grep -qx '/usr/bin/quark-drive-lite-tauri'
           rpm -qlp "$rpm" | grep -qE '/usr/share/applications/.*[.]desktop$'
           env "${smoke_env[@]}" dbus-run-session -- xvfb-run -a bash scripts/linux-package-smoke.sh "$image" "$RUNNER_TEMP/official-appimage.png"
+          bash scripts/linux-compat-container-test.sh appimage ubuntu:20.04 linux/amd64 "$image" 0
+          bash scripts/linux-compat-container-test.sh appimage debian:11 linux/amd64 "$image" 0
+          bash scripts/linux-compat-container-test.sh appimage debian:10 linux/amd64 "$image" 0
+          bash scripts/linux-compat-container-test.sh appimage rockylinux:9 linux/amd64 "$image" 0
+          bash scripts/linux-compat-container-test.sh deb debian:12 linux/amd64 "$deb"
+          bash scripts/linux-compat-container-test.sh rpm fedora:41 linux/amd64 "$rpm"
       - name: Scrub private source tree from runner workspace
         if: always()
         run: |
@@ -575,8 +584,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { os: ubuntu-22.04, arch: x64 }
-          - { os: ubuntu-22.04-arm, arch: arm64 }
+          - { os: ubuntu-22.04, arch: x64, musl_target: x86_64-unknown-linux-musl }
+          - { os: ubuntu-22.04-arm, arch: arm64, musl_target: aarch64-unknown-linux-musl }
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
@@ -589,6 +598,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
         with:
           toolchain: '1.98.1'
+          targets: ${{ matrix.musl_target }}
+      - name: Install musl static build tools
+        run: |
+          sudo apt-get update
+          DEBIAN_FRONTEND=noninteractive sudo -E apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=25 -o Acquire::https::Timeout=25 install -y --no-install-recommends musl-tools binutils file
       - name: Verify required official release inputs
         env:
           ENGINE_REPO: ${{ secrets.QDL_PRIVATE_ENGINE_REPO }}
@@ -612,26 +626,25 @@ jobs:
           OVERLAY_B64: ${{ secrets.QDL_PRIVATE_OVERLAY_B64 }}
           BUILD_RECEIPT: dist-release/build-inputs-web-${{ matrix.arch }}.sha256
         run: node scripts/stage-official-engine.mjs
-      - name: Build and test the headless release archive
+      - name: Build and verify static musl headless release archive
         env:
           CARGO_TARGET_DIR: ${{ github.workspace }}/target
           QDL_REQUIRE_PROPRIETARY_ENGINE: '1'
           ARCH: ${{ matrix.arch }}
+          MUSL_TARGET: ${{ matrix.musl_target }}
+          RUSTFLAGS: '-C target-feature=+crt-static'
         run: |
-          node scripts/tauri.js build-web --features proprietary-engine
+          cc_var="CC_${MUSL_TARGET//-/_}"
+          export "$cc_var=musl-gcc"
+          node scripts/tauri.js build-web --target "$MUSL_TARGET" --features proprietary-engine
           version=$(node -p "require('./package.json').version")
-          asset="dist-release/QuarkDriveLite-$version-Linux-$ARCH-Web.tar.gz"
+          asset="$PWD/dist-release/QuarkDriveLite-$version-Linux-$ARCH-Web.tar.gz"
           work=$(mktemp -d)
-          install -m 755 target/release/quark-web "$work/quark-web"
-          case "$ARCH" in
-            x64) readelf -h "$work/quark-web" | grep -q 'Advanced Micro Devices X86-64' ;;
-            arm64) readelf -h "$work/quark-web" | grep -q 'AArch64' ;;
-          esac
-          ldd "$work/quark-web" | tee "$work/ldd.txt"
-          if grep -Ei 'webkit|libgtk|libX11|libwayland' "$work/ldd.txt"; then exit 1; fi
+          install -m 755 "target/$MUSL_TARGET/release/quark-web" "$work/quark-web"
           printf '%s\n' './quark-web' 'http://127.0.0.1:8787/' \
-            'See docs/PLATFORM_SUPPORT.md for SSH forwarding and Web access.' > "$work/README.txt"
+            'Static musl binary (zero glibc/GTK dependency). See docs/PLATFORM_SUPPORT.md.' > "$work/README.txt"
           tar -C "$work" -czf "$asset" quark-web README.txt
+          node scripts/verify-linux-compat.mjs --mode web --arch "$ARCH" --archive "$asset"
           unpacked=$(mktemp -d)
           tar -xzf "$asset" -C "$unpacked"
           if [ "$ARCH" = x64 ]; then
@@ -640,11 +653,21 @@ jobs:
             env HTTP_PROXY="$QDL_SMOKE_PROXY" HTTPS_PROXY="$QDL_SMOKE_PROXY" \
               ALL_PROXY="$QDL_SMOKE_PROXY" NO_PROXY="$QDL_SMOKE_NO_PROXY" \
               QDL_WEB_BIN="$unpacked/quark-web" QDL_WEB_BROWSER="$web_browser" QDL_WEB_REQUIRE_BROWSER=1 \
-              node --test test/web-headless.test.js
+              node --test test/web-headless.test.js test/web-compat-regression.test.js
+            bash scripts/linux-compat-container-test.sh web alpine:3.20 linux/amd64 "$asset" 1
+            bash scripts/linux-compat-container-test.sh web debian:10 linux/amd64 "$asset" 0
+            bash scripts/linux-compat-container-test.sh web debian:11 linux/amd64 "$asset" 0
+            bash scripts/linux-compat-container-test.sh web ubuntu:20.04 linux/amd64 "$asset" 0
+            bash scripts/linux-compat-container-test.sh web rockylinux:8 linux/amd64 "$asset" 0
+            bash scripts/linux-compat-container-test.sh web rockylinux:9 linux/amd64 "$asset" 0
           else
             env HTTP_PROXY="$QDL_SMOKE_PROXY" HTTPS_PROXY="$QDL_SMOKE_PROXY" \
               ALL_PROXY="$QDL_SMOKE_PROXY" NO_PROXY="$QDL_SMOKE_NO_PROXY" \
-              QDL_WEB_BIN="$unpacked/quark-web" node --test test/web-headless.test.js
+              QDL_WEB_BIN="$unpacked/quark-web" \
+              node --test test/web-headless.test.js test/web-compat-regression.test.js
+            bash scripts/linux-compat-container-test.sh web alpine:3.20 linux/arm64 "$asset" 1
+            bash scripts/linux-compat-container-test.sh web debian:11 linux/arm64 "$asset" 0
+            bash scripts/linux-compat-container-test.sh web ubuntu:20.04 linux/arm64 "$asset" 0
           fi
       - name: Scrub private source tree from runner workspace
         if: always()
@@ -735,11 +758,11 @@ jobs:
             ['macOS Apple Silicon (arm64)', `QuarkDriveLite-${ver}-macOS-arm64.dmg`, '磁盘镜像安装版，拖入「应用程序」即可使用'],
             ['macOS Apple Silicon (arm64)', `QuarkDriveLite-${ver}-macOS-arm64.zip`, '压缩包版，解压即用，支持应用内原位升级'],
             ['macOS Intel (x64)', `QuarkDriveLite-${ver}-macOS-x64.zip`, 'Intel 芯片 Mac 压缩包版，解压后拖入「应用程序」'],
-            ['Linux x64 (Debian / Ubuntu)', `QuarkDriveLite-${ver}-Linux-x64.deb`, '`sudo apt install ./QuarkDriveLite-' + ver + '-Linux-x64.deb`'],
-            ['Linux x64 (Fedora / RHEL)', `QuarkDriveLite-${ver}-Linux-x64.rpm`, '`sudo dnf install ./QuarkDriveLite-' + ver + '-Linux-x64.rpm`'],
-            ['Linux x64 (通用便携版)', `QuarkDriveLite-${ver}-Linux-x64.AppImage`, '`chmod +x` 赋权后直接运行，支持应用内原位替换升级'],
-            ['Linux x64 (无桌面 Web)', `QuarkDriveLite-${ver}-Linux-x64-Web.tar.gz`, '解压后运行 `./quark-web`'],
-            ['Linux ARM64 (无桌面 Web)', `QuarkDriveLite-${ver}-Linux-arm64-Web.tar.gz`, '解压后运行 `./quark-web`'],
+            ['Linux x64 (Ubuntu 22.04+ / Debian 12+)', `QuarkDriveLite-${ver}-Linux-x64.deb`, '需系统 `libwebkit2gtk-4.1-0` 与 `libgtk-3-0`（`glibc ≥ 2.34`）；`sudo apt install ./QuarkDriveLite-' + ver + '-Linux-x64.deb`'],
+            ['Linux x64 (Fedora 36+ 等)', `QuarkDriveLite-${ver}-Linux-x64.rpm`, '需系统 `webkit2gtk4.1` 与 `gtk3`（`glibc ≥ 2.34`）；Rocky/Alma 8–9 无 4.1 库，请改用通用 AppImage 或静态 Web 版'],
+            ['Linux x64 (通用智能便携版)', `QuarkDriveLite-${ver}-Linux-x64.AppImage`, '双模式加载器（`glibc ≥ 2.28`）：现代系统走原生 GPU 加速，麒麟 V10 SP1 / UOS / Ubuntu 20.04 / Debian 10–11 / Rocky 8–9 自动切换内置隔离兼容运行时'],
+            ['Linux x64 (静态 Web · 任意发行版)', `QuarkDriveLite-${ver}-Linux-x64-Web.tar.gz`, '`musl` 全静态链接，零 glibc/GTK 依赖，兼容 Alpine / 麒麟 / UOS / Debian 10+ / Rocky 8+'],
+            ['Linux ARM64 (静态 Web · 任意发行版)', `QuarkDriveLite-${ver}-Linux-arm64-Web.tar.gz`, '`musl` 全静态链接，零 glibc/GTK 依赖，兼容树莓派 / ARM 服务器 / Alpine'],
           ];
           const expectedFiles = new Set([...rows.map((row) => row[1]), 'SHA256SUMS.txt']);
           const missing = [...expectedFiles].filter((file) => !files.includes(file) ||
