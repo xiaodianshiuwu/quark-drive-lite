@@ -7,7 +7,7 @@
 **简体中文** · [**English**](README.en.md)
 
 **极致轻量、高速直连、干净克制的夸克网盘跨平台客户端**  
-**Tauri 2 + Rust** 原生内核 · 安装包仅 **3–6 MB** · 覆盖 **Windows / macOS / Linux (DEB · RPM · AppImage) / Linux 无桌面 Web 端**
+**Tauri 2 + Rust** 原生内核 · 多数安装包约 **3–6 MiB**，AppImage 另含兼容运行库 · 覆盖 **Windows / macOS / Linux (DEB · RPM · AppImage) / Linux 无桌面 Web 端**
 
 [![Stable](https://img.shields.io/badge/正式版-v1.5.1-2F66F6?style=flat-square)](https://github.com/xiaodianshiuwu/QuarkDriveLite/releases/latest)
 [![CI](https://github.com/xiaodianshiuwu/QuarkDriveLite/actions/workflows/p0-compatibility.yml/badge.svg)](https://github.com/xiaodianshiuwu/QuarkDriveLite/actions/workflows/p0-compatibility.yml)
@@ -141,17 +141,14 @@
 | **macOS Intel (x64)** | `QuarkDriveLite-<ver>-macOS-x64.zip` | 解压后拖入「应用程序」使用 |
 | **Linux x64（Ubuntu 22.04+ / Debian 12+）** | `QuarkDriveLite-<ver>-Linux-x64.deb` | 需系统 `libwebkit2gtk-4.1-0`、`libgtk-3-0`（`glibc ≥ 2.34`）；`sudo apt install ./QuarkDriveLite-<ver>-Linux-x64.deb` |
 | **Linux x64（Fedora 36+ 等）** | `QuarkDriveLite-<ver>-Linux-x64.rpm` | 需系统 `webkit2gtk4.1`、`gtk3`（`glibc ≥ 2.34`）；Rocky/Alma 8–9 无 4.1 库，请改用通用 AppImage 或静态 Web 版 |
-| **Linux x64（通用智能便携版）** | `QuarkDriveLite-<ver>-Linux-x64.AppImage` | 双模式加载器（`glibc ≥ 2.28`）：现代系统原生 GPU 加速，麒麟 V10 SP1 / UOS / Ubuntu 20.04 / Debian 10–11 / Rocky 8–9 自动切换隔离兼容运行时；`chmod +x` 后运行 |
-| **Linux x64（静态 Web · 任意发行版）** | `QuarkDriveLite-<ver>-Linux-x64-Web.tar.gz` | `musl` 全静态链接，零 glibc/GTK 依赖，兼容 Alpine / 麒麟 / UOS / Debian 10+ / Rocky 8+：`tar -xzf ... && ./quark-web` |
-| **Linux ARM64（静态 Web · 任意发行版）** | `QuarkDriveLite-<ver>-Linux-arm64-Web.tar.gz` | `musl` 全静态链接，零 glibc/GTK 依赖，兼容树莓派 / ARM 服务器 / Alpine：`tar -xzf ... && ./quark-web` |
+| **Linux x64（通用智能便携版）** | `QuarkDriveLite-<ver>-Linux-x64.AppImage` | 双模式加载器（`glibc ≥ 2.28`）：现代系统原生 GPU 加速，在 Ubuntu 20.04 和 Debian 10–11 等旧系统上支持内置运行库；`chmod +x` 后运行 |
+| **Linux x64（静态 Web）** | `QuarkDriveLite-<ver>-Linux-x64-Web.tar.gz` | `musl` 全静态链接，零 glibc/GTK 依赖，已在 Alpine、Debian 10、Rocky 8 等容器启动：`tar -xzf ... && ./quark-web` |
+| **Linux ARM64（静态 Web）** | `QuarkDriveLite-<ver>-Linux-arm64-Web.tar.gz` | `musl` 全静态链接，零 glibc/GTK 依赖，兼容树莓派 / ARM 服务器 / Alpine：`tar -xzf ... && ./quark-web` |
 
 > 💡 **安装与校验提示**：
 > - **完整性校验**：全部发行包随附 `SHA256SUMS.txt`；应用内在线更新内置 **Ed25519 数字签名 + SHA-256** 双重校验（支持 Windows / macOS / Linux `.deb`、`.rpm` 与 `.AppImage`）。
-> - **macOS 首次启动提示**：未签名预编译包如提示「无法验证开发者」，拖入「应用程序」后在终端执行一次即可：
->   ```sh
->   xattr -dr com.apple.quarantine "/Applications/QuarkDriveLite.app"
->   ```
-> - **旧版 Linux / 国产桌面选包提示**：银河麒麟 V10 SP1（`glibc 2.31`）、统信 UOS 20（`glibc 2.28`）、Ubuntu 20.04、Debian 10–11 及 Rocky/Alma 8–9 请优先下载 **通用智能便携版 `AppImage`**（`glibc ≥ 2.28`，自动切换内置隔离运行时）或 **静态 `musl` Web 版**（零运行库依赖）；完整矩阵与排障说明详见 [平台支持文档](docs/PLATFORM_SUPPORT.md)。
+> - **macOS 首次启动**　安装包未经 Apple 公证。请核对下载来源和 SHA-256，按系统提示操作。
+> - **旧版 Linux / 国产桌面选包提示**：银河麒麟 V10 SP1（`glibc 2.31`）、统信 UOS 20（`glibc 2.28`）、Ubuntu 20.04、Debian 10–11 及 Rocky/Alma 8–9 请优先下载 **通用智能便携版 `AppImage`**（`glibc ≥ 2.28`，自动切换内置隔离运行时）或 **静态 `musl` Web 版**（零运行库依赖）；麒麟与 UOS 目前仅做过同代 glibc 的容器测试，仍待真机验证。完整矩阵与排障说明详见 [平台支持文档](docs/PLATFORM_SUPPORT.md)。
 
 ### 2. 日常高效使用
 

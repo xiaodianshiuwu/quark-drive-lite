@@ -2,12 +2,12 @@
 
 ## 1.5.1 · 2026-12-23
 
-**Linux 向后兼容全面重构 & 全栈深层体验修复正式版**：彻底解决 `v1.5.0` 在银河麒麟 V10 SP1（`glibc 2.31`）、统信 UOS 20（`glibc 2.28`）、Ubuntu 20.04、Debian 10/11、Rocky/Alma 8–9 等旧版 Linux 上的运行问题；同步完成跨平台原生窗口、在线播放沉浸全屏、键盘快捷键与深色模式深度审计修复，并彻底移除传输悬浮球与云解压悬浮窗组件。
+**Linux 兼容性与桌面体验更新**。旧版 Linux 可优先试用 x64 AppImage，或选用对应架构的静态 Web 版。银河麒麟 V10 SP1 2503 和统信 UOS 20 目前仅有同代 glibc 容器测试，仍需真机复核。此次更新还修复了视频全屏、快捷键和深色模式问题，移除了传输悬浮球与云解压悬浮窗。
 
-### 🐧 Linux 全链路向后兼容性改造（覆盖 5 类发行包）
-- **Web x64 / ARM64 升级为全静态 `musl` 产物**：零 `glibc` / `libstdc++` / GTK 依赖（`PT_INTERP: none`、`DT_NEEDED: 0`），内嵌 `webpki-roots` + 系统 `native-roots` 双根证书，补充 `linux-musl` 专属 `renameat2` 系统调用垫片保留原子防覆盖语义；兼容 Alpine、麒麟、UOS、Debian 10+、Ubuntu 20.04+、Rocky/Alma 8–9、Fedora 等全部发行版，实测启动提速 22%–35%。
-- **AppImage x64 升级为通用双模式智能加载器（`glibc ≥ 2.28`）**：现代系统（`glibc ≥ 2.35` 且具 `GLIBCXX_3.4.30`）继续走原生 GPU 加速；旧系统自动切换内置隔离兼容运行时（Ubuntu 22.04 `libc`/`libstdc++`、Mesa `llvmpipe`/`swrast` 软件渲染，**保留 WebKitGTK `bwrap` 沙箱**），并在拉起外部浏览器、文件管理器、`notify-send`、剪贴板工具与更新脚本时剥离全部兼容环境变量。
-- **DEB / RPM 诚实声明与阻断式 CI 审计**：保持真实 ABI 依赖（`glibc ≥ 2.34`、`WebKitGTK 4.1`），新增发布前 ELF/符号/闭环/多发行版容器阻断验收（不依赖已退役 `ubuntu-20.04` 托管运行器），并在文档中明确引导 Rocky/Alma 8–9 及国产旧版桌面选用通用 AppImage 或静态 Web 版。
+### 🐧 Linux 选包说明
+- **Web x64 和 ARM64** 改用静态 musl 构建，无需系统 glibc、libstdc++、GTK 或 WebKitGTK。程序同时支持系统 CA 和内置根证书，保留文件写入时的原子防覆盖检查。
+- **AppImage x64** 以 glibc 2.28 为兼容目标。满足条件时使用系统图形栈，旧系统可使用内置运行库和 Mesa 软件渲染。兼容模式保留 WebKitGTK 沙箱。
+- **DEB 和 RPM x64** 仍需 glibc 2.34 或更高版本、GTK 3 和 WebKitGTK 4.1。缺少这些依赖时，建议选择 AppImage 或 Web 版，无需替换系统运行库。
 
 ### 🎬 在线播放沉浸全屏与预览全面修复
 - **彻底消除 Windows / Linux 全屏顶部白色「文件」菜单栏**：移除非 macOS 窗口多余原生菜单栏，实现真正无遮挡沉浸全屏；补齐 `viewport-fit=cover`、`video:fullscreen` / `:-webkit-full-screen` 纯黑铺满样式并移除 `<video>` 焦点蓝框。
