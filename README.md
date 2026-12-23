@@ -4,17 +4,21 @@
 
 # 夸克网盘极简版 · Quark Drive Lite
 
+**简体中文** · [**English**](README.en.md)
+
 **极致轻量、高速直连、干净克制的夸克网盘跨平台客户端**  
 **Tauri 2 + Rust** 原生内核 · 安装包仅 **3–6 MB** · 覆盖 **Windows / macOS / Linux (DEB · RPM · AppImage) / Linux 无桌面 Web 端**
 
 [![Stable](https://img.shields.io/badge/正式版-v1.5.1-2F66F6?style=flat-square)](https://github.com/xiaodianshiuwu/QuarkDriveLite/releases/latest)
-[![Platform](https://img.shields.io/badge/平台-Win%20%7C%20macOS%20%7C%20Linux%20DEB%2FRPM%20%7C%20Web-0ea5e9?style=flat-square)](https://github.com/xiaodianshiuwu/QuarkDriveLite/releases)
+[![CI](https://github.com/xiaodianshiuwu/QuarkDriveLite/actions/workflows/p0-compatibility.yml/badge.svg)](https://github.com/xiaodianshiuwu/QuarkDriveLite/actions/workflows/p0-compatibility.yml)
+[![Stars](https://img.shields.io/github/stars/xiaodianshiuwu/QuarkDriveLite?style=flat-square&color=eab308)](https://github.com/xiaodianshiuwu/QuarkDriveLite/stargazers)
+[![Downloads](https://img.shields.io/github/downloads/xiaodianshiuwu/QuarkDriveLite/total?style=flat-square&color=0ea5e9)](https://github.com/xiaodianshiuwu/QuarkDriveLite/releases)
 [![Stack](https://img.shields.io/badge/内核-Tauri%202%20%2B%20Rust-f97316?style=flat-square)](#%EF%B8%8F-核心架构与隐私承诺)
 [![Privacy](https://img.shields.io/badge/正式版默认-严格零外传-10b981?style=flat-square)](#%EF%B8%8F-核心架构与隐私承诺)
 [![QQ Group](https://img.shields.io/badge/QQ交流群-1054152586-12B7F5?style=flat-square)](#-交流群与反馈)
-[![License](https://img.shields.io/badge/License-AGPL--3.0--only-2563eb?style=flat-square)](LICENSE)
+[![License](https://img.shields.io/badge/License-AGPL--3.0--only%20(Open%20Core)-2563eb?style=flat-square)](LICENSING.md)
 
-[**下载正式版 (v1.5.1)**](https://github.com/xiaodianshiuwu/QuarkDriveLite/releases/latest) · [**核心亮点**](#-核心能力) · [**界面预览**](#-界面预览) · [**快速上手**](#-30-秒快速上手) · [**更新日志**](CHANGELOG.md)
+[**下载正式版 (v1.5.1)**](https://github.com/xiaodianshiuwu/QuarkDriveLite/releases/latest) · [**核心亮点**](#-核心能力一览) · [**界面预览**](#-界面预览) · [**快速上手**](#-30-秒快速上手) · [**参与贡献**](CONTRIBUTING.md) · [**更新日志**](CHANGELOG.md)
 
 </div>
 
@@ -185,11 +189,27 @@
 
 ---
 
+## 🧭 适用人群、真实进展与维护方向
+
+- **解决什么问题**：官方云盘客户端普遍体积臃肿、常驻后台、缺少原生 Linux 桌面及无头服务器支持；本项目用原生 **Tauri 2 + Rust** 重构全端工作台，将 Windows/macOS/Linux 原生安装包控制在 **3–6 MB**，并提供零桌面依赖的 `quark-web` 服务端模式。
+- **适用人群**：
+  - 追求轻量、无广告、跨平台一致体验的 Windows / macOS / Linux 日常夸克网盘用户；
+  - 需要在 NAS、Linux 服务器或树莓派上通过 SSH 隧道远程管理网盘的开发者与运维用户；
+  - 希望以只读可控方式将网盘接入本地 MCP / AI 工作流的开发者（AI 实验室默认关闭，按需启用）。
+- **持续维护与社区进展**：项目自 2026 年 10 月起持续迭代，最新稳定版 **`v1.5.1`**（累计发布 28 个 Releases、下载量见顶部徽章），公开仓库问题反馈均已闭环修复，并合入了社区贡献的 Fedora/RHEL 原生 RPM 支持（PR `#8`）与本地开发启动修复（PR `#6`）。
+- **长期演进方向**：
+  - **更广泛的 Linux 向后兼容**：`v1.5.1` 已落地静态 `musl` Web 版与双模式通用 AppImage（`glibc ≥ 2.28`），后续持续覆盖更多桌面与国产发行版实测验证；
+  - **国际化与社区协作**：完善英文文档、多语言界面支持与标准贡献模板，降低全球开发者参与门槛；
+  - **可靠性与生态工具**：围绕断点续传稳健性、按需预览体验、可访问性与受控 MCP/Agent 工具集持续打磨。
+
+---
+
 ## 💬 交流群与反馈
 
 - **QQ 交流群**：**`1054152586`**（自愿加入，欢迎反馈体验、排查通道问题或咨询专有核心引擎源码授权）
 - **应用内反馈**：`设置 → 反馈`（支持提交并接收作者回复）
 - **GitHub Issues**：[提交 Bug 或功能建议](https://github.com/xiaodianshiuwu/QuarkDriveLite/issues)
+- **安全漏洞上报**：请参阅 [安全策略 (SECURITY.md)](SECURITY.md)，切勿在公开 Issue 中披露未修复漏洞或账号凭据
 
 ---
 
@@ -225,7 +245,7 @@ npm run build                  # 构建当前平台公开源码版应用包
 
 ## 📚 文档与许可
 
-- **文档导航**：[产品说明](docs/PRODUCT.md) · [更新日志](CHANGELOG.md) · [平台支持与 Web 部署](docs/PLATFORM_SUPPORT.md) · [Tauri + Rust 架构](docs/TAURI_ARCHITECTURE.md) · [IPC 桥接契约](docs/IPC_CONTRACT.md) · [接口实测笔记](docs/API_NOTES.md) · [参与贡献](CONTRIBUTING.md) · [CLA](CLA.md)
+- **文档导航**：[English README](README.en.md) · [产品说明](docs/PRODUCT.md) · [更新日志](CHANGELOG.md) · [平台支持与 Web 部署](docs/PLATFORM_SUPPORT.md) · [Tauri + Rust 架构](docs/TAURI_ARCHITECTURE.md) · [开发说明](docs/DEVELOPMENT.md) · [IPC 桥接契约](docs/IPC_CONTRACT.md) · [接口实测笔记](docs/API_NOTES.md) · [参与贡献](CONTRIBUTING.md) · [安全策略](SECURITY.md) · [行为准则](CODE_OF_CONDUCT.md) · [CLA](CLA.md)
 - **开源范围与许可**：
   - 公开仓库自有代码统一遵循 **[GNU AGPL-3.0-only](LICENSE)**；组件边界与核心引擎源码申请见 [**`LICENSING.md`**](LICENSING.md) 与 [**`THIRD_PARTY_LICENSES.md`**](THIRD_PARTY_LICENSES.md)。
   - 官方预编译完整发行版遵循 [**`docs/OFFICIAL_RELEASE_EULA.md`**](docs/OFFICIAL_RELEASE_EULA.md)（非纯开源软件）；`v1.3.6` 及之前历史版本已授予的 MIT 许可不可追溯撤销。

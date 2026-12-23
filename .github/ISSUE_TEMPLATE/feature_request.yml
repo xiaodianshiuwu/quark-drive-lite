@@ -1,0 +1,53 @@
+name: Feature Request / 功能建议
+description: Propose a new feature, UX improvement, or platform enhancement / 提交新功能构想或体验改进建议
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        We keep Quark Drive Lite minimal by default and modular on demand. Sharing the concrete problem you're trying to solve helps us design the cleanest solution!
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem / Use Case · 想要解决的问题或使用场景
+      description: What workflow is missing, slow, or inconvenient today?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution · 期望的方案或交互
+      description: Describe how you envision this feature working (e.g., an opt-in Feature Manager switch, CLI flag, or Web UI enhancement).
+    validations:
+      required: true
+
+  - type: dropdown
+    id: scope
+    attributes:
+      label: Target Platform / Scope · 涉及平台或模块
+      options:
+        - All Platforms (Desktop + Web)
+        - Desktop Only (Windows / macOS / Linux)
+        - Linux Packaging / Compatibility
+        - Headless Web (quark-web)
+        - AI Lab / MCP Gateway
+        - Documentation / Internationalization
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives Considered · 已考虑过的替代方案（可选）
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: contribute
+    attributes:
+      label: Contribution Interest · 参与意愿（可选）
+      options:
+        - label: I would be interested in submitting a Pull Request for this feature. / 我有兴趣为此提交 PR。
+          required: false
