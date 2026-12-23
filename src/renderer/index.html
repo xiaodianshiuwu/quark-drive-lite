@@ -2,7 +2,7 @@
 <html lang="zh-CN" data-theme="light">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <!--
   内容安全策略：默认禁止一切外部资源。
   connect-src 仅允许 Tauri 本机 IPC；全部夸克与传输网络访问由 Rust 核心承担。
@@ -262,7 +262,9 @@
               <button type="button" class="btn btn-sm btn-danger" data-bulk="remove">
                 <svg viewBox="0 0 24 24" class="ic" aria-hidden="true"><use href="#i-trash"></use></svg><span class="btn-label">删除</span>
               </button>
-              <button type="button" class="btn btn-sm btn-ghost" data-bulk="clear" title="取消选择 (Esc)">取消选择</button>
+              <button type="button" class="btn btn-sm btn-ghost" data-bulk="clear" title="取消选择 (Esc)" aria-label="取消选择">
+                <svg viewBox="0 0 24 24" class="ic" aria-hidden="true"><use href="#i-close"></use></svg><span class="btn-label">取消选择</span>
+              </button>
             </div>
           </div>
 
@@ -506,14 +508,6 @@
           </section>
           <section class="module-group setcard">
             <h3><svg class="ic" aria-hidden="true"><use href="#i-features"></use></svg>应用扩展</h3>
-            <label class="setrow module-row" for="set-float-ball" data-feature="floatingTransferBall" data-keywords="浮窗" data-desktop-feature>
-              <span class="setlabel"><span class="setname">传输悬浮球</span><span class="sethint">在桌面查看上传和下载进度。</span></span>
-              <input type="checkbox" role="switch" aria-label="传输悬浮球" id="set-float-ball">
-            </label>
-            <label class="setrow module-row" for="set-float-unarchive" data-feature="floatingUnarchiveWindow" data-keywords="浮窗" data-parent="cloudArchiveEnabled" data-desktop-feature>
-              <span class="setlabel"><span class="setname">云解压悬浮窗</span><span class="sethint">在桌面查看解压进度，完成后直达目标。</span></span>
-              <input type="checkbox" role="switch" aria-label="云解压悬浮窗" id="set-float-unarchive">
-            </label>
             <label class="setrow module-row" for="set-fast-self" data-feature="downloadChannel" data-keywords="快传 下载 通道 传输 发给自己">
               <span class="setlabel"><span class="setname">快传优先</span><span class="sethint">新下载会先发给自己，留下快传记录。失败时自动转普通下载。</span></span>
               <input type="checkbox" role="switch" aria-label="快传优先" id="set-fast-self">
@@ -838,7 +832,7 @@
           <div class="setlabel">
             <div class="setname">在线更新与公告</div>
             <label class="sethint" for="hub-update-channel">更新通道</label>
-            <select id="hub-update-channel" aria-label="更新通道" aria-describedby="hub-channel-note">
+            <select class="input input-sm" id="hub-update-channel" aria-label="更新通道" aria-describedby="hub-channel-note">
               <option value="stable">正式版</option>
               <option value="beta">Beta 体验版</option>
             </select>

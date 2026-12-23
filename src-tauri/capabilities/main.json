@@ -2,7 +2,7 @@
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "main",
   "description": "Only the bundled main interface (or Ed25519-verified local qdl-ui hotfix) can receive app events. Remote login content has no capabilities.",
-  "windows": ["main", "float-ball", "float-unarchive"],
+  "windows": ["main"],
   "local": true,
   "remote": {
     "urls": [
@@ -11,5 +11,5 @@
       "https://qdl-ui.localhost/*"
     ]
   },
-  "permissions": ["core:event:default", "core:window:allow-start-dragging"]
+  "permissions": ["core:event:default"]
 }

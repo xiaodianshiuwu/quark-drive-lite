@@ -48,10 +48,6 @@ const ALLOWED_UI_FILES = [
   'virtual-list.js',
   'tauri-bridge.js',
   'startup.html',
-  'float-ball.html',
-  'float-ball.js',
-  'float-unarchive.html',
-  'float-unarchive.js',
 ];
 
 function parseArgs(argv) {

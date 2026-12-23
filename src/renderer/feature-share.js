@@ -594,10 +594,14 @@ window.QDLFeatureFactories.share = function (context, signal) {
       });
       linkInput.addEventListener('paste', function () {
         setTimeout(function () {
+          if (modalClosed || signal.aborted) return;
           var links = extractQuarkShareLinks(linkInput.value);
           if (links.length) {
-            if (links[0].passcode && !pwdInput.value.trim()) pwdInput.value = links[0].passcode;
-            resolveShare(links[0].pwdId, pwdInput.value.trim() || links[0].passcode);
+            var nextPwd = links[0].passcode || '';
+            if (links[0].pwdId !== session.activePwdId || nextPwd) {
+              pwdInput.value = nextPwd;
+            }
+            resolveShare(links[0].pwdId, pwdInput.value.trim() || nextPwd);
           }
         }, 0);
       });
@@ -668,8 +672,10 @@ window.QDLFeatureFactories.share = function (context, signal) {
           var hadDefault = !!dir;
           try { dir = await API.dialog.saveDir(dir || undefined); }
           catch (err) { setError(friendlyErrorMessage(API.normalizeError(err), '选择本地下载目录失败')); return; }
+          if (modalClosed || signal.aborted || !context.sameAccountSession(shareAccount)) return;
           if (!dir) return;
           if (!hadDefault) await saveSettings({ downloadDir: dir });
+          if (modalClosed || signal.aborted || !context.sameAccountSession(shareAccount)) return;
         }
         var hasDirs = picked.some(function (i) { return !!i.dir; });
         var scanCtrl = new AbortController();

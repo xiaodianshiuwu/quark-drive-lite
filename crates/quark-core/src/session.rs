@@ -532,8 +532,6 @@ pub(crate) fn settings(doc: &Value) -> Value {
             "uploadPartConcurrency":4,
             "theme":"light",
             "aiBetaEnabled":false,
-            "floatingTransferBall":false,
-            "floatingUnarchiveWindow":false,
             "serverOptIn":false,
             "telemetryOptIn":false,
             "updateChannel":"stable",

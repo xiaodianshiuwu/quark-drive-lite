@@ -79,9 +79,11 @@ window.QDLFeatureFactories.preview = function (ctx, signal) {
     openOverlay(ui => {
       const deps = key === 'mediaPlayback' ? ['resumePlayback', 'continuousPlay', 'externalSubtitles'] : key === 'imagePreview' ? ['imageGallery'] : [];
       current = { key, close: ui.close, deps: deps.filter(k => state.settings[k]) };
-      let serial = 0, ticket, cancelLoad, player, media, zoom = 1, retryBudget = 1, rate = 1, resumeAt = 0;
+      let serial = 0, ticket, cancelLoad, player, media, zoom = 1, retryBudget = 1, rate = 1, resumeAt = 0, currentQuality = '';
       const pane = ui.panel;
       pane.classList.add('viewer');
+      pane.tabIndex = -1;
+      pane.dataset.autofocus = '1';
       pane.setAttribute('aria-label', item.name);
       const bar = h('div', 'viewer-bar');
       const title = h('div', 'viewer-title', item.name);
@@ -106,21 +108,52 @@ window.QDLFeatureFactories.preview = function (ctx, signal) {
       }
       bar.append(title, tools, selector);
       button(bar, '下载原文件', () => { ui.close(); downloadItems([item]); }, 'download');
-      button(bar, '关闭', () => ui.close(), 'close').dataset.autofocus = '1';
+      button(bar, '关闭', () => ui.close(), 'close');
       foot.append(status);
-      const retry = button(foot, '重新加载', () => { recordDiag('info', 'preview', 'PREVIEW_RETRY'); retryBudget = 1; load('', resumeAt); });
+      const retry = button(foot, '重新加载', () => { recordDiag('info', 'preview', 'PREVIEW_RETRY'); retryBudget = 1; load(currentQuality, resumeAt); });
       pane.append(bar, stage, foot);
       let cleanup = [], scope = '', lastSaved = -1, subtitles = null, offset = 0, moving = false;
-      const version = [item.updatedAt || 0, item.size || 0, item.sha256 || ''].join('.');
-      const fid = String(item.fid);
+      let version = [item.updatedAt || 0, item.size || 0, item.sha256 || ''].join('.');
+      let fid = String(item.fid);
       const folder = state.fid;
+      const isTopOverlay = () => {
+        const root = ui.wrap && ui.wrap.parentNode;
+        if (!root) return false;
+        const active = Array.prototype.slice.call(root.children).filter(n => n && n.classList && !n.classList.contains('overlay-out'));
+        return active.length > 0 && active[active.length - 1] === ui.wrap;
+      };
       const inFolder = () => state.mode === 'browse' && folder === state.fid && state.items.some(it => String(it.fid) === fid);
-      function remember(ended) {
-        if (!scope || !media || !media.readyState || !state.settings.resumePlayback || !state.settings.mediaPlayback) return;
-        const seconds = ended || media.ended ? 0 : Math.floor(media.currentTime);
+      function remember(ended, fallbackSeconds) {
+        if (!scope || !state.settings.resumePlayback || !state.settings.mediaPlayback) return;
+        let seconds;
+        if (ended) {
+          seconds = 0;
+        } else if (media && media.readyState) {
+          seconds = media.ended ? 0 : Math.floor(media.currentTime);
+        } else if (typeof fallbackSeconds === 'number' && Number.isFinite(fallbackSeconds) && fallbackSeconds > 0) {
+          seconds = Math.floor(fallbackSeconds);
+        } else {
+          return;
+        }
         if (!Number.isFinite(seconds) || seconds === lastSaved || (!ended && seconds < 1 && lastSaved < 0)) return;
         lastSaved = seconds;
         API.fs.library({ action: 'saveProgress', fid, version, seconds, scope }).catch(() => { lastSaved = -1; });
+      }
+      function switchItem(other) {
+        remember(false, resumeAt);
+        item = other;
+        fid = String(item.fid);
+        version = [item.updatedAt || 0, item.size || 0, item.sha256 || ''].join('.');
+        title.textContent = item.name;
+        title.title = item.name;
+        pane.setAttribute('aria-label', item.name);
+        lastSaved = -1;
+        subtitles = null;
+        offset = 0;
+        currentQuality = '';
+        retryBudget = 1;
+        resumeAt = 0;
+        load('', 0, false);
       }
       function navigation(valid, image) {
         if (!inFolder() || !state.settings[image ? 'imageGallery' : 'continuousPlay']) return;
@@ -134,8 +167,12 @@ window.QDLFeatureFactories.preview = function (ctx, signal) {
               for (let i = from; i >= 0 && i < state.items.length; i += delta) {
                 const other = state.items[i];
                 if (previewKey(other) === key && (image || audio(item) === audio(other))) {
-                  ui.close();
-                  open(other, key);
+                  if (image) {
+                    ui.close();
+                    open(other, key);
+                  } else {
+                    switchItem(other);
+                  }
                   return;
                 }
               }
@@ -156,7 +193,9 @@ window.QDLFeatureFactories.preview = function (ctx, signal) {
         button(tools, image ? '下一张' : '下一集', () => step(1));
         if (image) {
           const arrows = e => {
-            if (e.altKey || e.metaKey || e.ctrlKey || !valid()) return;
+            if (e.altKey || e.metaKey || e.ctrlKey || !valid() || !isTopOverlay()) return;
+            const tag = e.target && e.target.tagName;
+            if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || (e.target && e.target.isContentEditable)) return;
             if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
               e.preventDefault(); e.stopPropagation(); step(e.key === 'ArrowLeft' ? -1 : 1);
             }
@@ -285,14 +324,20 @@ window.QDLFeatureFactories.preview = function (ctx, signal) {
       }
       ui.setResolve(() => {
         if (cancelLoad) cancelLoad();
-        remember(false);
+        remember(false, resumeAt);
         serial++;
         clear();
         if (current && current.close === ui.close) current = null;
       });
-      selector.onchange = () => { retryBudget = 1; load(selector.value, media ? media.currentTime : resumeAt, media && media.paused); };
+      selector.onchange = () => {
+        remember(false, resumeAt);
+        currentQuality = selector.value;
+        retryBudget = 1;
+        load(currentQuality, media ? media.currentTime : resumeAt, media && media.paused);
+      };
       async function load(quality, pos, paused) {
         if (signal.aborted) return;
+        zoom = 1;
         resumeAt = pos || 0;
         const seq = ++serial;
         const started = Date.now();
@@ -337,6 +382,7 @@ window.QDLFeatureFactories.preview = function (ctx, signal) {
           if (!valid()) return;
           measure(ready ? 'PREVIEW_INTERRUPTED' : 'PREVIEW_OPEN_FAILED', 'warn', started, reason);
           if (media && media.currentTime) resumeAt = media.currentTime;
+          remember(false, resumeAt);
           serial++;
           status.textContent = message || '无法播放此格式，可重试或下载原文件。';
           retry.hidden = false;
@@ -355,6 +401,7 @@ window.QDLFeatureFactories.preview = function (ctx, signal) {
           stage.className = 'viewer-stage';
           status.textContent = fmtSize(item.size);
           if (res.qualities) {
+            if (res.quality) currentQuality = res.quality;
             selector.replaceChildren();
             for (const q of res.qualities) {
               const names = { low: '流畅', normal: '标清', high: '高清', super: '超清', origin: '原画', '2k': '2K', '4k': '4K' };
@@ -405,7 +452,28 @@ window.QDLFeatureFactories.preview = function (ctx, signal) {
             media.onerror = () => failed('图片读取或解码失败，请重新加载或下载原图。', 'image');
             media.src = url;
             stage.appendChild(media);
-            const scale = value => { zoom = Math.max(0.5, Math.min(4, value)); media.style.width = (zoom * 100) + '%'; media.style.maxHeight = zoom > 1 ? 'none' : '100%'; };
+            const scale = value => {
+              zoom = Math.max(0.5, Math.min(4, value));
+              stage.classList.toggle('viewer-photo-zoomed', zoom !== 1);
+              if (zoom === 1) {
+                media.style.width = '';
+                media.style.height = '';
+                media.style.maxWidth = '';
+                media.style.maxHeight = '';
+                return;
+              }
+              const sw = stage.clientWidth || 800;
+              const sh = stage.clientHeight || 500;
+              const nw = media.naturalWidth || media.clientWidth || sw;
+              const nh = media.naturalHeight || media.clientHeight || sh;
+              const fit = Math.min(1, sw / nw, sh / nh);
+              const baseW = Math.max(1, nw * fit);
+              const baseH = Math.max(1, nh * fit);
+              media.style.maxWidth = 'none';
+              media.style.maxHeight = 'none';
+              media.style.width = Math.round(baseW * zoom) + 'px';
+              media.style.height = Math.round(baseH * zoom) + 'px';
+            };
             navigation(valid, true);
             button(tools, '−', () => scale(zoom - 0.25));
             button(tools, '适应', () => scale(1));
@@ -417,7 +485,11 @@ window.QDLFeatureFactories.preview = function (ctx, signal) {
               const rec = await API.fs.library({ action: 'progress', fid, version });
               if (!valid()) return;
               scope = rec.scope;
-              if (!pos && rec.value) pos = rec.value.seconds;
+              if (rec.value && Number.isFinite(Number(rec.value.seconds))) {
+                const savedSec = Math.floor(Number(rec.value.seconds));
+                lastSaved = savedSec;
+                if (!pos && savedSec > 0) pos = savedSec;
+              }
             } catch (_) { if (!valid()) return; }
           }
           const audio = res.mime.startsWith('audio/');
@@ -433,7 +505,11 @@ window.QDLFeatureFactories.preview = function (ctx, signal) {
             const o = h('option', null, n + '×'); o.value = n; o.selected = n === rate; speed.appendChild(o);
           });
           tools.appendChild(speed);
-          speed.onchange = () => { rate = Number(speed.value); media.playbackRate = rate; };
+          speed.onchange = () => {
+            rate = Number(speed.value);
+            media.defaultPlaybackRate = rate;
+            media.playbackRate = rate;
+          };
           if (scope) {
             media.onpause = () => remember(false);
             media.onended = () => remember(true);
@@ -441,9 +517,62 @@ window.QDLFeatureFactories.preview = function (ctx, signal) {
           }
           navigation(valid, false);
           if (!audio) subtitleTools(valid);
+          // Intercept ArrowLeft/ArrowRight/Space/F/M in capture phase so native <video controls>
+          // never locks keyboard focus on the timeline slider (which stops controls from auto-hiding).
+          const mediaKeys = e => {
+            if (!valid() || !media || !isTopOverlay() || e.isComposing) return;
+            if (e.altKey || e.metaKey || e.ctrlKey) return;
+            const target = e.target;
+            const tag = target && target.tagName;
+            if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || (target && target.isContentEditable)) return;
+            if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+              e.preventDefault();
+              e.stopPropagation();
+              const delta = e.key === 'ArrowLeft' ? -5 : 5;
+              const max = Number.isFinite(media.duration) && media.duration > 0 ? media.duration : Infinity;
+              const next = Math.max(0, Math.min(max, (Number(media.currentTime) || 0) + delta));
+              try { media.currentTime = next; } catch (_) {}
+              if (document.activeElement === media && typeof media.blur === 'function') {
+                media.blur();
+              }
+              return;
+            }
+            if (tag === 'BUTTON' || tag === 'A') return;
+            if (e.key === ' ' || e.code === 'Space') {
+              e.preventDefault();
+              e.stopPropagation();
+              if (media.paused) media.play().catch(() => {});
+              else media.pause();
+              if (document.activeElement === media && typeof media.blur === 'function') {
+                media.blur();
+              }
+              return;
+            }
+            if (!audio && (e.key === 'f' || e.key === 'F')) {
+              e.preventDefault();
+              e.stopPropagation();
+              const fsEl = document.fullscreenElement || document.webkitFullscreenElement;
+              if (fsEl) {
+                const exit = document.exitFullscreen || document.webkitExitFullscreen;
+                if (typeof exit === 'function') Promise.resolve(exit.call(document)).catch(() => {});
+              } else {
+                const req = media.requestFullscreen || media.webkitRequestFullscreen || media.webkitEnterFullscreen;
+                if (typeof req === 'function') Promise.resolve(req.call(media)).catch(() => {});
+              }
+              return;
+            }
+            if (e.key === 'm' || e.key === 'M') {
+              e.preventDefault();
+              e.stopPropagation();
+              media.muted = !media.muted;
+            }
+          };
+          document.addEventListener('keydown', mediaKeys, true);
+          cleanup.push(() => document.removeEventListener('keydown', mediaKeys, true));
           media.onloadedmetadata = () => {
             if (!valid()) return;
-            if (pos > 0 && pos < media.duration) media.currentTime = pos;
+            if (pos > 0 && (!Number.isFinite(media.duration) || pos < media.duration)) media.currentTime = pos;
+            media.defaultPlaybackRate = rate;
             media.playbackRate = rate;
             if (!paused) media.play().catch(() => {});
           };
@@ -480,7 +609,7 @@ window.QDLFeatureFactories.preview = function (ctx, signal) {
             const Hls = await (decoder || hlsLibrary());
             if (!valid()) return;
             if (Hls && Hls.isSupported()) {
-              const options = { enableWorker: false, maxBufferLength: 24, maxMaxBufferLength: 36, backBufferLength: 10, maxBufferSize: 16000000 };
+              const options = { enableWorker: false, maxBufferLength: 24, maxMaxBufferLength: 36, backBufferLength: 10, maxBufferSize: 16000000, startPosition: pos > 0 ? pos : -1 };
               if (!web) options.loader = localLoader(Hls, ticket);
               player = new Hls(options);
               player.on(Hls.Events.ERROR, (_, data) => {

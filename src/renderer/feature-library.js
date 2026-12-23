@@ -11,7 +11,7 @@ window.QDLFeatureFactories.library = function (ctx, signal) {
     b.onclick = async () => {
       b.disabled = true;
       try { await fn(b); }
-      catch (e) { if (!signal.aborted && b.isConnected) toast('err', e.message || '操作失败'); }
+      catch (e) { if (!signal.aborted && b.isConnected) toast('error', e.message || '操作失败'); }
       finally { b.disabled = false; }
     };
     parent.appendChild(b);

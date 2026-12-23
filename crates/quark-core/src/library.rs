@@ -321,7 +321,7 @@ mod tests {
     async fn tools_default_closed_and_follow_parent_revocation() {
         let d = tempfile::tempdir().unwrap();
         let core = Core::open(d.path()).unwrap();
-        assert_eq!(Feature::ALL.len(), 24);
+        assert_eq!(Feature::ALL.len(), 22);
         for action in [
             "pins", "common", "shares", "recent", "saved", "created", "content", "expiry",
             "layout", "scan", "digest", "progress",

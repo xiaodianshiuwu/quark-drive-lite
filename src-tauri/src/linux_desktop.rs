@@ -101,6 +101,7 @@ async fn show_dialog(
     } else {
         Vec::new()
     };
+    picker.destroy();
     let paths = paths
         .into_iter()
         .map(|path| {

@@ -13,6 +13,9 @@
         try { error = JSON.parse(error); } catch (_) { error = { message: error }; }
       }
       var descriptor = error && typeof error === 'object' ? error : {};
+      if (error instanceof Error) {
+        descriptor = Object.assign({ message: error.message }, error);
+      }
       throw Object.assign({ code: 'UNKNOWN', message: '操作失败' }, descriptor);
     });
   }
@@ -48,8 +51,6 @@
       profileInfo: method('app.profileInfo'),
       scheduleProfileMove: method('app.scheduleProfileMove'),
       openView: method('app.openView'),
-      unarchiveSession: method('float.unarchiveSession'),
-      unarchiveProgress: method('float.unarchiveProgress'),
       onOpenView: function (cb) { return listen('qk:open-view', cb); },
       onSettingsSync: function (cb) { return listen('qk:settings-sync', cb); }
     },
@@ -77,6 +78,7 @@
   ['list', 'recover', 'remove'].forEach(function (name) { api.recycle[name] = method('recycle.' + name); });
   ['parse', 'token', 'detail', 'save'].forEach(function (name) { api.share[name] = method('share.' + name); });
   api.clipboard.readText = method('clipboard.readText');
+  api.clipboard.writeText = method('clipboard.writeText', 'text');
   ['list', 'sync', 'activity', 'upload', 'download'].forEach(function (name) { api.transfer[name] = method('transfer.' + name); });
   ['pause', 'resume', 'retry', 'cancel', 'openItem'].forEach(function (name) {
     api.transfer[name] = method('transfer.' + name, 'id');
@@ -158,6 +160,8 @@
   if (web) {
     delete api.app.quit;
     delete api.app.scheduleProfileMove;
+    delete api.app.openView;
+    delete api.clipboard.writeText;
     delete api.hub.installUpdate;
     delete api.hub.downloadUpdate;
     delete api.hub.applyUiHotfix;

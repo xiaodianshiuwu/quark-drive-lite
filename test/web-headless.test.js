@@ -218,7 +218,7 @@ test('Web server serves the desktop renderer and protects its headless RPC', { t
   })()`);
   await wait(() => evaluate('!document.querySelector("dialog[open]") && window.qk?.runtime === "web" && !!window.QKUI'));
   assert.equal(await evaluate('window.qk.app.info().then(info => info.runtime)'), 'Web + Rust');
-  // W08: profileInfo.active exposed and desktop float settings hidden in Web runtime
+  // W08: profileInfo.active exposed and removed desktop float switches absent
   const activeProfile = await evaluate('window.qk.app.profileInfo().then(p => p.active)');
   assert.equal(activeProfile, profile);
   assert.equal(await evaluate('QKUI.state.settings.featurePreset'), 'minimal');
@@ -259,8 +259,8 @@ test('Web server serves the desktop renderer and protects its headless RPC', { t
   await evaluate('QKUI.setView("settings")');
   assert.equal(await evaluate('QKUI.state.view'), 'settings');
   assert.equal(await evaluate('Boolean(document.getElementById("btn-hub-check"))'), true);
-  assert.equal(await evaluate('document.getElementById("set-float-ball").closest(".setrow").hidden'), true);
-  assert.equal(await evaluate('document.getElementById("set-float-unarchive").closest(".setrow").hidden'), true);
+  assert.equal(await evaluate('document.getElementById("set-float-ball")'), null);
+  assert.equal(await evaluate('document.getElementById("set-float-unarchive")'), null);
 
   // W03: aiBetaEnabled=false keeps gateway suspended/disabled
   await evaluate('QKUI.setView("features")');

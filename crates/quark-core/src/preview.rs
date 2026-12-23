@@ -131,7 +131,10 @@ fn range(header: Option<&str>, size: u64, cap: u64) -> Option<(u64, u64)> {
             let (a, b) = s.trim().strip_prefix("bytes=")?.split_once('-')?;
             if a.is_empty() {
                 let n = b.parse::<u64>().ok()?;
-                (size.saturating_sub(n), last)
+                if n == 0 {
+                    return None;
+                }
+                (size.saturating_sub(n.min(cap)), last)
             } else {
                 (
                     a.parse::<u64>().ok()?,
@@ -150,6 +153,7 @@ fn range(header: Option<&str>, size: u64, cap: u64) -> Option<(u64, u64)> {
 pub struct Part {
     pub status: u16,
     pub mime: &'static str,
+    pub accept_ranges: bool,
     pub content_range: Option<String>,
     pub length: u64,
     pub bytes: Vec<u8>,
@@ -159,6 +163,7 @@ impl Part {
         Self {
             status,
             mime: "text/plain",
+            accept_ranges: false,
             content_range: None,
             length: 0,
             bytes: vec![],
@@ -364,6 +369,7 @@ impl Core {
                     return Ok(Part {
                         status: 200,
                         mime,
+                        accept_ranges: false,
                         length: bytes.len() as u64,
                         content_range: None,
                         bytes: if head { vec![] } else { bytes },
@@ -374,7 +380,7 @@ impl Core {
                 }
                 let cap = if head {
                     g.size
-                } else if matches!(g.feature, Feature::Images) {
+                } else if matches!(g.feature, Feature::Images) || header.is_none() {
                     IMAGE
                 } else {
                     SEGMENT
@@ -391,10 +397,11 @@ impl Core {
                 } else {
                     self.fetch_part(g, start, end).await?
                 };
-                let partial = header.is_some() || end + 1 < g.size;
+                let partial = header.is_some();
                 Ok(Part {
                     status: if partial { 206 } else { 200 },
                     mime: g.mime,
+                    accept_ranges: true,
                     content_range: partial.then(|| format!("bytes {start}-{end}/{}", g.size)),
                     length: end - start + 1,
                     bytes,
@@ -735,6 +742,7 @@ mod tests {
         assert_eq!(range(Some("bytes=0-1"), 90, 10), Some((0, 1)));
         assert_eq!(range(Some("bytes=70-"), 90, 10), Some((70, 79)));
         assert_eq!(range(Some("bytes=-8"), 90, 10), Some((82, 89)));
+        assert_eq!(range(Some("bytes=-50"), 90, 10), Some((80, 89)));
         assert_eq!(range(Some("bytes=89-999"), 90, 10), Some((89, 89)));
         for h in [
             "bytes=3-1",

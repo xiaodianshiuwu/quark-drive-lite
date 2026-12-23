@@ -813,7 +813,7 @@ window.QDLFeatureFactories.ai = function (context, signal) {
     await loadAgentMcp();
   }
 
-  /** 兜底复制：主进程 clipboard 不可用时退回渲染进程剪贴板 API。 */
+  /** 兜底复制：优先浏览器剪贴板 API，失败时走原生 IPC 剪贴板。 */
   async function copyTextToClipboard(text) {
     try {
       if (globalThis.navigator && globalThis.navigator.clipboard &&
@@ -821,9 +821,13 @@ window.QDLFeatureFactories.ai = function (context, signal) {
         await globalThis.navigator.clipboard.writeText(text);
         return true;
       }
-    } catch (err) {
-      return false;
-    }
+    } catch (_) { /* fallback below */ }
+    try {
+      if (API.has('clipboard', 'writeText')) {
+        var res = await API.clipboard.writeText(text);
+        if (res && res.ok) return true;
+      }
+    } catch (_) {}
     return false;
   }
 

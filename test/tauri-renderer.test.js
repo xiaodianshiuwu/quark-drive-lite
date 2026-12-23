@@ -789,7 +789,7 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
     await click('#btn-manage-features');
     assert.equal(await evaluate('QKUI.state.view'), 'features');
     assert.equal(await evaluate('document.activeElement.closest("#feature-preset")?.id'), 'feature-preset');
-    assert.equal(await evaluate('document.querySelectorAll("#view-features input[role=switch]").length'), 25);
+    assert.equal(await evaluate('document.querySelectorAll("#view-features input[role=switch]").length'), 23);
     assert.equal(await evaluate('document.getElementById("feature-management").getBoundingClientRect().top < innerHeight / 2'), true);
     await click('[data-view="files"]');
     try {
@@ -2318,12 +2318,13 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
     assert.equal(await clears(), before, 'old confirmation must not submit a clear for a new account');
   });
 
-  await t.test('all 25 desktop switches change both the displayed and saved value without reloading', async () => {
+  await t.test('all 23 desktop switches change both the displayed and saved value without reloading', async () => {
     await cdp('Page.navigate', { url: rendererUrl + '?deltaTransfers=1' });
     await until('performance.getEntriesByName("qdl-ui-ready").length > 0 && !QKUI.state.loading', 'feature fixture ready');
     await evaluate('QKUI.setView("features"); __fixtureCalls.length = 0; window.switchRun = 1');
     const rows = await evaluate('Array.from(document.querySelectorAll(".module-row[data-feature]"), r => [r.dataset.feature,r.querySelector("input").id])');
-    assert.equal(rows.length, 25);
+    assert.equal(rows.length, 23);
+    assert.equal(await evaluate('document.getElementById("set-float-ball") === null && document.getElementById("set-float-unarchive") === null'), true);
     for (const [key, id] of rows) {
       for (const on of [true, false]) {
         if (await evaluate(`document.getElementById("${id}").checked`) === on) {
@@ -2340,6 +2341,41 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
       assert.equal(await evaluate('window.switchRun'), 1);
     }
     assert.equal(await evaluate('__fixtureCalls.some(c=>["auth.login","auth.qrStart","transfer.download","transfer.upload"].includes(c.method))'), false);
+  });
+
+  await t.test('v1.5.1 deep audit regressions: color-scheme sync, checkbox shortcuts, and IME Escape guard', async () => {
+    await cdp('Page.navigate', { url: rendererUrl + '?deltaTransfers=1' });
+    await until('performance.getEntriesByName("qdl-ui-ready").length > 0 && !QKUI.state.loading', 'audit fixture ready');
+    await evaluate('QKUI.setView("settings")');
+    await click('#set-theme [data-theme="dark"]');
+    assert.equal(await evaluate('document.documentElement.getAttribute("data-theme")'), 'dark');
+    assert.equal(await evaluate('document.querySelector("meta[name=color-scheme]")?.getAttribute("content")'), 'dark');
+    await click('#set-theme [data-theme="light"]');
+    assert.equal(await evaluate('document.querySelector("meta[name=color-scheme]")?.getAttribute("content")'), 'light');
+
+    // Checking a row checkbox must not disable global Escape selection clear.
+    await evaluate('QKUI.setView("files")');
+    await until('document.querySelectorAll(".row input[type=checkbox]").length > 0', 'rows rendered');
+    await evaluate(`(() => {
+      const cb = document.querySelector('.row input[type=checkbox]');
+      cb.focus();
+      cb.click();
+    })()`);
+    assert.equal(await evaluate('QKUI.state.selected.size'), 1);
+    await evaluate(`document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))`);
+    assert.equal(await evaluate('QKUI.state.selected.size'), 0);
+
+    // Pressing Escape during IME composition must not close an open dialog.
+    await click('#btn-mkdir');
+    await until('!!document.querySelector(".overlay:not(.overlay-out) .dlg")', 'mkdir dialog open');
+    await evaluate(`(() => {
+      const ev = new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true });
+      Object.defineProperty(ev, 'isComposing', { value: true });
+      document.dispatchEvent(ev);
+    })()`);
+    assert.equal(await evaluate('!!document.querySelector(".overlay:not(.overlay-out) .dlg")'), true);
+    await evaluate(`document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))`);
+    await until('!document.querySelector(".overlay:not(.overlay-out) .dlg")', 'mkdir dialog closed by real Escape');
   });
 
 });

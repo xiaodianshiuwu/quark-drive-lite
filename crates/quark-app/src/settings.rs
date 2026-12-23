@@ -12,7 +12,7 @@ use tokio::sync::Mutex;
 pub struct FeatureSettings {
     core: Core,
     agent: Arc<AgentModule>,
-    surface: Surface,
+    _surface: Surface,
     transition: Mutex<()>,
     keepalive: Mutex<Option<tokio::task::JoinHandle<()>>>,
     exiting: std::sync::atomic::AtomicBool,
@@ -23,7 +23,7 @@ impl FeatureSettings {
         Arc::new(Self {
             core,
             agent,
-            surface,
+            _surface: surface,
             transition: Mutex::new(()),
             keepalive: Mutex::new(None),
             exiting: false.into(),
@@ -62,21 +62,11 @@ impl FeatureSettings {
     pub async fn apply(self: &Arc<Self>, method: &str, mut patch: Value) -> Result<Value> {
         if method == "features.applyPreset" {
             patch = features::preset(patch["mode"].as_str().unwrap_or_default())?;
-            if matches!(self.surface, Surface::Web) {
-                let fields = patch.as_object_mut().expect("preset object");
-                for feature in [Feature::TransferFloat, Feature::ArchiveFloat] {
-                    fields.remove(feature.key());
-                }
-            }
         }
         if method == "settings.set" {
             if let Some(fields) = patch.as_object_mut() {
                 fields.remove("featureRevision");
                 fields.remove("featurePreset");
-                if matches!(self.surface, Surface::Web) {
-                    fields.remove(Feature::TransferFloat.key());
-                    fields.remove(Feature::ArchiveFloat.key());
-                }
             }
         }
         if patch.get("serverOptIn").is_some() || patch.get("telemetryOptIn").is_some() {

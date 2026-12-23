@@ -546,8 +546,6 @@ async function bootApp(opts = {}) {
           shareLinksEnabled: mode !== 'minimal',
           cloudArchiveEnabled: mode !== 'minimal',
           clipboardShareDetect: mode === 'advanced',
-          floatingTransferBall: mode === 'advanced',
-          floatingUnarchiveWindow: mode === 'advanced',
           aiBetaEnabled: mode === 'advanced'
         });
       }

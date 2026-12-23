@@ -42,7 +42,6 @@ struct State {
     login: Arc<WebLogin>,
     logging_out: Arc<AtomicBool>,
     account_control: Arc<tokio::sync::Mutex<()>>,
-    last_unarchive: Arc<std::sync::Mutex<Option<(u64, Value)>>>,
     profile_location: Arc<profile_location::ProfileLocation>,
     managed_update_package: Arc<tokio::sync::Mutex<Option<tempfile::TempDir>>>,
     #[cfg(target_os = "linux")]
@@ -68,61 +67,30 @@ fn builtin_ui_entry_url() -> tauri::Url {
     tauri::Url::parse(raw).expect("valid builtin url")
 }
 
-fn ui_url_for_page(page: &str, hot_active: bool) -> tauri::WebviewUrl {
-    if hot_active {
-        #[cfg(target_os = "windows")]
-        let raw = format!("http://qdl-ui.localhost/{page}");
-        #[cfg(not(target_os = "windows"))]
-        let raw = format!("qdl-ui://localhost/{page}");
-        tauri::WebviewUrl::External(tauri::Url::parse(&raw).expect("valid hot-ui page url"))
+fn is_hot_ui_origin(window: &tauri::WebviewWindow) -> bool {
+    window.url().is_ok_and(|u| {
+        u.scheme() == "qdl-ui"
+            || ((u.scheme() == "http" || u.scheme() == "https")
+                && u.host_str() == Some("qdl-ui.localhost"))
+    })
+}
+
+fn apply_main_window_theme(window: &tauri::WebviewWindow, theme: &str) {
+    let dark = theme == "dark";
+    let _ = window.set_theme(Some(if dark {
+        tauri::Theme::Dark
     } else {
-        tauri::WebviewUrl::App(page.into())
-    }
-}
-
-fn floating_page_for_label(label: &str) -> Option<&'static str> {
-    match label {
-        "float-ball" => Some("float-ball.html"),
-        "float-unarchive" => Some("float-unarchive.html"),
-        _ => None,
-    }
-}
-
-fn floating_uses_hot_ui(app: &tauri::AppHandle, page: &str, hot_active: bool) -> bool {
-    hot_active
-        && app
-            .try_state::<State>()
-            .is_some_and(|st| quark_core::hot_ui::read_verified_asset(&st.core.profile_dir(), page).is_some())
-}
-
-fn sync_floating_windows_ui_origin(app: &tauri::AppHandle, hot_active: bool) {
-    for label in ["float-ball", "float-unarchive"] {
-        let Some(page) = floating_page_for_label(label) else {
-            continue;
-        };
-        let Some(win) = app.get_webview_window(label) else {
-            continue;
-        };
-        let use_hot = floating_uses_hot_ui(app, page, hot_active);
-        let url_str = if use_hot {
-            #[cfg(target_os = "windows")]
-            { format!("http://qdl-ui.localhost/{page}") }
-            #[cfg(not(target_os = "windows"))]
-            { format!("qdl-ui://localhost/{page}") }
-        } else {
-            #[cfg(target_os = "windows")]
-            { format!("http://tauri.localhost/{page}") }
-            #[cfg(not(target_os = "windows"))]
-            { format!("tauri://localhost/{page}") }
-        };
-        if let Ok(url) = tauri::Url::parse(&url_str) {
-            let _ = win.navigate(url);
-        }
-    }
+        tauri::Theme::Light
+    }));
+    let bg = if dark {
+        tauri::window::Color(0x11, 0x13, 0x18, 0xff)
+    } else {
+        tauri::window::Color(0xf3, 0xf5, 0xf9, 0xff)
+    };
+    let _ = window.set_background_color(Some(bg));
 }
 
 fn arm_hot_ui_watchdog(
-    app: tauri::AppHandle,
     window: tauri::WebviewWindow,
     profile: PathBuf,
     confirmed: Arc<AtomicBool>,
@@ -148,7 +116,6 @@ fn arm_hot_ui_watchdog(
                 "hot UI boot watchdog timed out; rolled back to built-in UI",
             );
             let _ = window.navigate(builtin_ui_entry_url());
-            sync_floating_windows_ui_origin(&app, false);
         }
     });
 }
@@ -186,81 +153,6 @@ fn trusted(window: &tauri::WebviewWindow) -> bool {
     window.label() == "main" && is_local_origin(window)
 }
 
-fn trusted_floating(window: &tauri::WebviewWindow, method: &str) -> bool {
-    matches!(window.label(), "float-ball" | "float-unarchive")
-        && is_local_origin(window)
-        && matches!(
-            method,
-            "app.openView"
-                | "float.close"
-                | "float.unarchiveState"
-                | "settings.get"
-                | "transfer.list"
-                | "transfer.activity"
-        )
-}
-
-fn sync_floating_window(app: &tauri::AppHandle, label: &str, enabled: bool) {
-    if !enabled {
-        if let Some(w) = app.get_webview_window(label) {
-            let _ = w.close();
-        }
-        return;
-    }
-    if let Some(w) = app.get_webview_window(label) {
-        let _ = w.show();
-        return;
-    }
-    let (page, title, width, height, setting_key) = match label {
-        "float-ball" => ("float-ball.html", "传输悬浮球", 242.0, 62.0, "floatingTransferBall"),
-        "float-unarchive" => (
-            "float-unarchive.html",
-            "云解压悬浮窗",
-            328.0,
-            172.0,
-            "floatingUnarchiveWindow",
-        ),
-        _ => return,
-    };
-    let use_hot = app
-        .try_state::<State>()
-        .is_some_and(|st| floating_uses_hot_ui(app, page, st.hot_ui_active.load(Ordering::SeqCst)));
-    if let Ok(win) = tauri::WebviewWindowBuilder::new(
-        app,
-        label,
-        ui_url_for_page(page, use_hot),
-    )
-    .title(title)
-    .inner_size(width, height)
-    .resizable(false)
-    .decorations(false)
-    .always_on_top(true)
-    .skip_taskbar(true)
-    .build()
-    {
-        let close_app = app.clone();
-        win.on_window_event(move |event| {
-            if let tauri::WindowEvent::CloseRequested { .. } = event {
-                if let Some(st) = close_app.try_state::<State>() {
-                    if st.shutting_down.load(Ordering::SeqCst) {
-                        return;
-                    }
-                    if st
-                        .core
-                        .settings()
-                        .get(setting_key)
-                        .and_then(|v| v.as_bool())
-                        == Some(true)
-                    {
-                        let _ = st.core.set_settings(json!({ setting_key: false }));
-                        let _ = close_app.emit_to("main", "qk:settings-sync", st.core.settings());
-                    }
-                }
-            }
-        });
-    }
-}
-
 #[tauri::command]
 async fn preview_bytes(window:tauri::WebviewWindow,state:tauri::State<'_,State>,id:String) -> Result<tauri::ipc::Response> {
     if !trusted(&window) { return Err(Error::new("FORBIDDEN","仅限主窗口使用")); }
@@ -277,7 +169,7 @@ async fn qk_call(
     method: String,
     params: Value,
 ) -> Result<Value> {
-    if !trusted(&window) && !trusted_floating(&window, &method) {
+    if !trusted(&window) {
         return Err(Error::new("FORBIDDEN", "只允许应用主界面调用"));
     }
     let started = std::time::Instant::now();
@@ -291,22 +183,31 @@ async fn qk_call(
 fn read_clipboard_command(bin: &str, args: &[&str]) -> Option<String> {
     use std::io::Read;
     use std::process::{Command, Stdio};
-    let mut child = Command::new(bin)
+    let mut cmd = Command::new(bin);
+    #[cfg(target_os = "linux")]
+    strip_linux_compat_env(&mut cmd);
+    let mut child = cmd
         .args(args)
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
         .ok()?;
+    let stdout = child.stdout.take()?;
+    // Drain stdout concurrently while waiting so large clipboards never deadlock the kernel pipe buffer.
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let mut limited = stdout.take(16 * 1024);
+        let _ = limited.read_to_end(&mut buf);
+        // Drain remaining bytes briefly or drop stdout so child receives SIGPIPE instead of blocking.
+        buf
+    });
     let deadline = std::time::Instant::now() + Duration::from_millis(500);
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
-                if !status.success() {
+                let buf = reader.join().unwrap_or_default();
+                if !status.success() && buf.is_empty() {
                     return None;
-                }
-                let mut buf = Vec::new();
-                if let Some(stdout) = child.stdout.take() {
-                    let _ = stdout.take(16 * 1024).read_to_end(&mut buf);
                 }
                 return Some(String::from_utf8_lossy(&buf).chars().take(4096).collect());
             }
@@ -314,6 +215,7 @@ fn read_clipboard_command(bin: &str, args: &[&str]) -> Option<String> {
                 if std::time::Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
+                    let _ = reader.join();
                     return None;
                 }
                 std::thread::sleep(Duration::from_millis(10));
@@ -321,10 +223,113 @@ fn read_clipboard_command(bin: &str, args: &[&str]) -> Option<String> {
             Err(_) => {
                 let _ = child.kill();
                 let _ = child.wait();
+                let _ = reader.join();
                 return None;
             }
         }
     }
+}
+
+#[cfg(unix)]
+fn write_clipboard_command(bin: &str, args: &[&str], text: &str) -> bool {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let mut cmd = Command::new(bin);
+    #[cfg(target_os = "linux")]
+    strip_linux_compat_env(&mut cmd);
+    let Ok(mut child) = cmd
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(text.as_bytes());
+    }
+    let deadline = std::time::Instant::now() + Duration::from_millis(600);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn write_clipboard_text_native(text: &str) -> bool {
+    write_clipboard_command("/usr/bin/pbcopy", &[], text)
+}
+
+#[cfg(target_os = "windows")]
+fn write_clipboard_text_native(text: &str) -> bool {
+    const CF_UNICODETEXT: u32 = 13;
+    const GMEM_MOVEABLE: u32 = 0x0002;
+    extern "system" {
+        fn OpenClipboard(hwnd_new_owner: *mut std::ffi::c_void) -> i32;
+        fn CloseClipboard() -> i32;
+        fn EmptyClipboard() -> i32;
+        fn SetClipboardData(format: u32, hmem: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
+        fn GlobalAlloc(flags: u32, bytes: usize) -> *mut std::ffi::c_void;
+        fn GlobalLock(hmem: *mut std::ffi::c_void) -> *mut u16;
+        fn GlobalUnlock(hmem: *mut std::ffi::c_void) -> i32;
+        fn GlobalFree(hmem: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
+    }
+    let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    let bytes = wide.len() * std::mem::size_of::<u16>();
+    unsafe {
+        if OpenClipboard(std::ptr::null_mut()) == 0 {
+            return false;
+        }
+        let ok = (|| {
+            if EmptyClipboard() == 0 {
+                return false;
+            }
+            let hmem = GlobalAlloc(GMEM_MOVEABLE, bytes);
+            if hmem.is_null() {
+                return false;
+            }
+            let ptr = GlobalLock(hmem);
+            if ptr.is_null() {
+                GlobalFree(hmem);
+                return false;
+            }
+            std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
+            GlobalUnlock(hmem);
+            if SetClipboardData(CF_UNICODETEXT, hmem).is_null() {
+                GlobalFree(hmem);
+                return false;
+            }
+            true
+        })();
+        CloseClipboard();
+        ok
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+fn write_clipboard_text_native(text: &str) -> bool {
+    if std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
+        && write_clipboard_command("wl-copy", &[], text)
+    {
+        return true;
+    }
+    write_clipboard_command("xclip", &["-selection", "clipboard"], text)
+        || write_clipboard_command("xsel", &["-b", "-i"], text)
 }
 
 #[cfg(target_os = "macos")]
@@ -418,6 +423,22 @@ async fn qk_call_inner(
         .unwrap_or_default();
         return Ok(json!({ "text": text }));
     }
+    if method == "clipboard.writeText" {
+        let text = params["text"].as_str().unwrap_or("");
+        if text.len() > 256 * 1024 {
+            return Err(Error::new("INVALID_ARG", "剪贴板文本过大"));
+        }
+        let owned = text.to_owned();
+        let ok = tokio::time::timeout(
+            Duration::from_millis(800),
+            tokio::task::spawn_blocking(move || write_clipboard_text_native(&owned)),
+        )
+        .await
+        .ok()
+        .and_then(|res| res.ok())
+        .unwrap_or(false);
+        return Ok(json!({ "ok": ok }));
+    }
     if method == "app.openView" {
         if let Some(main_win) = app.get_webview_window("main") {
             let _ = main_win.unminimize();
@@ -425,64 +446,6 @@ async fn qk_call_inner(
             let _ = main_win.set_focus();
         }
         let _ = app.emit_to("main", "qk:open-view", params);
-        return Ok(json!({ "ok": true }));
-    }
-    if method == "float.close" {
-        let target = params["target"].as_str().unwrap_or("");
-        let (label, setting_key) = match target {
-            "ball" => ("float-ball", "floatingTransferBall"),
-            "unarchive" => ("float-unarchive", "floatingUnarchiveWindow"),
-            _ => return Err(Error::new("INVALID_ARG", "未知悬浮窗标识")),
-        };
-        let _account_guard = state.account_control.lock().await;
-        let _ = state.core.set_settings(json!({ setting_key: false }));
-        if target == "unarchive" {
-            reset_unarchive_progress(app, state);
-        }
-        sync_floating_window(app, label, false);
-        let _ = app.emit_to("main", "qk:settings-sync", state.core.settings());
-        return Ok(json!({ "ok": true }));
-    }
-    if matches!(method, "float.unarchiveSession" | "float.unarchiveProgress" | "float.unarchiveState") {
-        let _account_guard = state.account_control.lock().await;
-        if state.login.active()
-            || state.logging_out.load(Ordering::SeqCst)
-            || state.core.account_key().is_none()
-        {
-            return Ok(Value::Null);
-        }
-        let generation = state.core.session_generation();
-        if method == "float.unarchiveSession" {
-            return Ok(json!(generation));
-        }
-        if method == "float.unarchiveState" {
-            let cached = state.last_unarchive.lock().ok();
-            return Ok(cached
-                .as_deref()
-                .and_then(Option::as_ref)
-                .filter(|(owner, _)| *owner == generation)
-                .map_or(Value::Null, |(_, progress)| progress.clone()));
-        }
-        let progress = &params["progress"];
-        let state_name = progress["state"].as_str();
-        if params["generation"].as_u64() != Some(generation)
-            || !matches!(state_name, Some("running" | "done" | "error"))
-        {
-            return Ok(Value::Null);
-        }
-        let enabled = state
-            .core
-            .settings()
-            .get("floatingUnarchiveWindow")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        if enabled {
-            if let Ok(mut guard) = state.last_unarchive.lock() {
-                *guard = (state_name == Some("running")).then(|| (generation, progress.clone()));
-            }
-            sync_floating_window(app, "float-unarchive", true);
-            let _ = app.emit_to("float-unarchive", "qk:unarchive-progress", progress);
-        }
         return Ok(json!({ "ok": true }));
     }
     if method == "app.info" {
@@ -644,12 +607,16 @@ async fn qk_call_inner(
                 result
             }
             "hub.openReleasePage" => {
-                #[cfg(target_os = "linux")]
-                open_with_clean_env(quark_core::hub::GITHUB_RELEASES_URL)
-                    .map_err(|e| file_action_error(native_text("browser"), &e))?;
-                #[cfg(not(target_os = "linux"))]
-                open::that(quark_core::hub::GITHUB_RELEASES_URL)
-                    .map_err(|e| file_action_error(native_text("browser"), &e))?;
+                let url = quark_core::hub::GITHUB_RELEASES_URL.to_owned();
+                let open_res = tauri::async_runtime::spawn_blocking(move || {
+                    #[cfg(target_os = "linux")]
+                    { open_with_clean_env(&url) }
+                    #[cfg(not(target_os = "linux"))]
+                    { open::that(&url) }
+                })
+                .await
+                .map_err(shell_error)?;
+                open_res.map_err(|e| file_action_error(native_text("browser"), &e))?;
                 Ok(json!({ "ok": true, "url": quark_core::hub::GITHUB_RELEASES_URL }))
             }
             "hub.openExternalUrl" => {
@@ -659,12 +626,16 @@ async fn qk_call_inner(
                 if parsed.scheme() != "https" || !parsed.username().is_empty() || parsed.password().is_some() {
                     return Err(Error::new("FORBIDDEN", "安全策略仅允许打开 HTTPS 外部链接"));
                 }
-                #[cfg(target_os = "linux")]
-                open_with_clean_env(parsed.as_str())
-                    .map_err(|e| file_action_error(native_text("browser"), &e))?;
-                #[cfg(not(target_os = "linux"))]
-                open::that(parsed.as_str())
-                    .map_err(|e| file_action_error(native_text("browser"), &e))?;
+                let url = parsed.to_string();
+                let open_res = tauri::async_runtime::spawn_blocking(move || {
+                    #[cfg(target_os = "linux")]
+                    { open_with_clean_env(&url) }
+                    #[cfg(not(target_os = "linux"))]
+                    { open::that(&url) }
+                })
+                .await
+                .map_err(shell_error)?;
+                open_res.map_err(|e| file_action_error(native_text("browser"), &e))?;
                 Ok(json!({ "ok": true }))
             }
             "hub.runtimeStatus" => Ok(state.hub.runtime_status(ver)),
@@ -673,7 +644,6 @@ async fn qk_call_inner(
                 let profile = state.core.profile_dir();
                 if let Some(active_ver) = quark_core::hot_ui::prepare_boot(&profile, ver) {
                     arm_hot_ui_watchdog(
-                        app.clone(),
                         window.clone(),
                         profile,
                         state.hot_ui_confirmed.clone(),
@@ -682,7 +652,6 @@ async fn qk_call_inner(
                         state.hub.clone(),
                     );
                     window.navigate(hot_ui_entry_url()).map_err(shell_error)?;
-                    sync_floating_windows_ui_origin(app, true);
                     Ok(json!({ "ok": true, "mode": "hot-ui", "version": active_ver }))
                 } else {
                     state.hot_ui_generation.fetch_add(1, Ordering::SeqCst);
@@ -690,7 +659,6 @@ async fn qk_call_inner(
                     window
                         .navigate(builtin_ui_entry_url())
                         .map_err(shell_error)?;
-                    sync_floating_windows_ui_origin(app, false);
                     Ok(json!({ "ok": true, "mode": "builtin", "version": ver }))
                 }
             }
@@ -702,9 +670,16 @@ async fn qk_call_inner(
                         record_update_phase(&state.hub, "restart_ready", None);
                     }
                 }
-                state.hot_ui_generation.fetch_add(1, Ordering::SeqCst);
-                state.hot_ui_confirmed.store(true, Ordering::SeqCst);
-                let st = quark_core::hot_ui::mark_boot_ready(&state.core.profile_dir(), ver);
+                // Only disarm the hot-UI watchdog when the signal comes from the actual qdl-ui origin;
+                // otherwise built-in UI racing navigate(hot_ui_entry_url) could mask a broken hot-UI bundle.
+                let hot_active = state.hot_ui_active.load(Ordering::SeqCst);
+                let st = if !hot_active || is_hot_ui_origin(window) {
+                    state.hot_ui_generation.fetch_add(1, Ordering::SeqCst);
+                    state.hot_ui_confirmed.store(true, Ordering::SeqCst);
+                    quark_core::hot_ui::mark_boot_ready(&state.core.profile_dir(), ver)
+                } else {
+                    quark_core::hot_ui::load_state(&state.core.profile_dir())
+                };
                 Ok(json!({
                     "ok": true,
                     "activeVersion": st.active_version,
@@ -719,7 +694,6 @@ async fn qk_call_inner(
                 window
                     .navigate(builtin_ui_entry_url())
                     .map_err(shell_error)?;
-                sync_floating_windows_ui_origin(app, false);
                 Ok(json!({ "ok": true, "rolledBack": true }))
             }
             "hub.sendTelemetry" => state.hub.send_telemetry(ver, params).await,
@@ -780,13 +754,10 @@ async fn qk_call_inner(
         state.logging_out.store(true, Ordering::SeqCst);
         let guard = LogoutGuard(state.logging_out.clone());
         (Some(state.account_control.lock().await), Some(guard))
-    } else if method == "settings.set" && params.get("floatingUnarchiveWindow").is_some() {
-        (Some(state.account_control.lock().await), None)
     } else {
         (None, None)
     };
     if method == "auth.logout" {
-        reset_unarchive_progress(app, state);
         cancel_web_login(app, state);
         state.core.call("auth.qrCancel", json!({"force":true})).await?;
         state.transfers.pause_all().await?;
@@ -823,7 +794,6 @@ async fn qk_call_inner(
             return Err(Error::new("ABORTED", "正在退出登录"));
         }
         state.transfers.pause_all().await?;
-        reset_unarchive_progress(app, state);
         state.agent.reset_for_account_change().await;
         let _ = state.core.call("auth.getUserInfo", Value::Null).await;
         if let Ok(auth) = state.core.call("auth.status", Value::Null).await {
@@ -847,19 +817,10 @@ async fn qk_call_inner(
     if matches!(method, "settings.set" | "features.applyPreset") {
         if let Ok(ref saved) = result {
             state.transfers.notify_scheduler();
-            if let Some(ball) = saved.get("floatingTransferBall").and_then(|v| v.as_bool()) {
-                sync_floating_window(app, "float-ball", ball);
-            }
-            if let Some(unarch) = saved.get("floatingUnarchiveWindow").and_then(|v| v.as_bool()) {
-                let unarch = unarch && saved["cloudArchiveEnabled"] == true;
-                if !unarch {
-                    reset_unarchive_progress(app, state);
-                }
-                sync_floating_window(app, "float-unarchive", unarch);
-            }
             if let Some(theme) = saved.get("theme").and_then(|v| v.as_str()) {
-                let _ = app.emit_to("float-ball", "qk:theme-changed", theme);
-                let _ = app.emit_to("float-unarchive", "qk:theme-changed", theme);
+                if let Some(main_win) = app.get_webview_window("main") {
+                    apply_main_window_theme(&main_win, theme);
+                }
             }
         }
     }
@@ -893,13 +854,6 @@ fn collect_active_transfer_hints(transfers: &TransferManager) -> Vec<Value> {
             })
         })
         .collect()
-}
-
-fn reset_unarchive_progress(app: &tauri::AppHandle, state: &State) {
-    if let Ok(mut cached) = state.last_unarchive.lock() {
-        *cached = None;
-    }
-    let _ = app.emit_to("float-unarchive", "qk:unarchive-progress", Value::Null);
 }
 
 // Lifecycle changes are serialized by account_control. A delayed Drop may only release
@@ -979,15 +933,35 @@ async fn login(app: tauri::AppHandle, state: State) -> Result<Value> {
     })
     .build()
     .map_err(shell_error)?;
+    let closed_notify = Arc::new(tokio::sync::Notify::new());
+    {
+        let notify = closed_notify.clone();
+        let win_for_close = window.clone();
+        window.on_window_event(move |event| match event {
+            tauri::WindowEvent::CloseRequested { .. } => {
+                let _ = win_for_close.clear_all_browsing_data();
+                notify.notify_waiters();
+            }
+            tauri::WindowEvent::Destroyed => {
+                notify.notify_waiters();
+            }
+            _ => {}
+        });
+    }
     drop(guard);
-    let is_current_login = || lease.current() && !state.logging_out.load(Ordering::SeqCst)
+    let is_current_login = || lease.current()
+        && !state.logging_out.load(Ordering::SeqCst)
+        && !state.shutting_down.load(Ordering::SeqCst)
         && app.get_webview_window(&label).is_some();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(300);
     let result=async {
         let mut last=String::new();
         while tokio::time::Instant::now()<deadline {
             if !is_current_login() { return Err(Error::new("ABORTED", "登录已取消")); }
-            tokio::time::sleep(Duration::from_millis(1500)).await;
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_millis(1500)) => {}
+                _ = closed_notify.notified() => {}
+            }
             if !is_current_login() { return Err(Error::new("ABORTED", "登录已取消")); }
             let w = window.clone();
             // Cookie APIs may block on WebView2; never call them on the UI thread.
@@ -1028,7 +1002,6 @@ async fn login(app: tauri::AppHandle, state: State) -> Result<Value> {
                 }
                 return Err(err);
             }
-            reset_unarchive_progress(&app, &state);
             state.agent.reset_for_account_change().await;
             let _ = state.core.call("auth.getUserInfo", Value::Null).await;
             let auth = state.core.call("auth.status", Value::Null).await?;
@@ -2081,8 +2054,9 @@ fn main() {
                 };
                 let mut response = tauri::http::Response::builder()
                     .status(part.status).header("Content-Type",part.mime)
-                    .header("Accept-Ranges","bytes").header("Content-Length",part.length)
+                    .header("Content-Length",part.length)
                     .header("Cache-Control","no-store").header("X-Content-Type-Options","nosniff");
+                if part.accept_ranges { response=response.header("Accept-Ranges","bytes"); }
                 if let Some(range)=part.content_range { response=response.header("Content-Range",range); }
                 responder.respond(response.body(part.bytes).unwrap_or_default());
             });
@@ -2115,19 +2089,27 @@ fn main() {
                 .unwrap()
         })
         .invoke_handler(tauri::generate_handler![qk_call, preview_bytes, smoke_report])
+        .on_menu_event(|app, event| {
+            if event.id() == "app.quit" {
+                app.exit(0);
+            }
+        })
         .setup(move |app| {
             let setup_started = std::time::Instant::now();
-            let install_menu = || -> tauri::Result<()> {
-                #[cfg(target_os = "macos")]
-                let file_label = desktop_locale::macos_text("MenuCommands", "File", native_text("file"));
-                #[cfg(not(target_os = "macos"))]
-                let file_label = native_text("file");
-                let file_menu = tauri::menu::SubmenuBuilder::new(app, file_label)
-                    .quit_with_text(native_text("quit"))
-                    .build()?;
-                #[cfg(target_os = "macos")]
-                let app_menu = {
+            #[cfg(target_os = "macos")]
+            {
+                let install_menu = || -> tauri::Result<()> {
                     let menu_text = |key, fallback| desktop_locale::macos_text("MenuCommands", key, native_text(fallback));
+                    let quit_item = tauri::menu::MenuItemBuilder::with_id("app.quit", native_text("quit"))
+                        .accelerator("CmdOrCtrl+Q")
+                        .build(app)?;
+                    let app_submenu = tauri::menu::SubmenuBuilder::new(app, app.package_info().name.clone())
+                        .hide()
+                        .hide_others()
+                        .show_all()
+                        .separator()
+                        .item(&quit_item)
+                        .build()?;
                     let edit_menu = tauri::menu::SubmenuBuilder::new(app, native_text("edit"))
                         .undo_with_text(native_text("undo"))
                         .redo_with_text(native_text("redo"))
@@ -2137,19 +2119,21 @@ fn main() {
                         .paste_with_text(menu_text("Paste", "paste"))
                         .select_all_with_text(menu_text("Select All", "select_all"))
                         .build()?;
-                    tauri::menu::MenuBuilder::new(app)
-                        .item(&file_menu)
+                    let window_menu = tauri::menu::SubmenuBuilder::new(app, "Window")
+                        .minimize()
+                        .close_window()
+                        .fullscreen()
+                        .build()?;
+                    let app_menu = tauri::menu::MenuBuilder::new(app)
+                        .item(&app_submenu)
                         .item(&edit_menu)
-                        .build()?
+                        .item(&window_menu)
+                        .build()?;
+                    app.set_menu(app_menu).map(|_| ())
                 };
-                #[cfg(not(target_os = "macos"))]
-                let app_menu = tauri::menu::MenuBuilder::new(app)
-                    .item(&file_menu)
-                    .build()?;
-                app.set_menu(app_menu).map(|_| ())
-            };
-            if install_menu().is_err() {
-                exit_startup_gracefully(app, false, native_text("desktop_init"));
+                if install_menu().is_err() {
+                    exit_startup_gracefully(app, false, native_text("desktop_init"));
+                }
             }
             let profile_start = std::time::Instant::now();
             let override_path = std::env::var_os("QK_PROFILE_DIR").map(PathBuf::from);
@@ -2269,7 +2253,6 @@ fn main() {
                 login: Arc::new(WebLogin::default()),
                 logging_out: Arc::new(AtomicBool::new(false)),
                 account_control: Arc::new(tokio::sync::Mutex::new(())),
-                last_unarchive: Arc::new(std::sync::Mutex::new(None)),
                 profile_location: Arc::new(profile_location),
                 managed_update_package: Arc::new(tokio::sync::Mutex::new(None)),
                 #[cfg(target_os = "linux")]
@@ -2286,6 +2269,10 @@ fn main() {
                     close_handle.exit(0);
                 }
             });
+            let init_settings = state.core.settings();
+            if let Some(theme) = init_settings["theme"].as_str() {
+                apply_main_window_theme(&main_window, theme);
+            }
             app.manage(state.clone());
             // L2: activate Ed25519+SHA-256 verified hot-UI bundle if staged & compatible, guarded by 8s watchdog.
             if std::env::var_os("QK_SMOKE_REPORT").is_none() {
@@ -2299,7 +2286,6 @@ fn main() {
                         &format!("activating verified UI hotfix {hot_ver}"),
                     );
                     arm_hot_ui_watchdog(
-                        app.handle().clone(),
                         main_window.clone(),
                         profile.clone(),
                         state.hot_ui_confirmed.clone(),
@@ -2310,12 +2296,13 @@ fn main() {
                     let _ = main_window.navigate(hot_ui_entry_url());
                 }
             }
-            let init_settings = state.core.settings();
-            if init_settings["floatingTransferBall"].as_bool() == Some(true) {
-                sync_floating_window(app.handle(), "float-ball", true);
-            }
-            if quark_core::features::Feature::ArchiveFloat.enabled(&init_settings) {
-                sync_floating_window(app.handle(), "float-unarchive", true);
+            let hidden_smoke = cfg!(debug_assertions)
+                && std::env::var_os("QK_SMOKE_REPORT").is_some()
+                && std::env::var_os("QK_SMOKE_DESKTOP").is_none()
+                && std::env::var_os("QK_SMOKE_VISIBLE").is_none();
+            if !hidden_smoke {
+                let _ = main_window.show();
+                let _ = main_window.set_focus();
             }
             tauri::async_runtime::spawn(async move {
                 features.restore().await;
@@ -2354,9 +2341,6 @@ fn main() {
                         // Previously signed UI bundles may still consume the legacy array.
                         let _ = handle.emit_to("main", "qk:transfer-update", transfers.snapshot());
                     }
-                    if handle.get_webview_window("float-ball").is_some() {
-                        let _ = handle.emit_to("float-ball", "qk:transfer-activity", transfers.activity());
-                    }
                     last_emit = tokio::time::Instant::now();
                 }
             });
@@ -2389,6 +2373,20 @@ fn main() {
             let shutting_down = Arc::new(AtomicBool::new(false));
             let shutdown_done = Arc::new(AtomicBool::new(false));
             move |app, event| {
+                #[cfg(target_os = "macos")]
+                if let tauri::RunEvent::Reopen {
+                    has_visible_windows: false,
+                    ..
+                } = event
+                {
+                    if !shutting_down.load(Ordering::SeqCst) {
+                        if let Some(main_win) = app.get_webview_window("main") {
+                            let _ = main_win.unminimize();
+                            let _ = main_win.show();
+                            let _ = main_win.set_focus();
+                        }
+                    }
+                }
                 if let tauri::RunEvent::Exit = event {
                     if let Some(st) = app.try_state::<State>() {
                         finish_session(&st.core.profile_dir());
@@ -2401,12 +2399,17 @@ fn main() {
                         if !shutting_down.swap(true, Ordering::SeqCst) {
                             if let Some(st) = app.try_state::<State>() {
                                 st.shutting_down.store(true, Ordering::SeqCst);
+                                cancel_web_login(app, &st);
                             }
                             if let Some(main_win) = app.get_webview_window("main") {
-                                let _ = main_win.hide();
+                                #[cfg(target_os = "macos")]
+                                let skip_hide = main_win.is_fullscreen().unwrap_or(false);
+                                #[cfg(not(target_os = "macos"))]
+                                let skip_hide = false;
+                                if !skip_hide {
+                                    let _ = main_win.hide();
+                                }
                             }
-                            sync_floating_window(app, "float-ball", false);
-                            sync_floating_window(app, "float-unarchive", false);
                             let handle = app.clone();
                             let manager = app.state::<State>().transfers.clone();
                             let agent = app.state::<State>().agent.clone();

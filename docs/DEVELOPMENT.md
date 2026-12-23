@@ -29,9 +29,9 @@ macOS 默认构建 `.app`，Linux 默认构建 `.deb`、`.rpm` 与 `.AppImage`�
   - 官方完整构建通过 `--features proprietary-engine` 与 `QDL_REQUIRE_PROPRIETARY_ENGINE=1` 静态链接受控私有仓库中的 `src/engine_private/` 核心高速传输引擎；公开构建无需任何私有源码即可完成完整编译与测试。
 - `crates/quark-agent`（AGPL-3.0-only）：Agent 工具层（20 个工具，含 `delete_entries`）、本机 MCP 网关、内置对话与脱敏审计日志。
 - `src-tauri`（AGPL-3.0-only）：原生窗口、登录、系统对话框、受限 IPC 命令与生命周期。
-- `src/renderer`（AGPL-3.0-only）：桌面前端界面、Tauri bridge、虚拟列表与悬浮窗。
+- `src/renderer`（AGPL-3.0-only）：桌面前端界面、Tauri bridge 与虚拟列表。
 
-`core` / `transfer` 不依赖 Tauri。登录窗口的远端页面没有本地系统命令权限；仅打包主界面允许调用完整桥接，悬浮窗仅限最小只读/控制白名单。Cookie 只保存在本机加密资料目录，禁止提交资料目录、签名链接、凭据或任何私有源码覆盖文件。
+`core` / `transfer` 不依赖 Tauri。登录窗口的远端页面没有本地系统命令权限；仅打包主界面允许调用完整桥接。Cookie 只保存在本机加密资料目录，禁止提交资料目录、签名链接、凭据或任何私有源码覆盖文件。
 
 登录绑定在换号或重新扫码时改变、普通 Cookie 轮换时保留；中断任务重启后为暂停，不自动访问云端。退出先保存暂停状态，最长等待 8 秒；提交中断的不确定阶段保留待核对记录，不自动重复创建上传。
 

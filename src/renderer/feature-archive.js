@@ -403,19 +403,6 @@ window.QDLFeatureFactories.archive = function (context, signal) {
         }
       }
 
-      async function pushFloatUnarchive(payload) {
-        if (!state.settings.floatingUnarchiveWindow || !API.has('app', 'unarchiveProgress')) return;
-        if (!floatSession && API.has('app', 'unarchiveSession')) {
-          floatSession = API.app.unarchiveSession().catch(function () { return null; });
-        }
-        var generation = await floatSession;
-        if (generation === null || !sameAccountSession(archiveAccount)) return;
-        API.app.unarchiveProgress({
-          generation: generation,
-          progress: Object.assign({ name: item.name }, payload)
-        }).catch(function () {});
-      }
-
       function onExtractFinished(reqTarget) {
         var resolvedTarget = reqTarget || target;
         extracting = false;
@@ -428,13 +415,6 @@ window.QDLFeatureFactories.archive = function (context, signal) {
           gotoBtn.hidden = false;
           updateSelectionButtons();
         }
-        pushFloatUnarchive({
-          state: 'done',
-          stage: '云解压完成',
-          pct: 100,
-          hint: '已保存至「' + resolvedTarget.name + '」',
-          targetFid: resolvedTarget.fid
-        });
         invalidateDirCache(resolvedTarget.fid);
         if (state.view === 'files' && String(state.fid) === String(resolvedTarget.fid)) {
           reloadCurrent();
@@ -461,18 +441,12 @@ window.QDLFeatureFactories.archive = function (context, signal) {
             if (signal.aborted) return;
             if (!sameAccountSession(archiveAccount)) return;
             var st = await API.archive.queryTask(taskId);
+            if (signal.aborted || !sameAccountSession(archiveAccount)) return;
             var pct = Math.max(0, Math.min(100, Number(st && st.progress) || 0));
             if (tracker.callbacks && alive) {
               progPct.textContent = Math.round(pct) + '%';
               progFill.style.width = Math.max(6, pct) + '%';
             }
-            pushFloatUnarchive({
-              state: 'running',
-              stage: '云端正在解压中…',
-              pct: Math.round(pct),
-              hint: '目标：' + reqTarget.name,
-              targetFid: reqTarget.fid
-            });
             if (st && st.done) {
               onExtractFinished(reqTarget);
               return;
@@ -481,20 +455,17 @@ window.QDLFeatureFactories.archive = function (context, signal) {
               throw API.normalizeError({ code: 'SERVER', message: st.message || '云端解压失败' });
             }
           }
+          if (signal.aborted || !sameAccountSession(archiveAccount)) return;
           if (tracker.callbacks && alive) {
             progLabel.textContent = '解压任务仍在云端后台运行，请前往目标目录查看。';
             gotoBtn.hidden = false;
             extracting = false;
             updateSelectionButtons();
+          } else {
+            toast('warn', '云解压仍在后台运行，请前往「' + reqTarget.name + '」确认结果');
           }
-          pushFloatUnarchive({
-            state: 'timeout',
-            stage: '云端后台执行中',
-            pct: 95,
-            hint: '云端仍在后台解压，请前往目标目录确认',
-            targetFid: reqTarget.fid
-          });
         } catch (err) {
+          if (signal.aborted || !sameAccountSession(archiveAccount)) return;
           var niceErr = friendlyErrorMessage(API.normalizeError(err, '云解压失败'), '云解压失败');
           if (tracker.callbacks && alive) {
             progBox.classList.add('error');
@@ -502,8 +473,9 @@ window.QDLFeatureFactories.archive = function (context, signal) {
             progPct.textContent = '失败';
             extracting = false;
             updateSelectionButtons();
+          } else {
+            toast('error', niceErr);
           }
-          pushFloatUnarchive({ state: 'error', stage: niceErr, pct: 100, hint: '请返回主窗口查看详情' });
         } finally {
           if (activeUnarchivePolls.get(taskId) === tracker) activeUnarchivePolls.delete(taskId);
         }
@@ -529,7 +501,6 @@ window.QDLFeatureFactories.archive = function (context, signal) {
         progLabel.textContent = '正在提交云解压任务…';
         progPct.textContent = '0%';
         progFill.style.width = '4%';
-        pushFloatUnarchive({ state: 'running', stage: '正在提交云解压任务…', pct: 4, hint: '目标：' + req.target.name, targetFid: req.target.fid });
 
         try {
           var res = await API.archive.unarchive({
@@ -541,6 +512,7 @@ window.QDLFeatureFactories.archive = function (context, signal) {
             currPathNo: req.currPathNo,
             conflictMode: conflictMode || 1
           });
+          if (signal.aborted || !sameAccountSession(archiveAccount)) return;
           if (res && (res.finish || res.status === 'finish' || !res.taskId)) {
             onExtractFinished(req.target);
             return;
@@ -550,7 +522,6 @@ window.QDLFeatureFactories.archive = function (context, signal) {
           if (alive) {
             progLabel.textContent = '云端正在解压中…';
           }
-          pushFloatUnarchive({ state: 'running', stage: '云端正在解压中…', pct: 8, hint: '目标：' + req.target.name, targetFid: req.target.fid });
           await runBackgroundUnarchivePoll(taskId, req.target);
         } catch (err) {
           if (!alive) return;

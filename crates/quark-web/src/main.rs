@@ -560,7 +560,9 @@ async fn route(state: Arc<State>, request: Request<Incoming>) -> Reply {
             let part = state.core.preview_part(id, range, method == Method::HEAD).await;
             let mut reply = response(StatusCode::from_u16(part.status).unwrap_or(StatusCode::BAD_REQUEST),part.mime,bytes(part.bytes));
             let headers = reply.headers_mut();
-            headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+            if part.accept_ranges {
+                headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+            }
             headers.insert(header::CONTENT_LENGTH, part.length.into());
             if let Some(v)=part.content_range.and_then(|r|r.parse().ok()) { headers.insert(header::CONTENT_RANGE,v); }
             return reply;

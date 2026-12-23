@@ -1,5 +1,26 @@
 # 更新日志 · Changelog
 
+## 1.5.1 · 2026-12-23
+
+**Linux 向后兼容全面重构 & 全栈深层体验修复正式版**：彻底解决 `v1.5.0` 在银河麒麟 V10 SP1（`glibc 2.31`）、统信 UOS 20（`glibc 2.28`）、Ubuntu 20.04、Debian 10/11、Rocky/Alma 8–9 等旧版 Linux 上的运行问题；同步完成跨平台原生窗口、在线播放沉浸全屏、键盘快捷键与深色模式深度审计修复，并彻底移除传输悬浮球与云解压悬浮窗组件。
+
+### 🐧 Linux 全链路向后兼容性改造（覆盖 5 类发行包）
+- **Web x64 / ARM64 升级为全静态 `musl` 产物**：零 `glibc` / `libstdc++` / GTK 依赖（`PT_INTERP: none`、`DT_NEEDED: 0`），内嵌 `webpki-roots` + 系统 `native-roots` 双根证书，补充 `linux-musl` 专属 `renameat2` 系统调用垫片保留原子防覆盖语义；兼容 Alpine、麒麟、UOS、Debian 10+、Ubuntu 20.04+、Rocky/Alma 8–9、Fedora 等全部发行版，实测启动提速 22%–35%。
+- **AppImage x64 升级为通用双模式智能加载器（`glibc ≥ 2.28`）**：现代系统（`glibc ≥ 2.35` 且具 `GLIBCXX_3.4.30`）继续走原生 GPU 加速；旧系统自动切换内置隔离兼容运行时（Ubuntu 22.04 `libc`/`libstdc++`、Mesa `llvmpipe`/`swrast` 软件渲染，**保留 WebKitGTK `bwrap` 沙箱**），并在拉起外部浏览器、文件管理器、`notify-send`、剪贴板工具与更新脚本时剥离全部兼容环境变量。
+- **DEB / RPM 诚实声明与阻断式 CI 审计**：保持真实 ABI 依赖（`glibc ≥ 2.34`、`WebKitGTK 4.1`），新增发布前 ELF/符号/闭环/多发行版容器阻断验收（不依赖已退役 `ubuntu-20.04` 托管运行器），并在文档中明确引导 Rocky/Alma 8–9 及国产旧版桌面选用通用 AppImage 或静态 Web 版。
+
+### 🎬 在线播放沉浸全屏与预览全面修复
+- **彻底消除 Windows / Linux 全屏顶部白色「文件」菜单栏**：移除非 macOS 窗口多余原生菜单栏，实现真正无遮挡沉浸全屏；补齐 `viewport-fit=cover`、`video:fullscreen` / `:-webkit-full-screen` 纯黑铺满样式并移除 `<video>` 焦点蓝框。
+- **修复左右方向键快进/快退后进度条卡死不消失**：前端捕获阶段接管视频 `←`/`→`（±5s）、`Space`（播放/暂停）、`F`（全屏）、`M`（静音），避免原生 `<video controls>` 锁死键盘焦点；移除「关闭」按钮误占 `autofocus`（防止按空格关闭播放器）；全屏按 `Esc` 优先退出全屏而非关闭预览弹窗。
+- **预览状态与缩放全面加固**：连播切下一集原位切换、保持倍速不退全屏；修复 `remember()` 无法将进度归零及切画质/报错丢进度；同步 `defaultPlaybackRate` 与 HLS `startPosition`；重试保留所选画质；修复文档 150% 缩放不放大、深色模式文档亮灰底、竖图缩放比例异常及图库方向键穿透弹窗；修复 `qdl-media:` 无 `Range` 误返 `206` 与后缀 Range 越界问题。
+
+### 🛡️ 原生桌面、深色模式与全栈深层缺陷修复
+- **原生窗口与生命周期**：修复 macOS `Cmd+Q` 绕过优雅退出的严重问题，补齐 macOS `RunEvent::Reopen`（最小化后点 Dock 图标恢复窗口）及 `Cmd+W` / `Cmd+M` / `Cmd+H` / `Ctrl+Cmd+F` 菜单项；同步 Windows/macOS/Linux 原生标题栏与窗口底色至深浅主题；加固热更看门狗 `hub.uiReady` 来源校验防错误确认；修复 Unix 剪贴板读取大文本管道死锁并补充原生写剪贴板回退（解决 Linux WebKitGTK 复制失败）；加固退出时登录窗取消、外部链接非阻塞打开及 GTK 文件选择器释放。
+- **深色模式、快捷键与弹窗焦点**：同步 `color-scheme` 与 `[data-theme]`（彻底修复 Windows WebView2 深色模式 `<select>` 选项白底白字），补齐 `#hub-update-channel` 样式与复选框键盘焦点环；修复 `openOverlay` 自动聚焦隐藏/禁用控件、Tab 焦点逃逸、`Escape` 误杀中文输入法组合态、勾选复选框后全局快捷键失效、方向键选文件后回车误点工具栏按钮、右键菜单穿透弹窗与矮窗口截断不可滚、设置页跳转监听泄漏及无 Hub 时失效、详情侧栏跨目录/换号异步串扰、外链粘贴沿用旧提取码、全选分页取消与滚动竞态、网格空态单列挤裁、带点号文件夹重命名截断、Web 端 `<dialog>` 缩放偏移与上传进度条隐藏等问题。
+- **精简界面**：彻底移除传输悬浮球（`float-ball`）与云解压悬浮窗（`float-unarchive`）组件，云解压后台关闭弹窗后的失败/超时改为直接通过通知条明确提示；旧版配置中的残留字段自动安全忽略。
+
+---
+
 ## 1.5.0 · 2026-12-20
 
 **重要里程碑正式版**：汇总 `v1.5.0-beta.1`–`beta.9` 全部能力、全栈百余项审计修复与线上遥测专项优化，**彻底根治 `v1.4.1` 正式版下载 `CONTENT_MISMATCH` 校验失败**，新增「功能管理」模块化开关、全格式在线预览、一步扫码统一登录、可选快传通道及 **Fedora / RHEL 原生 RPM 安装包**（感谢社区贡献者 `@JingYu520626` PR `#8`）。强烈建议全部 `v1.4.1` 及历史 Beta 用户立即升级。

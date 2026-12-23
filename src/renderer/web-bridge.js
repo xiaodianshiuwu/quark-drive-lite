@@ -56,7 +56,12 @@
   }
 
   async function request(route, options, retry) {
-    var response = await fetch(route, options);
+    var response;
+    try {
+      response = await fetch(route, options);
+    } catch (_) {
+      throw { code: 'NETWORK', message: '无法连接本地 Web 服务' };
+    }
     var text = await response.text();
     var data = null;
     try {
@@ -227,7 +232,7 @@
     if (!files.length && !emptyDirs.length) return [];
     var abortCtrl = typeof AbortController === 'function' ? new AbortController() : null;
     var status = document.createElement('span');
-    status.className = 'statusbar-right';
+    status.className = 'web-stage-status';
     status.setAttribute('role', 'status');
     var label = document.createElement('span');
     label.textContent = '正在发送到 Linux 主机';
@@ -398,7 +403,12 @@
       return { ok: true };
     }
     if (method === 'hub.openReleasePage' || method === 'hub.openExternalUrl') {
-      var url = new URL(method === 'hub.openReleasePage' ? 'https://github.com/xiaodianshiuwu/quark-drive-lite/releases' : params.url);
+      var url;
+      try {
+        url = new URL(method === 'hub.openReleasePage' ? 'https://github.com/xiaodianshiuwu/QuarkDriveLite/releases' : params.url);
+      } catch (_) {
+        throw { code: 'INVALID_ARG', message: '链接地址格式无效' };
+      }
       if (url.protocol !== 'https:') throw { code: 'FORBIDDEN', message: '仅支持 HTTPS 链接' };
       window.open(url.href, '_blank', 'noopener,noreferrer');
       return { ok: true };

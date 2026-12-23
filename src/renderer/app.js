@@ -84,9 +84,7 @@
       featuresConfigured: true,
       featureRevision: 0,
       viewMode: 'list',
-      sortBy: DEFAULT_SORT,
-      floatingTransferBall: false,
-      floatingUnarchiveWindow: false
+      sortBy: DEFAULT_SORT
     },
     searchOrigin: null,
     silentLoading: false,
@@ -346,6 +344,9 @@
   }
 
   function hasActiveOverlay() {
+    if (typeof document !== 'undefined' && document.querySelector && document.querySelector('dialog[open]')) {
+      return true;
+    }
     if (!el.overlayRoot) return false;
     var kids = el.overlayRoot.children || [];
     for (var i = 0; i < kids.length; i++) {
@@ -391,7 +392,14 @@
         return true;
       }
     } catch (_) { /* fallback below */ }
-    return copyViaTextarea(value);
+    if (copyViaTextarea(value)) return true;
+    try {
+      if (API.has('clipboard', 'writeText')) {
+        var res = await API.clipboard.writeText(value);
+        if (res && res.ok) return true;
+      }
+    } catch (_) {}
+    return false;
   }
 
   async function copyText(text, label) {
@@ -985,6 +993,7 @@
                 refreshQuota();
                 if (state.view === 'files') reloadCurrent();
                 else pendingFilesRefresh = true;
+                if (state.view === 'recycle') loadRecycle({ reset: true });
                 ui.close(true);
                 return;
               }
@@ -1012,7 +1021,7 @@
                 ? '无法连接登录服务，请检查网络后刷新二维码'
                 : '扫码验证失败，请点击“刷新二维码”重试';
               statusEl.textContent = errText;
-              toast('err', errText);
+              toast('error', errText);
             }
           }, typeof delayMs === 'number' ? delayMs : 2000);
         }
@@ -1257,8 +1266,12 @@
       resetList();
       renderCrumbs();
       updateFilterPills();
-      renderEmpty(s.expired ? '登录状态已失效，请重新登录' : '登录夸克账号后即可浏览、上传和下载你的网盘文件', false, { login: true });
       resetSessionViews();
+      if (s.loggedIn && !s.expired) {
+        pendingFilesRefresh = true;
+      } else {
+        renderEmpty(s.expired ? '登录状态已失效，请重新登录' : '登录夸克账号后即可浏览、上传和下载你的网盘文件', false, { login: true });
+      }
     } else if ((!previous || !previous.loggedIn) && s.loggedIn) {
       invalidateDirCache();
       state.loadedOnce = false;
@@ -1531,8 +1544,19 @@
   }
 
   var overlayStack = [];
+  var selectAllCanceled = false;
+
+  var OVERLAY_FOCUSABLE_SELECTOR = 'button, input, select, textarea, a[href], video[controls], audio[controls], summary, [contenteditable]:not([contenteditable="false"]), [tabindex]:not([tabindex="-1"])';
+
+  function getOverlayFocusables(panel) {
+    if (!panel || typeof panel.querySelectorAll !== 'function') return [];
+    return Array.prototype.slice.call(panel.querySelectorAll(OVERLAY_FOCUSABLE_SELECTOR))
+      .filter(function (n) { return !n.disabled && !n.hidden && n.offsetParent !== null; });
+  }
 
   function openOverlay(build, signal) {
+    closeCtx();
+    closeCrumbMenu();
     var prevFocus = document.activeElement;
     var wrap = h('div', 'overlay');
     var panel = h('div', 'dlg');
@@ -1567,15 +1591,43 @@
     });
     function onKey(e) {
       if (overlayStack[overlayStack.length - 1] !== api) return;
-      if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); api.close(null); return; }
-      if (e.key === 'Tab' && typeof panel.querySelectorAll === 'function') {
-        var all = Array.prototype.slice.call(
-          panel.querySelectorAll('button, input, select, textarea, a[href], [tabindex]:not([tabindex="-1"])')
-        ).filter(function (n) { return !n.disabled && !n.hidden && n.offsetParent !== null; });
-        if (all.length > 1) {
-          var idx = all.indexOf(document.activeElement);
-          if (e.shiftKey && idx <= 0) { e.preventDefault(); all[all.length - 1].focus(); }
-          else if (!e.shiftKey && idx === all.length - 1) { e.preventDefault(); all[0].focus(); }
+      if (e.key === 'Escape') {
+        if (e.isComposing || e.keyCode === 229) return;
+        var fsEl = document.fullscreenElement || document.webkitFullscreenElement;
+        if (fsEl) {
+          e.preventDefault();
+          e.stopPropagation();
+          var exit = document.exitFullscreen || document.webkitExitFullscreen;
+          if (typeof exit === 'function') Promise.resolve(exit.call(document)).catch(function () {});
+          return;
+        }
+        e.preventDefault(); e.stopPropagation(); api.close(null); return;
+      }
+      if (e.key === 'Tab') {
+        var all = getOverlayFocusables(panel);
+        if (all.length === 0) {
+          e.preventDefault();
+          if (typeof panel.focus === 'function') {
+            if (!panel.hasAttribute('tabindex')) panel.tabIndex = -1;
+            try { panel.focus({ preventScroll: true }); } catch (_) {}
+          }
+          return;
+        }
+        if (all.length === 1) {
+          e.preventDefault();
+          all[0].focus();
+          return;
+        }
+        var idx = all.indexOf(document.activeElement);
+        if (idx < 0) {
+          e.preventDefault();
+          (e.shiftKey ? all[all.length - 1] : all[0]).focus();
+        } else if (e.shiftKey && idx === 0) {
+          e.preventDefault();
+          all[all.length - 1].focus();
+        } else if (!e.shiftKey && idx === all.length - 1) {
+          e.preventDefault();
+          all[0].focus();
         }
       }
     }
@@ -1590,11 +1642,19 @@
       if (signal.aborted) abort();
       else signal.addEventListener('abort', abort, { once: true });
     }
-    var focusable = panel.querySelector('[data-autofocus="1"]') || panel.querySelector('input, textarea, select') || panel.querySelector('button');
+    var autoTarget = panel.querySelector('[data-autofocus="1"]');
+    var autoOk = autoTarget && !autoTarget.disabled && !autoTarget.hidden && autoTarget.offsetParent !== null;
+    var visibleFocusables = getOverlayFocusables(panel);
+    var focusable = autoOk ? autoTarget : (
+      visibleFocusables.find(function (n) { return n.tagName === 'INPUT' || n.tagName === 'TEXTAREA' || n.tagName === 'SELECT'; })
+      || visibleFocusables[0]
+      || panel
+    );
+    if (focusable === panel && !panel.hasAttribute('tabindex')) panel.tabIndex = -1;
     if (focusable && typeof focusable.focus === 'function') {
       setTimeout(function () {
         if (closed || overlayStack[overlayStack.length - 1] !== api) return;
-        try { focusable.focus(); } catch (_) {}
+        try { focusable.focus({ preventScroll: true }); } catch (_) { try { focusable.focus(); } catch (__) {} }
       }, 30);
     }
     return api;
@@ -1706,6 +1766,7 @@
           ui.close(v);
         }
         setTimeout(function () {
+          if (overlayStack[overlayStack.length - 1] !== ui || !input.isConnected) return;
           input.focus();
           var dot = input.value.lastIndexOf('.');
           if (dot > 0 && !o.selectAll) input.setSelectionRange(0, dot); else input.select();
@@ -1991,6 +2052,8 @@
       b.addEventListener('click', function () { closeCtx(); en.run(); });
       el.ctx.appendChild(b);
     });
+    el.ctx.style.left = '0px';
+    el.ctx.style.top = '0px';
     el.ctx.hidden = false;
     var r = el.ctx.getBoundingClientRect();
     var left = Math.min(x, window.innerWidth - r.width - 8);
@@ -2093,6 +2156,8 @@
       });
       el.crumbMenu.appendChild(b);
     });
+    el.crumbMenu.style.left = '0px';
+    el.crumbMenu.style.top = '0px';
     el.crumbMenu.hidden = false;
     crumbEllipsisBtn = anchorBtn;
     anchorBtn.setAttribute('aria-expanded', 'true');
@@ -2516,12 +2581,16 @@
   }
 
   function resetList() {
+    closeCtx();
+    closeCrumbMenu();
     listSeq += 1;
+    inspectorSeq += 1;
     silentLoadSeq += 1;
     state.silentLoading = false;
     listVersion += 1;
     lastRenderKey = '';
     state.selected.clear();
+    state.inspectorFid = '';
     state.lastIndex = -1;
     state.focusIndex = -1;
     rowMap.forEach(function (n) { recycleRow(n); });
@@ -3366,6 +3435,7 @@
   }
 
   function clearSelection() {
+    selectAllCanceled = true;
     var fids = Array.from(state.selected);
     state.selected.clear();
     fids.forEach(function (fid) {
@@ -3988,13 +4058,15 @@
     }
     if (!item._infoLoaded && !item._infoPending && API.has('fs', 'info')) {
       item._infoPending = true;
+      var infoListSeq = listSeq;
+      var infoAccount = state.account;
       API.fs.info(fidStr).then(function (full) {
         item._infoPending = false;
         item._infoLoaded = true;
         if (full && typeof full === 'object') {
           Object.assign(item, full);
           item._infoLoaded = true;
-          if (state.inspectorOpen && state.inspectorFid === fidStr) {
+          if (infoListSeq === listSeq && sameAccountSession(infoAccount) && state.inspectorOpen && state.inspectorFid === fidStr) {
             renderInspector(item);
           }
         }
@@ -5210,6 +5282,7 @@
       title: '重命名',
       message: '原名称：' + item.name,
       value: item.name,
+      selectAll: !!item.dir,
       confirmText: '保存',
       icon: 'rename',
       validate: validateName
@@ -6710,6 +6783,8 @@
   function applyTheme(theme) {
     var t = theme === 'dark' ? 'dark' : 'light';
     document.documentElement.setAttribute('data-theme', t);
+    var csMeta = document.querySelector && document.querySelector('meta[name="color-scheme"]');
+    if (csMeta) csMeta.setAttribute('content', t);
     try { if (typeof localStorage !== 'undefined') localStorage.setItem('qk-theme', t); } catch (_) {}
     if (el.themeSeg) {
       Array.prototype.forEach.call(el.themeSeg.querySelectorAll('.seg'), function (b) {
@@ -6895,9 +6970,7 @@
           featuresConfigured: s.featuresConfigured !== false,
           featureRevision: Number(s.featureRevision) || 0,
           viewMode: s.viewMode === 'grid' ? 'grid' : 'list',
-          sortBy: typeof s.sortBy === 'string' && s.sortBy ? s.sortBy : DEFAULT_SORT,
-          floatingTransferBall: s.floatingTransferBall === true,
-          floatingUnarchiveWindow: s.floatingUnarchiveWindow === true
+          sortBy: typeof s.sortBy === 'string' && s.sortBy ? s.sortBy : DEFAULT_SORT
         };
         extraFields.forEach(function (k) { state.settings[k] = s[k] === true; });
         state.sortBy = state.settings.sortBy;
@@ -7089,14 +7162,6 @@
       recipient.textContent = id ? '本设备公告编号：' + id : '';
     }
     if (el.btnHubCheck) el.btnHubCheck.disabled = !hubBridgeReady() || !on || state.hub.checking;
-    el.viewSettings.querySelectorAll('[data-jump]').forEach(function (btn) {
-      btn.addEventListener('click', function () {
-        var section = $(btn.dataset.jump);
-        section.scrollIntoView({ block: 'start' });
-        section.querySelector('h3').focus({ preventScroll: true });
-      });
-    });
-    if ($('btn-diagnostics')) $('btn-diagnostics').addEventListener('click', openHubLogPreviewModal);
     if (el.btnHubLogs) el.btnHubLogs.disabled = !hubBridgeReady();
     if (el.hubCryptoText && state.hub.config && state.hub.config.cryptoSummary) {
       el.hubCryptoText.textContent = '链路安全：' + state.hub.config.cryptoSummary + ' · 节点：' + (state.hub.config.region || '海外节点');
@@ -7928,6 +7993,12 @@
     var idx = Math.max(0, Math.min(items.length - 1, nextIndex));
     var item = items[idx];
     state.focusIndex = idx;
+    var activeEl = document.activeElement;
+    if (activeEl && activeEl !== document.body && typeof activeEl.blur === 'function' && (
+      activeEl.tagName === 'BUTTON' || (activeEl.tagName === 'INPUT' && activeEl.type === 'checkbox')
+    )) {
+      activeEl.blur();
+    }
     if (extend && state.lastIndex >= 0) {
       var clampedAnchor = Math.max(0, Math.min(items.length - 1, state.lastIndex));
       var a = Math.min(clampedAnchor, idx);
@@ -7969,6 +8040,18 @@
       var btn = e.target.closest ? e.target.closest('.nav-item') : null;
       if (btn) setView(btn.dataset.view);
     });
+    if (el.viewSettings) {
+      el.viewSettings.querySelectorAll('[data-jump]').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          var section = $(btn.dataset.jump);
+          if (!section) return;
+          section.scrollIntoView({ block: 'start' });
+          var heading = section.querySelector('h3');
+          if (heading && typeof heading.focus === 'function') heading.focus({ preventScroll: true });
+        });
+      });
+    }
+    if ($('btn-diagnostics')) $('btn-diagnostics').addEventListener('click', openHubLogPreviewModal);
     if (el.sidebarTransferMini) {
       el.sidebarTransferMini.addEventListener('click', function () { setView('transfers'); });
     }
@@ -8072,6 +8155,7 @@
         e.preventDefault();
         runSearch(el.searchInput.value.trim());
       } else if (e.key === 'Escape') {
+        if (e.isComposing || e.keyCode === 229) return;
         el.searchInput.value = '';
         el.searchClear.hidden = true;
         if (el.searchKbd) el.searchKbd.hidden = false;
@@ -8329,8 +8413,6 @@
       openCtx(e.clientX, e.clientY, entries);
     });
 
-    var selectAllCanceled = false;
-
     el.checkAll.addEventListener('change', async function () {
       if (!el.checkAll.checked) {
         selectAllCanceled = true;
@@ -8364,6 +8446,10 @@
         }
         try {
           while (state.hasMore && seq === listSeq && !selectAllCanceled && loadedExtra < maxPages && state.items.length < 10000) {
+            if (state.loading) {
+              await new Promise(function (r) { setTimeout(r, 80); });
+              continue;
+            }
             var beforeLen = state.items.length;
             var ok = await loadPage({ preserveSelection: true, selectNewItems: true });
             if (seq !== listSeq || selectAllCanceled) break;
@@ -8715,8 +8801,14 @@
     // 完整桌面端快捷键工作流（严格守卫模态框与输入框）
     document.addEventListener('keydown', function (e) {
       var tag = (e.target && e.target.tagName) || '';
-      var typing = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || (e.target && e.target.isContentEditable);
+      var inputType = tag === 'INPUT' ? String(e.target.type || 'text').toLowerCase() : '';
+      var nonTypingInput = inputType === 'checkbox' || inputType === 'radio' || inputType === 'button' || inputType === 'submit' || inputType === 'reset' || inputType === 'range' || inputType === 'color' || inputType === 'file';
+      var typing = (tag === 'INPUT' && !nonTypingInput) || tag === 'TEXTAREA' || tag === 'SELECT' || (e.target && e.target.isContentEditable);
       if (hasActiveOverlay()) return;
+      if (e.key !== 'Escape' && ((!el.ctx.hidden) || (el.crumbMenu && !el.crumbMenu.hidden))) {
+        closeCtx();
+        closeCrumbMenu();
+      }
 
       if (e.key === 'Escape' && !typing) {
         if (!el.ctx.hidden) { closeCtx(); return; }
@@ -8902,6 +8994,8 @@
       var origin = state.searchOrigin || { fid: state.fid, crumbs: cloneCrumbs(state.crumbs) };
       pushHistoryEntry({ mode: 'search', keyword: kw, category: state.category, originFid: origin.fid, originCrumbs: cloneCrumbs(origin.crumbs) });
     }
+    layoutState = null;
+    layoutSeq += 1;
     resetList();
     renderCrumbs();
     return loadPage({ reset: true });
@@ -8916,6 +9010,8 @@
     state.category = '';
     globalScope = false;
     state.filter = 'all';
+    layoutState = null;
+    layoutSeq += 1;
     if (origin && origin.fid) {
       state.fid = origin.fid;
       state.crumbs = cloneCrumbs(origin.crumbs && origin.crumbs.length ? origin.crumbs : [{ fid: origin.fid, name: '全部文件' }]);
@@ -9114,9 +9210,10 @@
     unsubs.push(API.auth.onChange(function (s) {
       var previous = state.account;
       applyAccount(s);
-      if (window.__QDL_WEB_BRIDGE__ && s && s.loggedIn && !s.expired && (!previous || previous.expired || !sameAccountSession(previous))) {
+      if (s && s.loggedIn && !s.expired && (!previous || previous.expired || !sameAccountSession(previous))) {
         if (state.view === 'files') reloadCurrent();
         else pendingFilesRefresh = true;
+        if (state.view === 'recycle') loadRecycle({ reset: true });
       }
     }));
     if (API.app && typeof API.app.onOpenView === 'function') {
@@ -9193,15 +9290,18 @@
     }
     unsubs.push(API.dialog.onFilesDropped(function (paths, meta) {
       el.dropmask.hidden = true;
-      if (hasActiveOverlay() || state.view !== 'files') discardStagedUpload(paths);
-      if (hasActiveOverlay()) {
-        toast('info', '请先关闭当前弹窗再拖拽上传');
-        return;
-      }
-      if (state.view !== 'files') {
-        toast('warn', '请先切换到「全部文件」再拖拽上传');
-        setView('files');
-        return;
+      var hasCapturedTarget = meta && meta.targetFid != null;
+      if (!hasCapturedTarget) {
+        if (hasActiveOverlay() || state.view !== 'files') discardStagedUpload(paths);
+        if (hasActiveOverlay()) {
+          toast('info', '请先关闭当前弹窗再拖拽上传');
+          return;
+        }
+        if (state.view !== 'files') {
+          toast('warn', '请先切换到「全部文件」再拖拽上传');
+          setView('files');
+          return;
+        }
       }
       doUploadPaths(paths, {
         targetGeneration: meta && meta.targetGeneration,

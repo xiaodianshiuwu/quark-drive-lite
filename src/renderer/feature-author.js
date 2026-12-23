@@ -643,8 +643,6 @@ window.QDLFeatureFactories.author = function (context, signal) {
           channelSwitches: sentBeta.channelSwitches,
           couponChecks: sentBeta.couponChecks,
           couponConsumes: sentBeta.couponConsumes,
-          floatingBall: !!state.settings.floatingTransferBall,
-          floatingUnarchive: !!state.settings.floatingUnarchiveWindow,
           aiBeta: !!state.settings.aiBetaEnabled,
           clipboardShareDetect: state.settings.clipboardShareDetect !== false,
           shareParseOk: sentShare.shareParseOk,

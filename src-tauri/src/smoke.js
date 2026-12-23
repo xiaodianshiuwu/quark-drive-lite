@@ -114,7 +114,7 @@
     let code; try { await window.qk.fs.list({pdirFid:'0'}); } catch (e) { code = e.code; }
     check('NEED_LOGIN error bridge', auth.loggedIn || code === 'NEED_LOGIN');
     document.querySelector('[data-view="settings"]').click();
-    check('dedicated feature panel', document.querySelectorAll('#view-features input[role=switch]').length === 25 && !document.querySelector('#view-settings #feature-management'));
+    check('dedicated feature panel', document.querySelectorAll('#view-features input[role=switch]').length === 23 && !document.querySelector('#view-settings #feature-management'));
     check('settings view', !document.querySelector('#view-settings').hidden);
     document.querySelector('[data-view="transfers"]').click();
     check('transfers view', !document.querySelector('#view-transfers').hidden);

@@ -9,8 +9,6 @@ pub enum Feature {
     Share,
     Clipboard,
     Archive,
-    TransferFloat,
-    ArchiveFloat,
     Ai,
     Keepalive,
     Media,
@@ -33,12 +31,10 @@ pub enum Feature {
 }
 
 impl Feature {
-    pub const ALL: [Self; 24] = [
+    pub const ALL: [Self; 22] = [
         Self::Share,
         Self::Clipboard,
         Self::Archive,
-        Self::TransferFloat,
-        Self::ArchiveFloat,
         Self::Ai,
         Self::Keepalive,
         Self::Media,
@@ -65,8 +61,6 @@ impl Feature {
             Self::Share => "shareLinksEnabled",
             Self::Clipboard => "clipboardShareDetect",
             Self::Archive => "cloudArchiveEnabled",
-            Self::TransferFloat => "floatingTransferBall",
-            Self::ArchiveFloat => "floatingUnarchiveWindow",
             Self::Ai => "aiBetaEnabled",
             Self::Keepalive => "sessionKeepalive",
             Self::Media => "mediaPlayback",
@@ -95,7 +89,6 @@ impl Feature {
                 Self::Resume | Self::Playlist | Self::Subtitles => Self::Media.enabled(settings),
                 Self::Gallery => Self::Images.enabled(settings),
                 Self::Clipboard => Self::Share.enabled(settings),
-                Self::ArchiveFloat => Self::Archive.enabled(settings),
                 _ => true,
             }
     }
@@ -105,7 +98,7 @@ impl Feature {
 pub(crate) fn legacy_defaults(settings: &mut Value) {
     settings["sessionKeepalive"] = json!(true);
     settings["globalCategories"] = json!(false);
-    for f in &Feature::ALL[7..] {
+    for f in &Feature::ALL[5..] {
         settings[f.key()] = json!(false);
     }
     settings["shareLinksEnabled"] = json!(true);
@@ -292,7 +285,9 @@ mod tests {
         assert!(Feature::Share.enabled(&current));
         assert!(Feature::Archive.enabled(&current));
         assert!(Feature::Ai.enabled(&current));
-        assert!(Feature::TransferFloat.enabled(&current));
+        assert!(current.get("floatingTransferBall").is_none());
+        assert!(current.get("floatingUnarchiveWindow").is_none());
+        assert!(!Feature::Media.enabled(&current));
         assert!(!Feature::Clipboard.enabled(&current));
     }
 }
