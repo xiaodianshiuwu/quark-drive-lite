@@ -1,0 +1,82 @@
+name: Bug Report / 缺陷反馈
+description: Report a bug or unexpected behavior in Quark Drive Lite / 反馈客户端异常、崩溃或功能缺陷
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for taking the time to file a bug report!  
+        **Security & Privacy Reminder**: Never paste real Quark cookies, tokens, signed download URLs, share passcodes, or personal credentials. For security vulnerabilities, please use [GitHub Security Advisories](https://github.com/xiaodianshiuwu/QuarkDriveLite/security/advisories/new).
+
+  - type: input
+    id: version
+    attributes:
+      label: App Version / 软件版本
+      description: e.g., v1.5.0 or git commit hash for source builds
+      placeholder: v1.5.0
+    validations:
+      required: true
+
+  - type: dropdown
+    id: package_type
+    attributes:
+      label: Package Type / 安装包形式
+      options:
+        - Windows x64 Setup (.exe)
+        - Windows x64 Portable (.zip)
+        - macOS Apple Silicon (.dmg / .zip)
+        - macOS Intel (.zip)
+        - Linux x64 (.deb)
+        - Linux x64 (.rpm)
+        - Linux x64 (.AppImage)
+        - Linux Headless Web (x64 / ARM64)
+        - Public Source Build (AGPL-3.0-only)
+    validations:
+      required: true
+
+  - type: input
+    id: os
+    attributes:
+      label: OS & Architecture / 操作系统与架构
+      description: Include OS version (and Linux distro / desktop environment / glibc version if on Linux)
+      placeholder: e.g., Windows 11 24H2 x64 / macOS 15 arm64 / Ubuntu 24.04 x86_64 (Wayland)
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: What Happened? / 问题描述
+      description: Describe the bug clearly, including what you expected to happen instead.
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to Reproduce / 复现步骤
+      placeholder: |
+        1. Open ...
+        2. Click ...
+        3. Observe error ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Sanitized Error Code / Logs / 脱敏错误码或日志（可选）
+      description: Remove cookies, tokens, direct URLs, and personal file paths before pasting.
+      render: text
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: checklist
+    attributes:
+      label: Pre-submission Checklist / 提交前确认
+      options:
+        - label: I have checked that this issue is not already reported in open/closed issues. / 已确认非重复问题。
+          required: true
+        - label: I have removed all cookies, tokens, share passwords, and private credentials from this report. / 已清除所有 Cookie、Token、提取码等敏感信息。
+          required: true

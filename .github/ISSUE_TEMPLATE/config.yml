@@ -1,0 +1,11 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Security Vulnerability Report / 安全漏洞私密上报
+    url: https://github.com/xiaodianshiuwu/QuarkDriveLite/security/advisories/new
+    about: Please report security vulnerabilities privately via GitHub Security Advisories instead of public issues. / 请通过私密安全通告上报漏洞，切勿公开披露。
+  - name: Official Releases & Downloads / 官方正式版下载
+    url: https://github.com/xiaodianshiuwu/QuarkDriveLite/releases/latest
+    about: Download official prebuilt packages (with SHA256SUMS.txt) or check if your issue is already fixed in the latest version.
+  - name: Open Core Licensing & Engine Source Access / 开闭源授权与引擎源码申请
+    url: https://github.com/xiaodianshiuwu/QuarkDriveLite/blob/main/LICENSING.md
+    about: Read the AGPL-3.0-only public scope, official EULA, and how to request proprietary transfer engine source access.
