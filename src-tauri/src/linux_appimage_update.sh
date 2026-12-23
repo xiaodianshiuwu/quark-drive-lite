@@ -29,22 +29,24 @@ start_previous() {
   exit 1
 }
 
-for attempt in $(/usr/bin/seq 1 120); do
+for _ in $(/usr/bin/seq 1 120); do
   kill -0 "$pid" 2>/dev/null || break
   /bin/sleep 0.25
 done
 if kill -0 "$pid" 2>/dev/null; then exit 1; fi
 
-/bin/chmod --reference="$target" -- "$next" && /bin/chmod u+x,a-s -- "$next" || start_previous
+if ! /bin/chmod --reference="$target" -- "$next" || ! /bin/chmod u+x,a-s -- "$next"; then
+  start_previous "$@"
+fi
 previous="$stage/previous.AppImage"
-/bin/mv -T -- "$target" "$previous" || start_previous
+/bin/mv -T -- "$target" "$previous" || start_previous "$@"
 if /bin/mv -T -- "$next" "$target"; then
   if [ "${APPIMAGE_EXTRACT_AND_RUN:-}" != "1" ] && [ ! -r /dev/fuse ]; then
     export APPIMAGE_EXTRACT_AND_RUN=1
   fi
   QDL_REPLACEMENT_STAGE="$stage" /usr/bin/setsid -- "$target" "$@" </dev/null >/dev/null 2>&1 &
   launched=$!
-  for attempt in $(/usr/bin/seq 1 45); do
+  for _ in $(/usr/bin/seq 1 45); do
     kill -0 "$launched" 2>/dev/null || break
     ready=$(/bin/cat "$stage/ready" 2>/dev/null)
     case "$ready" in
@@ -62,7 +64,7 @@ if /bin/mv -T -- "$next" "$target"; then
   done
   # Stop only the replacement's session, including a FUSE/extract-and-run child.
   /bin/kill -TERM -- "-$launched" 2>/dev/null || true
-  for attempt in $(/usr/bin/seq 1 20); do
+  for _ in $(/usr/bin/seq 1 20); do
     /bin/kill -0 -- "-$launched" 2>/dev/null || break
     /bin/sleep 0.25
   done
@@ -76,4 +78,4 @@ if ! /bin/mv -T -- "$previous" "$target"; then
   keep_stage=1
   exit 1
 fi
-start_previous
+start_previous "$@"

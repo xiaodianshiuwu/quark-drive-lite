@@ -7,7 +7,7 @@
 [**简体中文**](README.md) · **English**
 
 **A lightweight, ad-free, cross-platform Quark Cloud Drive client built with Tauri 2 & Rust**  
-Native desktop installers (~**3–6 MB**) for **Windows, macOS, and Linux (DEB · RPM · AppImage)** plus a headless **Linux Web server (`x64` / `ARM64`)**
+Native desktop installers (typically **3–6 MiB**, larger for the AppImage with bundled libraries) for **Windows, macOS, and Linux (DEB · RPM · AppImage)** plus a headless **Linux Web server (`x64` / `ARM64`)**
 
 [![Release](https://img.shields.io/badge/release-v1.5.1-2F66F6?style=flat-square)](https://github.com/xiaodianshiuwu/QuarkDriveLite/releases/latest)
 [![CI](https://github.com/xiaodianshiuwu/QuarkDriveLite/actions/workflows/p0-compatibility.yml/badge.svg)](https://github.com/xiaodianshiuwu/QuarkDriveLite/actions/workflows/p0-compatibility.yml)
@@ -143,16 +143,14 @@ Grab the package for your platform from [**GitHub Releases (`v1.5.1`)**](https:/
 | **macOS Intel (x64)** | `QuarkDriveLite-<ver>-macOS-x64.zip` | Extract and drag into `Applications` |
 | **Linux x64 (Ubuntu 22.04+ / Debian 12+)** | `QuarkDriveLite-<ver>-Linux-x64.deb` | Requires GTK 3 & WebKitGTK 4.1 (`glibc >= 2.34`): `sudo apt install ./QuarkDriveLite-<ver>-Linux-x64.deb` |
 | **Linux x64 (Fedora 36+)** | `QuarkDriveLite-<ver>-Linux-x64.rpm` | Requires `gtk3` & `webkit2gtk4.1` (`glibc >= 2.34`); on Rocky/Alma 8–9 use the Universal AppImage or static Web build |
-| **Linux x64 (Universal Smart AppImage)** | `QuarkDriveLite-<ver>-Linux-x64.AppImage` | Dual-mode loader (`glibc >= 2.28`): native GPU acceleration on modern distros, automatic bundled isolated compat runtime on Kylin V10 SP1 / UOS / Ubuntu 20.04 / Debian 10–11 / Rocky 8–9 |
-| **Linux x64 (Static musl Web)** | `QuarkDriveLite-<ver>-Linux-x64-Web.tar.gz` | Fully static `musl` binary, zero glibc/GTK dependencies (Alpine / Kylin / UOS / Debian 10+ / Rocky 8+): `tar -xzf ... && ./quark-web` |
+| **Linux x64 (Universal Smart AppImage)** | `QuarkDriveLite-<ver>-Linux-x64.AppImage` | Dual-mode loader (`glibc >= 2.28`): native GPU acceleration on modern distros, bundled runtime on older systems such as Ubuntu 20.04 and Debian 10–11 |
+| **Linux x64 (Static musl Web)** | `QuarkDriveLite-<ver>-Linux-x64-Web.tar.gz` | Fully static `musl` binary, zero glibc/GTK dependencies (tested in Alpine, Debian 10 and Rocky 8 containers): `tar -xzf ... && ./quark-web` |
 | **Linux ARM64 (Static musl Web)** | `QuarkDriveLite-<ver>-Linux-arm64-Web.tar.gz` | Fully static `musl` binary, zero glibc/GTK dependencies (Raspberry Pi / ARM servers / Alpine): `tar -xzf ... && ./quark-web` |
 
 > **Verification & Platform Notes**:
 > - **Checksums & signed updates**: Every release includes `SHA256SUMS.txt` and `BUILD_INPUTS.sha256`. In-app updates verify **Ed25519 manifest signatures + SHA-256 checksums** before installing.
-> - **macOS Gatekeeper**: Prebuilt macOS bundles are currently unsigned. After moving `QuarkDriveLite.app` into `/Applications`, run once:
->   ```sh
->   xattr -dr com.apple.quarantine "/Applications/QuarkDriveLite.app"
->   ```
+> - **macOS** builds are not notarized by Apple. Check the download source and SHA-256 digest, then follow the system prompts.
+> - **Kylin V10 SP1 and UOS 20** still need hardware testing. Container checks cover comparable glibc versions.
 > - **Headless Linux remote access**: Forward port `8787` over SSH (`ssh -N -L 8787:127.0.0.1:8787 user@linux-host`), open `http://127.0.0.1:8787/`, and authenticate with the generated `web-access.key` in your profile directory.
 > - Detailed platform test evidence and Linux flags (`--linux-x11`, `--linux-software-rendering`) are documented in [`docs/PLATFORM_SUPPORT.md`](docs/PLATFORM_SUPPORT.md).
 

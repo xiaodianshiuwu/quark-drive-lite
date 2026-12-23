@@ -1,6 +1,6 @@
 # 当前 Tauri 平台与构建状态
 
-本页记录 v1.0.0 Tauri 2 / Rust 客户端的平台支持。
+本页记录 Tauri 2 / Rust 客户端的平台支持。历史验收记录保留在各节，具体版本的验证范围以该版本的发布记录为准。
 
 | 平台 | 产品目标 | 本轮证据 |
 |---|---|---|
@@ -26,9 +26,9 @@ M1、M2、M3、M4、M5、M6 等 Apple Silicon Mac 使用同一个 arm64 安装�
 
 | 发行包 | 目标架构 | 最低内核 / 运行库要求 | 依赖说明与适用系统 |
 |---|---|---|---|
-| `QuarkDriveLite-<ver>-Linux-x64-Web.tar.gz` | `x86_64` | Linux 内核 ≥ 3.15（支持 `renameat2`）；**零 glibc / libstdc++ / GTK 依赖** | `musl` 全静态链接（`PT_INTERP: none`、`DT_NEEDED: 0`），内嵌 `webpki-roots` + 系统 `native-roots` 双 TLS 根证书；兼容 Alpine、麒麟、UOS、Ubuntu、Debian、Rocky/Alma、Fedora |
-| `QuarkDriveLite-<ver>-Linux-arm64-Web.tar.gz` | `aarch64` | Linux 内核 ≥ 3.15（支持 `renameat2`）；**零 glibc / libstdc++ / GTK 依赖** | `musl` 全静态链接（`PT_INTERP: none`、`DT_NEEDED: 0`），内嵌 `webpki-roots` + 系统 `native-roots` 双 TLS 根证书；兼容树莓派、ARM 服务器、Alpine 及国产 ARM64 Linux |
-| `QuarkDriveLite-<ver>-Linux-x64.AppImage` | `x86_64` | Linux 内核 ≥ 3.2；**`glibc ≥ 2.28`**（无需系统 `libwebkit2gtk-4.1` 或 `GLIBCXX_3.4.30`） | **通用双模式智能加载器**（约 123.8 MiB）：现代系统（`glibc ≥ 2.35`、`GLIBCXX_3.4.30` 且具备 `libwayland-client.so.0`）走原生 GPU 加速；旧系统自动切换内置隔离兼容运行时（Ubuntu 22.04 `libc`/`libstdc++`、Mesa `llvmpipe`/`swrast` 软件渲染、并保留 `bwrap` WebKitGTK 沙箱），覆盖 **银河麒麟 V10 SP1、统信 UOS 20、Ubuntu 20.04、Debian 10/11、Rocky/Alma 8–9** |
+| `QuarkDriveLite-<ver>-Linux-x64-Web.tar.gz` | `x86_64` | Linux 内核 ≥ 3.15（支持 `renameat2`）；**零 glibc / libstdc++ / GTK 依赖** | `musl` 全静态链接（`PT_INTERP: none`、`DT_NEEDED: 0`），内嵌 `webpki-roots` + 系统 `native-roots` 双 TLS 根证书；已在 Alpine、Ubuntu、Debian、Rocky、AlmaLinux、Fedora 容器中验证启动 |
+| `QuarkDriveLite-<ver>-Linux-arm64-Web.tar.gz` | `aarch64` | Linux 内核 ≥ 3.15（支持 `renameat2`）；**零 glibc / libstdc++ / GTK 依赖** | `musl` 全静态链接（`PT_INTERP: none`、`DT_NEEDED: 0`），内嵌 `webpki-roots` + 系统 `native-roots` 双 TLS 根证书；可在 ARM64 Linux 服务器上使用，设备适配情况仍需实机确认 |
+| `QuarkDriveLite-<ver>-Linux-x64.AppImage` | `x86_64` | Linux 内核 ≥ 3.2；**`glibc ≥ 2.28`**（无需系统 `libwebkit2gtk-4.1` 或 `GLIBCXX_3.4.30`） | **通用双模式智能加载器**（约 123.8 MiB）：现代系统（`glibc ≥ 2.35`、`GLIBCXX_3.4.30` 且具备 `libwayland-client.so.0`）走原生 GPU 加速；旧系统自动切换内置隔离兼容运行时（Ubuntu 22.04 `libc`/`libstdc++`、Mesa `llvmpipe`/`swrast` 软件渲染、并保留 `bwrap` WebKitGTK 沙箱），银河麒麟 V10 SP1 与统信 UOS 20 的结果仅来自同代 glibc 环境，仍待真机复核 |
 | `QuarkDriveLite-<ver>-Linux-x64.deb` | `x86_64` | **`glibc ≥ 2.34`**；`libwebkit2gtk-4.1-0`、`libgtk-3-0` | 仅声明真实 ABI 依赖（无 `GLIBCXX` 依赖）；适用于 Ubuntu 22.04+、Debian 12/13。旧系统（Ubuntu 20.04 / Debian 10–11 / 麒麟 V10 SP1 / UOS 20）请使用通用 AppImage 或静态 musl Web |
 | `QuarkDriveLite-<ver>-Linux-x64.rpm` | `x86_64` | **`glibc ≥ 2.34`**；`webkit2gtk4.1`、`gtk3` | 仅声明真实 ABI 依赖（无 `GLIBCXX` 依赖）；适用于 Fedora 36+/41。**Rocky Linux / AlmaLinux / RHEL 8–9 官方及 CRB+EPEL 均未提供 `webkit2gtk4.1`（仅有 4.0），请改用通用 AppImage 或静态 musl Web** |
 
@@ -43,6 +43,8 @@ M1、M2、M3、M4、M5、M6 等 Apple Silicon Mac 使用同一个 arm64 安装�
 - 构建与阻断式验收命令见[兼容性工作流](../.github/workflows/p0-compatibility.yml)与[正式发布工作流](../.github/workflows/release.yml)（均基于仍受维护的 `ubuntu-22.04` / `ubuntu-22.04-arm` 构建器，不使用已退役的 `ubuntu-20.04` 托管运行器）。
 
 ### 兼容性测试矩阵
+
+下表汇总各阶段验收结果。v1.5.1 正式引擎的 Web x64 和 ARM64 构建均在表中 12 个发行版容器内用非 root 用户和中文空格路径完成 HTTP 200 检查。此项仅确认服务启动，真机扫码与云端传输另行验证。
 
 以下矩阵严格区分**容器实测通过**、**同基线 ABI 模拟验证**与**待真实物理机复核**，未经真实物理机验证的平台不标记为物理机完全兼容：
 
@@ -67,7 +69,7 @@ M1、M2、M3、M4、M5、M6 等 Apple Silicon Mac 使用同一个 arm64 安装�
 
 仓库已在 [`packaging/flatpak/cn.quarkdrive.lite.tauri.yml`](../packaging/flatpak/cn.quarkdrive.lite.tauri.yml) 保留 Flatpak 参考清单（基于 `org.gnome.Platform//47`），仅作隔离运行时评估参考，**暂不纳入正式发布流水线**：其桌面沙箱隔离最彻底，但要求目标机预装 Flatpak 并可访问 Flathub 或大容量离线 `.flatpak` 镜像（在政企离线麒麟/UOS 环境常见不可用），且无法复用现有 AppImage 原位 Ed25519 自更新链路。因此当前以**通用双模式 AppImage** 作为便携桌面主方案，以**全静态 `musl` Web 版**作为零桌面依赖回退方案。
 
-## Linux 真实账号验收
+## Linux 真实账号验收（历史记录）
 
 在隔离 Ubuntu 22.04 x64 会话中实际完成扫码登录，通过生产接口验证了沙盒测试目录中的 32 MiB 上传、改名、复制、移动、搜索、下载暂停和恢复，上传前与下载后的 SHA-256 一致。测试目录随后移入回收站，客户端确认它已离开原位置。
 
@@ -102,7 +104,7 @@ Windows x64安装版、免安装版和可复现命令见 [Windows构建交付（
 
 - macOS（Apple Silicon、Intel）在可写的 `.app` 原位更新。若仍从 DMG 打开，首次将应用复制到「应用程序」后再使用。
 - Windows 安装版使用 NSIS，保留 Windows 要求的授权提示。便携版替换原位置的 EXE，新版启动失败时尝试换回旧 EXE。
-- Linux AppImage 在当前可写文件的位置替换，通过带 Ed25519 签名与 SHA-256 校验的 GitHub Release 清单下载。`linux_appimage_update.sh` 在拉起新版前会剥离全部 AppImage 与兼容运行时环境变量，并在新版启动失败时自动回滚至旧版。
+- Linux AppImage 在当前可写文件的位置替换，通过 Hub 的 Ed25519 签名清单选择下载地址并核验 SHA-256。`linux_appimage_update.sh` 在拉起新版前会剥离全部 AppImage 与兼容运行时环境变量，并在新版启动失败时自动回滚至旧版。
 - Linux DEB 与 RPM 通过 PackageKit 安装并在成功后重启，无 PackageKit 时回退至系统安装入口，依赖解析始终遵循真实 ABI 声明（不强行覆盖系统 glibc/libstdc++）。
 - **兼容版防错误替换保障**：正式发布流水线对每个版本的 `AppImage`、`DEB`、`RPM` 与 `Web` 均执行阻断式 `scripts/verify-linux-compat.mjs` 与旧版容器启动回归；未携带隔离兼容运行时或超出符号版本基线的产物无法发布到更新通道，确保后续自动更新不会把兼容版 AppImage 替换为仅支持新系统的产物。
 

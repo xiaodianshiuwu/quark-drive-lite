@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag (e.g. v1.3.7)'
+        description: 'Select the same tag in Use workflow from (e.g. v1.5.1)'
         required: true
       publish:
         description: 'Publish this tag to GitHub and Hub after all checks pass'
@@ -59,6 +59,10 @@ jobs:
             echo 'Expected vX.Y.Z or vX.Y.Z-beta.N.'
             exit 1
           fi
+          if [[ "$GITHUB_REF" != "refs/tags/$TAG_NAME" ]]; then
+            echo "::error::Select the release tag under 'Use workflow from' or pass --ref $TAG_NAME to gh workflow run."
+            exit 1
+          fi
           echo "name=$TAG_NAME" >> "$GITHUB_OUTPUT"
           echo "channel=$channel" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
@@ -71,8 +75,8 @@ jobs:
           TAG_NAME: ${{ steps.tag.outputs.name }}
         run: |
           sha=$(git rev-parse HEAD)
-          if [[ "$GITHUB_EVENT_NAME" == push && "$sha" != "$(git rev-parse "$GITHUB_SHA^{commit}")" ]]; then
-            echo 'The release tag moved since the push event.'
+          if [[ "$sha" != "$(git rev-parse "$GITHUB_SHA^{commit}")" ]]; then
+            echo 'The release tag changed since this run started.'
             exit 1
           fi
           if [[ "$TAG_NAME" != "v$(node -p "require('./package.json').version")" ]]; then

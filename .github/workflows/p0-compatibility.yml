@@ -55,6 +55,9 @@ jobs:
           fi
           "$chrome" --version
           echo "QCK_BROWSER_PATH=$chrome" >> "$GITHUB_ENV"
+      - name: Test AppImage rollback and display flags
+        if: runner.os == 'Linux'
+        run: bash test/appimage-rollback.sh
       - run: dbus-run-session -- npm test
         if: runner.os == 'Linux'
       - run: npm test
